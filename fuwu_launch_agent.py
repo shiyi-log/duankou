@@ -170,6 +170,15 @@ class LaunchAgent:
         self._launchctl("bootstrap", self.domain, self.plist)
         self._launchctl("kickstart", self.target)
 
+    def _bootout(self):
+        self._launchctl("bootout", self.target)
+        # bootout 返回时旧进程可能还在退出，须等待 launchd 移除任务后再加载。
+        deadline = time.monotonic() + 10
+        while self._current_job() is not None:
+            if time.monotonic() >= deadline:
+                raise LaunchAgentError("等待 LaunchAgent 卸载超时")
+            time.sleep(0.1)
+
     def restart(self, expected_version: str):
         _, _, config = self._read_plist()
         self._verify_config(config, self.server)
@@ -201,7 +210,7 @@ class LaunchAgent:
         }
         try:
             self._replace_plist(plistlib.dumps(managed_config), mode)
-            self._launchctl("bootout", self.target)
+            self._bootout()
             self._bootstrap()
             self._wait(managed_config, expected_version, previous_pid=legacy_pid)
         except (LaunchAgentError, KeyboardInterrupt) as error:
@@ -209,7 +218,7 @@ class LaunchAgent:
                 self._replace_plist(original, mode)
                 job = self._current_job()
                 if self._matches_job(job, managed_config):
-                    self._launchctl("bootout", self.target)
+                    self._bootout()
                     job = None
                 if job is None:
                     self._bootstrap()

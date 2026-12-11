@@ -73,6 +73,8 @@ class LaunchAgentTests(unittest.TestCase):
         if action == "bootout":
             self.loaded = None
         if action == "bootstrap":
+            if self.loaded is not None:
+                raise LaunchAgentError("旧任务尚未卸载")
             self.loaded = plistlib.loads(self.agent.plist.read_bytes())
         if action == "kickstart":
             self.pid += 1
@@ -109,7 +111,7 @@ class LaunchAgentTests(unittest.TestCase):
     def test_adopt_restores_exact_plist_and_legacy_job_on_failed_health(self):
         original = self.configure(self.legacy)
         original_body = self.agent.plist.read_bytes()
-        clock = [0, 0, 31, 100, 100]
+        clock = [0, 0, 0, 31, 100, 100, 100]
         with patch("fuwu_launch_agent.time.monotonic", side_effect=clock), \
                 patch("fuwu_launch_agent.time.sleep"), \
                 patch.object(self.agent, "_healthy", side_effect=[True, False, True]) as healthy:
@@ -121,6 +123,32 @@ class LaunchAgentTests(unittest.TestCase):
         self.assertEqual([call.args for call in healthy.call_args_list], [
             (52521, None), (52521, "1.0.2"), (52521, None),
         ])
+
+    def test_adopt_waits_for_delayed_unload_before_bootstrap(self):
+        self.configure(self.legacy)
+        unloading = False
+        pending_checks = 0
+
+        def launchctl(action, *arguments, allow_missing=False):
+            nonlocal unloading, pending_checks
+            if action == "bootout":
+                self.actions.append((action, *arguments))
+                unloading = True
+                return ""
+            if action == "print" and unloading:
+                pending_checks += 1
+                if pending_checks == 2:
+                    self.loaded = None
+                    unloading = False
+            return self.launchctl(action, *arguments, allow_missing=allow_missing)
+
+        with patch.object(self.agent, "_launchctl", side_effect=launchctl), \
+                patch.object(self.agent, "_healthy", return_value=True), \
+                patch("fuwu_launch_agent.time.sleep") as sleep:
+            self.agent.adopt(self.legacy, "1.0.2")
+        self.assertEqual(pending_checks, 2)
+        sleep.assert_called_once_with(0.1)
+        self.assertEqual([item[0] for item in self.actions], ["bootout", "bootstrap", "kickstart"])
 
 
 if __name__ == "__main__":
