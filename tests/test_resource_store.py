@@ -1,9 +1,11 @@
 import os
+import sqlite3
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from resource_store import ResourceConflictError, ResourceStore, ResourceValidationError
+from resource_store import ResourceConflictError, ResourceStore, ResourceValidationError, canonical_disk_path
 
 
 class ResourceStoreTests(unittest.TestCase):
@@ -154,6 +156,16 @@ class ResourceStoreTests(unittest.TestCase):
             self.store.update_resource(disk["id"], {"linked_vm_id": disk["id"]})
         self.assertIsNone(self.store.update_resource(disk["id"], {"linked_vm_id": None})["linked_vm_id"])
 
+    def test_rename_accepts_unchanged_link_to_archived_vm(self):
+        vm = self.register_vm()
+        disk = self.store.create_resource({"kind": "disk", "name": "工作盘", "linked_vm_id": vm["id"]})
+        self.store.archive_resource(vm["id"])
+        updated = self.store.update_resource(disk["id"], {"name": "归档虚拟机的盘", "linked_vm_id": vm["id"]})
+        self.assertEqual(updated["name"], "归档虚拟机的盘")
+        self.assertEqual(updated["linked_vm_id"], vm["id"])
+        with self.assertRaises(ResourceValidationError):
+            self.store.create_resource({"kind": "disk", "name": "另一个盘", "linked_vm_id": vm["id"]})
+
     def test_disk_path_deduplicates_manual_and_detected_record_without_changing_provider(self):
         path = self.root / "测试软盘.dmg"
         path.touch()
@@ -171,6 +183,35 @@ class ResourceStoreTests(unittest.TestCase):
         self.assertEqual(restored["id"], manual["id"])
         self.assertEqual(restored["provider"], "manual")
         self.assertEqual(restored["native_key"], manual["native_key"])
+
+    @unittest.skipUnless(sys.platform == "darwin", "需要 macOS 文件系统路径查询")
+    def test_disk_path_casing_reuses_legacy_identity(self):
+        path = self.root / "WorkDisk.sparsebundle"
+        path.mkdir()
+        alias = path.with_name("workdisk.SPARSEBUNDLE")
+        if not alias.is_dir():
+            self.skipTest("需要大小写不敏感卷")
+        self.assertEqual(canonical_disk_path(alias), path.resolve())
+        missing_path = self.root / "未创建的映像.dmg"
+        self.assertEqual(canonical_disk_path(missing_path), missing_path.resolve())
+
+        manual = self.store.create_resource({"kind": "disk", "name": "手工登记", "path": str(path)})
+        legacy_path = str(alias.resolve())
+        with sqlite3.connect(self.db) as connection:
+            connection.execute(
+                "UPDATE resources SET path = ?, native_key = ? WHERE id = ?",
+                (legacy_path, legacy_path, manual["id"]),
+            )
+        detected = {
+            "kind": "disk", "name": "已挂载映像", "path": str(path),
+            "provider": "hdiutil", "native_key": "mounted", "source": "hdiutil",
+        }
+        with self.assertRaises(ResourceConflictError):
+            self.store.create_resource(detected)
+        self.store.archive_resource(manual["id"])
+        restored = self.store.create_resource(detected)
+        self.assertEqual(restored["id"], manual["id"])
+        self.assertEqual(restored["path"], legacy_path)
 
     def test_activity_paginates_over_tied_events_and_filters_by_overlap(self):
         vm = self.register_vm()

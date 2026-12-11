@@ -1,10 +1,12 @@
 """持久化本机资源、项目归属及可核实的活跃时段。"""
 
+import fcntl
 import json
 import math
 import os
 import sqlite3
 import stat
+import sys
 import time
 import unicodedata
 import uuid
@@ -117,6 +119,37 @@ def _path(value):
         return path.resolve()
     except (OSError, RuntimeError) as exc:
         raise ResourceValidationError("无法解析资源路径") from exc
+
+
+def canonical_disk_path(path: Path) -> Path:
+    """统一可访问磁盘映像的真实路径拼写，保留尚未挂载或无法访问的路径。"""
+    resolved = path.resolve()
+    if sys.platform != "darwin":
+        return resolved
+    try:
+        mode = resolved.stat().st_mode
+        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+            return resolved
+        # Darwin 的通知描述符无需读取映像内容。部分 Python 版本未导出此常量。
+        flags = getattr(os, "O_EVTONLY", 0x8000) | os.O_NOFOLLOW | os.O_NONBLOCK
+        descriptor = os.open(resolved, flags)
+        try:
+            raw_path = fcntl.fcntl(descriptor, getattr(fcntl, "F_GETPATH", 50), bytes(1024))
+        finally:
+            os.close(descriptor)
+        stored_path = Path(os.fsdecode(raw_path.split(b"\0", 1)[0]))
+        if stored_path.is_absolute():
+            return stored_path
+    except OSError:
+        pass
+    return resolved
+
+
+def _same_file(first, second):
+    try:
+        return Path(first).samefile(second)
+    except OSError:
+        return False
 
 
 def _directory(value, *, must_exist):
@@ -272,11 +305,8 @@ class ResourceStore:
         for row in rows:
             if row["path"] == path:
                 return row
-            try:
-                if Path(row["path"]).samefile(path):
-                    return row
-            except OSError:
-                pass
+            if _same_file(row["path"], path):
+                return row
         return None
 
     @staticmethod
@@ -340,7 +370,8 @@ class ResourceStore:
             native_key = path
         else:
             if payload.get("path") is not None:
-                path = str(_path(payload["path"]))
+                supplied_path = _path(payload["path"])
+                path = str(canonical_disk_path(supplied_path) if kind == "disk" else supplied_path)
             provider = _text(payload.get("provider", "manual"), "资源提供方", 64)
             native_key = _text(payload.get("native_key"), "资源标识", 4096, required=False)
             if native_key is None:
@@ -358,6 +389,15 @@ class ResourceStore:
                        ((provider = ? AND native_key = ?) OR (kind = 'disk' AND path = ?))""",
                     (kind, provider, native_key, path),
                 ).fetchall()
+                if kind == "disk" and path is not None:
+                    # 已从旧版本保存的路径可能有不同的大小写拼写。
+                    known = {row["id"] for row in matches}
+                    for row in connection.execute(
+                        "SELECT * FROM resources WHERE kind = 'disk' AND path IS NOT NULL AND path != ?",
+                        (path,),
+                    ):
+                        if row["id"] not in known and _same_file(path, row["path"]):
+                            matches.append(row)
                 if len(matches) > 1:
                     raise ResourceConflictError("资源标识与路径对应不同的登记")
                 existing = matches[0] if matches else None
@@ -393,10 +433,9 @@ class ResourceStore:
         with self._connection(write=True) as connection:
             row = self._lookup(connection, resource_id, require_active=True)
             name = _text(payload["name"], "名称", 240) if "name" in payload else row["name"]
-            linked_vm_id = (
-                self._linked_vm(connection, row["kind"], payload["linked_vm_id"])
-                if "linked_vm_id" in payload else row["linked_vm_id"]
-            )
+            linked_vm_id = row["linked_vm_id"]
+            if "linked_vm_id" in payload and payload["linked_vm_id"] != linked_vm_id:
+                linked_vm_id = self._linked_vm(connection, row["kind"], payload["linked_vm_id"])
             connection.execute(
                 "UPDATE resources SET name = ?, linked_vm_id = ? WHERE id = ?", (name, linked_vm_id, resource_id),
             )

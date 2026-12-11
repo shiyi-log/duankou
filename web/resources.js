@@ -87,7 +87,11 @@ export function activityQuery(from, to, cursor) {
 
 export function resourcePayload({ name, kind, path, linkedVmId, owners, existing, detected }) {
   const changes = { name: name.trim(), project_ids: [...owners] };
-  if (existing) return kind === 'disk' ? { ...changes, linked_vm_id: linkedVmId || null } : changes;
+  if (existing) {
+    const selected = linkedVmId || null;
+    if (kind === 'disk' && selected !== (existing.linked_vm_id || null)) changes.linked_vm_id = selected;
+    return changes;
+  }
   if (detected) {
     return { ...changes, kind, provider: detected.provider, native_key: detected.native_key,
       ...(kind === 'disk' && linkedVmId ? { linked_vm_id: linkedVmId } : {}) };
@@ -297,10 +301,14 @@ function mountWorkspace(document) {
     $('resource-location').hidden = !usesPath && !displayPath(editor.existing || editor.detected || {});
     $('resource-path').required = kind === 'directory' && !editor.existing && !editor.detected;
     $('resource-vm-field').hidden = kind !== 'disk';
-    $('resource-vm').replaceChildren(option('', '暂不关联'), ...view.resources
-      .filter((item) => item.id && item.kind === 'vm')
-      .map((item) => option(item.id, item.name)));
-    $('resource-vm').value = editor.existing?.linked_vm_id || editor.detected?.linked_vm_id || '';
+    const selected = editor.existing?.linked_vm_id || editor.detected?.linked_vm_id || '';
+    const vms = view.resources.filter((item) => item.id && item.kind === 'vm');
+    const options = [option('', '暂不关联'), ...vms.map((item) => option(item.id, item.name))];
+    if (selected && !vms.some((item) => item.id === selected)) {
+      options.push(option(selected, '已归档或不可用的虚拟机'));
+    }
+    $('resource-vm').replaceChildren(...options);
+    $('resource-vm').value = selected;
   }
 
   function renderOwnerCount() {
@@ -373,7 +381,7 @@ function mountWorkspace(document) {
       ['最近观测', timeText(item.observed_at)],
     ];
     if (item.directory_watch) fields.push(['文件变化探测', WATCH_STATES[item.directory_watch] || '状态待确认']);
-    if (linked) fields.push(['关联虚拟机', linked.name]);
+    if (item.linked_vm_id) fields.push(['关联虚拟机', linked?.name || '已归档或不可用的虚拟机']);
     if (displayPath(item)) fields.push(['本机路径', displayPath(item)]);
     $('resource-detail-meta').replaceChildren(...fields.map(([label, value]) => {
       const field = el('div', null, label === '本机路径' ? 'meta-path' : null);
