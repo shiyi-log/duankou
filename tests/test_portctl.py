@@ -144,6 +144,7 @@ class PortCtlTests(unittest.TestCase):
                 scan_group=scan_group,
                 terminate_group=kill_group,
                 sleep=lambda _seconds: None,
+                listeners=lambda: [],
             )
         kill_group.assert_called_once_with(4321)
         spawn.assert_called_once()
