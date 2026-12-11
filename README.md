@@ -1,8 +1,8 @@
 # 本地端口管理器
 
-本机使用的端口登记与监听状态面板。项目端口归属保存在用户目录中，服务停止后仍保留；未登记但正在监听的端口会标为冲突，不能分配给其他项目。
+面向 macOS 的本机端口与资源台账。登记项目端口、虚拟机、Docker 资源、虚拟盘和目录，查看运行状态、归属和活跃历史。登记保存在用户目录，服务停止后仍可恢复。
 
-当前正式版本：`v1.0.1`。发布包和校验值见 [GitHub Releases](https://github.com/shiyi-log/duankou/releases)。
+当前代码版本见 [VERSION](VERSION)，已发布的安装包和校验值见 [GitHub Releases](https://github.com/shiyi-log/duankou/releases)。
 
 [![CI](https://github.com/shiyi-log/duankou/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/shiyi-log/duankou/actions/workflows/ci.yml)
 
@@ -14,6 +14,7 @@
 - 为项目登记一个或多个专属端口；端口已被占用或已分配时拒绝登记。
 - 登记并绑定项目目录；检查监听进程是否归属对应项目。
 - 受管启动前检查端口登记和占用情况，并监测本次启动的进程组是否监听未登记端口；可按有限次数自动保活。
+- 通过资源台账登记探测到的本机资源或手工添加资源，查看项目归属和活跃历史。
 - 不需要登录；服务仅绑定 `127.0.0.1`。
 - 用户级注册表位于 `~/Library/Application Support/LocalPortManager/registry.json`，不会写入本仓库。
 
@@ -26,6 +27,21 @@ python3 server.py
 ```
 
 启动时会输出本机访问地址。打开该地址即可使用面板。停止服务不会释放登记端口；从面板显式删除项目登记后才会释放。
+
+## 资源台账
+
+在面板中打开「资源台账」，按资源类型、项目、登记状态或活跃状态筛选。可从发现列表登记，或手工填写资源。资源可绑定现有端口项目，也可绑定在资源台账新建的无端口项目。同步现有端口项目的目录关联时，会保留同一目录已有的多个项目。资源详情显示最近活跃时间、最近七天累计时长、活动时间线和归属变更记录。归档保留历史。
+
+| 类型 | 探测来源与活跃判断 |
+| --- | --- |
+| 虚拟机 | OrbStack、Lima、Colima。确认虚拟机运行时计时，暂停或停止时结束 |
+| Docker | 本机 Unix socket，指向同一 socket 的上下文合并。容器运行、Compose 任一成员运行、卷被运行容器挂载时分别计时 |
+| 虚拟盘 | macOS 磁盘映像和 Lima 附加盘。确认已挂载、附加到运行的虚拟机或由运行容器使用时计时 |
+| 目录 | macOS FSEvents 观察已登记目录中的文件新增、修改和移动。本机进程工作目录、Compose 工作目录和容器绑定挂载可提供运行信号 |
+
+资源状态每 60 秒独立采集，也可手动刷新。活跃记录从登记后开始。探测失败、缺少权限或长时间断档时显示「未知」，计时截至上一次成功观测。目录按五分钟空闲间隔合并文件活动，文件、进程和容器活动的重叠时长只计一次。文件系统活动只记录目录及时间，子文件名和内容留在原目录。
+
+资源登记和历史存放在 `~/Library/Application Support/LocalPortManager/resources.sqlite3`。端口登记仍通过 `registry.json` 读取和写入。降级到 `1.0.4` 可以继续使用端口面板，重新升级到 `1.1.0` 后可读取此前的资源历史。资源探测只读，登记和归档只修改台账。
 
 ## 通过 Fuwu 安装、升级和降级
 
@@ -118,6 +134,21 @@ cp skills/local-port-management/SKILL.md "$HOME/.codex/skills/local-port-managem
 - `POST /api/projects`，JSON：`{"name":"web","ports":[5173],"path":"/项目目录"}`
 - `POST /api/projects/{id}/validate`，JSON：`{"port":5173}`
 - `DELETE /api/projects/{id}`
+
+资源接口同样由本机回环地址提供。
+
+| 方法与路径 | 成功响应与参数 |
+| --- | --- |
+| `GET /api/resources` | 200。支持 `kind`、`scope`，返回资源、数据源和扫描状态 |
+| `POST /api/resources` | 201。登记手工资源或探测到的资源，可以同时绑定项目 |
+| `PATCH /api/resources/{id}` | 200。更改资源名称或归属，虚拟盘可关联虚拟机 |
+| `DELETE /api/resources/{id}` | 200。归档资源，保留归属及活动历史 |
+| `GET /api/resources/{id}/activity` | 200。通过 `from`、`to`、`cursor` 查询活动时段和归属变更 |
+| `GET /api/resource-projects` | 200。列出现有端口项目和资源项目 |
+| `POST /api/resource-projects` | 201。以 `name` 创建无端口项目 |
+| `POST /api/resources/scan` | 202。请求后台扫描，通过列表接口读取结果 |
+
+时间字段使用 Unix 秒数。活动查询返回 `items` 及分页游标 `next_cursor`。写接口只接受本机来源请求。
 
 ## 许可证
 

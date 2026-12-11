@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#f3f6f4" />
+    <title>资源台账 · 本机</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/app.css" />
+    <link rel="stylesheet" href="/resources.css" />
+  </head>
+  <body class="resource-page">
+    <div class="shell">
+      <header class="topbar">
+        <div class="workspace-header">
+          <a class="brand" href="/" aria-label="端口台账首页">
+            <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span>端口台账</span>
+          </a>
+          <nav class="workspace-nav" aria-label="台账">
+            <a href="/">端口</a>
+            <a href="/resources.html" aria-current="page">资源台账</a>
+          </nav>
+        </div>
+        <span class="local-status" id="resource-service" role="status"><span class="status-dot"></span><span id="resource-connection">连接本机</span></span>
+      </header>
+
+      <main>
+        <div class="resource-intro">
+          <div>
+            <h1>资源台账</h1>
+            <p>登记本机虚拟机、Docker、虚拟盘和目录，查看项目归属与活跃记录。</p>
+          </div>
+          <div class="resource-actions">
+            <button class="button button-subtle" type="button" id="scan-resources">刷新探测</button>
+            <button class="button button-primary" type="button" id="add-resource"><span aria-hidden="true">＋</span>手工登记</button>
+          </div>
+        </div>
+
+        <section class="inventory" aria-labelledby="inventory-title">
+          <div class="inventory-heading">
+            <h2 id="inventory-title">本机资源</h2>
+            <p id="scan-summary" role="status">等待首次资源探测</p>
+          </div>
+          <div class="inventory-tools">
+            <div class="scope-tabs" aria-label="登记范围" role="group">
+              <button type="button" data-resource-scope="registered" aria-pressed="true">已登记 <span id="registered-count"></span></button>
+              <button type="button" data-resource-scope="discovered" aria-pressed="false">待登记 <span id="discovered-count"></span></button>
+              <button type="button" data-resource-scope="all" aria-pressed="false">全部</button>
+              <button type="button" data-resource-scope="archived" aria-pressed="false">已归档</button>
+            </div>
+            <div class="inventory-filters">
+              <label class="resource-search"><span class="sr-only">搜索资源</span><input id="search-resources" type="search" placeholder="搜索名称、路径或项目" /></label>
+              <label><span class="sr-only">按资源类型筛选</span><select id="filter-resource-kind">
+                <option value="">全部类型</option><option value="vm">虚拟机</option><option value="container">Docker 容器</option><option value="compose">Compose 项目</option><option value="volume">Docker 卷</option><option value="disk">虚拟盘</option><option value="directory">目录</option>
+              </select></label>
+              <label><span class="sr-only">按项目筛选</span><select id="filter-resource-project"><option value="">全部项目</option><option value="__unassigned__">未分配</option></select></label>
+              <label><span class="sr-only">按活跃状态筛选</span><select id="filter-resource-state">
+                <option value="">全部状态</option><option value="active">活跃</option><option value="inactive">未活跃</option><option value="unknown">待确认</option>
+              </select></label>
+            </div>
+          </div>
+          <p id="resource-feedback" class="resource-feedback" role="status" hidden></p>
+          <div class="inventory-scroll" tabindex="0" role="region" aria-label="资源列表">
+            <table class="inventory-table" role="table">
+              <thead><tr><th scope="col">资源</th><th scope="col">项目归属</th><th scope="col">活跃状态</th><th scope="col">最近活跃</th><th scope="col">近 7 天</th><th scope="col"><span class="sr-only">操作</span></th></tr></thead>
+              <tbody id="resource-rows"></tbody>
+            </table>
+            <p class="resource-empty" id="resource-empty">正在读取本机资源…</p>
+          </div>
+          <div class="inventory-footer">
+            <span id="result-count" aria-live="polite"></span>
+            <div class="resource-pagination" id="resource-pagination" hidden>
+              <button class="button button-subtle" type="button" id="previous-resources">上一页</button>
+              <button class="button button-subtle" type="button" id="next-resources">下一页</button>
+            </div>
+          </div>
+        </section>
+
+        <div class="resource-support">
+          <details id="source-details">
+            <summary>探测来源</summary>
+            <ul id="resource-sources" class="resource-sources"><li>尚未收到探测结果</li></ul>
+          </details>
+          <button class="text-button" type="button" id="add-project">创建无端口项目</button>
+        </div>
+      </main>
+    </div>
+
+    <dialog id="resource-editor" class="dialog resource-dialog" aria-labelledby="editor-title">
+      <form id="resource-form">
+        <div class="dialog-heading"><h2 id="editor-title">登记资源</h2><button class="icon-button dialog-close" type="button" data-close-resource-dialog="resource-editor" aria-label="关闭">×</button></div>
+        <label class="field-label" for="resource-kind">类型</label>
+        <select class="text-input" id="resource-kind">
+          <option value="vm">虚拟机</option><option value="container">Docker 容器</option><option value="compose">Compose 项目</option><option value="volume">Docker 卷</option><option value="disk">虚拟盘</option><option value="directory">目录</option>
+        </select>
+        <label class="field-label" for="resource-name">名称</label>
+        <input class="text-input" id="resource-name" autocomplete="off" required maxlength="240" />
+        <div id="resource-location" hidden>
+          <label class="field-label" for="resource-path">本机路径</label>
+          <input class="text-input" id="resource-path" autocomplete="off" placeholder="/Users/…" />
+        </div>
+        <div id="resource-vm-field" hidden>
+          <label class="field-label" for="resource-vm">关联虚拟机</label>
+          <select class="text-input" id="resource-vm"><option value="">暂不关联</option></select>
+          <p class="field-help">仅登记关联关系。活跃记录由系统确认的挂载或附加状态产生。</p>
+        </div>
+        <fieldset class="resource-owner-picker">
+          <legend>项目归属</legend>
+          <input class="text-input" id="owner-search" type="search" aria-label="筛选可关联项目" placeholder="筛选项目，可多选" />
+          <div class="resource-owner-options" id="owner-options"></div>
+          <div class="resource-owner-footer">
+            <span id="selected-owners" aria-live="polite"></span>
+            <button class="text-button" type="button" id="add-owner-project">创建无端口项目</button>
+          </div>
+        </fieldset>
+        <p id="editor-error" class="form-error" role="alert" hidden></p>
+        <div class="dialog-actions">
+          <button class="button button-subtle" type="button" data-close-resource-dialog="resource-editor">取消</button>
+          <button class="button button-primary" type="submit" id="save-resource">确认登记</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="resource-project-editor" class="dialog" aria-labelledby="project-editor-title">
+      <form id="resource-project-form">
+        <div class="dialog-heading"><h2 id="project-editor-title">创建无端口项目</h2><button class="icon-button dialog-close" type="button" data-close-resource-dialog="resource-project-editor" aria-label="关闭">×</button></div>
+        <label class="field-label" for="resource-project-name">项目名称</label>
+        <input class="text-input" id="resource-project-name" maxlength="120" required autocomplete="off" />
+        <p id="resource-project-error" class="form-error" role="alert" hidden></p>
+        <div class="dialog-actions"><button class="button button-subtle" type="button" data-close-resource-dialog="resource-project-editor">取消</button><button class="button button-primary" type="submit" id="save-resource-project">创建项目</button></div>
+      </form>
+    </dialog>
+
+    <dialog id="resource-detail" class="dialog resource-dialog resource-detail" aria-labelledby="resource-detail-title">
+      <div class="dialog-heading"><h2 id="resource-detail-title">资源详情</h2><button class="icon-button dialog-close" type="button" data-close-resource-dialog="resource-detail" aria-label="关闭">×</button></div>
+      <dl id="resource-detail-meta" class="resource-meta"></dl>
+      <section aria-labelledby="activity-title">
+        <div class="activity-heading"><h3 id="activity-title">活动与归属记录</h3></div>
+        <form id="activity-form" class="activity-filters">
+          <label>起始日 <input class="text-input" id="activity-from" type="date" /></label>
+          <label>结束日 <input class="text-input" id="activity-to" type="date" /></label>
+          <button class="button button-subtle" type="submit">筛选记录</button>
+        </form>
+        <p id="activity-status" role="status"></p>
+        <ol id="activity-rows" class="activity-list"></ol>
+        <button class="button button-subtle" type="button" id="more-activity" hidden>加载更多</button>
+      </section>
+      <div class="dialog-actions" id="resource-detail-actions">
+        <button class="text-button archive-resource" type="button" id="archive-resource">归档</button>
+        <button class="button button-subtle" type="button" id="edit-resource">修改登记</button>
+      </div>
+    </dialog>
+
+    <dialog id="resource-archive-confirm" class="dialog dialog-small" aria-labelledby="resource-archive-title">
+      <form id="archive-form">
+        <div class="dialog-heading"><h2 id="resource-archive-title">归档资源？</h2></div>
+        <p class="confirm-copy" id="archive-resource-name"></p>
+        <p id="archive-error" class="form-error" role="alert" hidden></p>
+        <div class="dialog-actions"><button class="button button-subtle" type="button" data-close-resource-dialog="resource-archive-confirm">取消</button><button class="button button-danger" type="submit" id="confirm-archive">确认归档</button></div>
+      </form>
+    </dialog>
+
+    <script type="module" src="/resources.js"></script>
+  </body>
+</html>
