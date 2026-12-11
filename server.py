@@ -3,6 +3,7 @@
 import json
 import mimetypes
 import os
+import sqlite3
 import sys
 import threading
 from datetime import datetime, timedelta
@@ -15,6 +16,8 @@ from local_port_manager import (
     PortRegistry,
     build_port_report,
 )
+from resource_monitor import ResourceMonitor, handle_resource_request, serves_resources
+from resource_store import ResourceStore
 
 
 class PortManagerServer(ThreadingHTTPServer):
@@ -22,6 +25,9 @@ class PortManagerServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def server_close(self):
+        resource_monitor = getattr(self, "resource_monitor", None)
+        if resource_monitor is not None:
+            resource_monitor.stop()
         monitor = getattr(self, "scan_monitor", None)
         if monitor is not None:
             monitor.stop()
@@ -93,7 +99,10 @@ class PortScanMonitor:
             self._thread.join(timeout=2)
 
 
-def create_server(registry=None, host="127.0.0.1", port=None, static_dir=None, register_system=True, scan_interval_seconds=15):
+def create_server(
+    registry=None, host="127.0.0.1", port=None, static_dir=None, register_system=True,
+    scan_interval_seconds=15, resource_monitor=None,
+):
     if host != "127.0.0.1":
         raise ValueError("服务只能绑定 127.0.0.1")
     release_dir = Path(__file__).resolve().parent
@@ -151,6 +160,8 @@ def create_server(registry=None, host="127.0.0.1", port=None, static_dir=None, r
 
         def do_GET(self):
             parsed = urlsplit(self.path)
+            if serves_resources(parsed.path):
+                return handle_resource_request(self, resource_monitor)
             if parsed.path == "/api/health":
                 return self._json(200, {"ok": True, "host": "127.0.0.1", "version": version})
             if parsed.path == "/api/projects":
@@ -164,6 +175,8 @@ def create_server(registry=None, host="127.0.0.1", port=None, static_dir=None, r
 
         def do_POST(self):
             parsed = urlsplit(self.path)
+            if serves_resources(parsed.path):
+                return handle_resource_request(self, resource_monitor)
             try:
                 if not self._check_local_origin():
                     return self._json(403, {"error": "不允许跨来源请求"})
@@ -177,6 +190,8 @@ def create_server(registry=None, host="127.0.0.1", port=None, static_dir=None, r
                         raise ValueError("新项目登记必须提供项目目录")
                     project = registry.register(payload.get("name"), payload.get("ports"), path=payload.get("path"))
                     monitor.scan()
+                    if resource_monitor is not None:
+                        resource_monitor.request_scan()
                     return self._json(201, project)
                 pieces = [unquote(piece) for piece in parsed.path.strip("/").split("/")]
                 if len(pieces) == 4 and pieces[0:2] == ["api", "projects"] and pieces[3] == "validate":
@@ -193,6 +208,8 @@ def create_server(registry=None, host="127.0.0.1", port=None, static_dir=None, r
                 return self._json(503 if isinstance(exc, RuntimeError) else 500, {"error": str(exc)})
 
         def do_DELETE(self):
+            if serves_resources(urlsplit(self.path).path):
+                return handle_resource_request(self, resource_monitor)
             if not self._check_local_origin():
                 return self._json(403, {"error": "不允许跨来源请求"})
             pieces = [unquote(piece) for piece in urlsplit(self.path).path.strip("/").split("/")]
@@ -201,11 +218,18 @@ def create_server(registry=None, host="127.0.0.1", port=None, static_dir=None, r
                     if not registry.delete_project(pieces[2]):
                         return self._json(404, {"error": "项目不存在"})
                     monitor.scan()
+                    if resource_monitor is not None:
+                        resource_monitor.request_scan()
                     return self._json(200, {"deleted": True})
                 except PermissionError as exc:
                     return self._json(403, {"error": str(exc)})
                 except Exception as exc:
                     return self._json(503 if isinstance(exc, RuntimeError) else 500, {"error": str(exc)})
+            return self._json(404, {"error": "未找到该接口"})
+
+        def do_PATCH(self):
+            if serves_resources(urlsplit(self.path).path):
+                return handle_resource_request(self, resource_monitor)
             return self._json(404, {"error": "未找到该接口"})
 
         def _static(self, request_path):
@@ -263,14 +287,22 @@ def create_server(registry=None, host="127.0.0.1", port=None, static_dir=None, r
                     server.server_close()
                     raise
             server.scan_monitor = monitor
+            server.resource_monitor = resource_monitor
             monitor.start()
+            if resource_monitor is not None:
+                resource_monitor.start()
             return server
     raise OSError("无法在本机回环地址绑定可用端口") from last_error
 
 
 def main():
     registry = PortRegistry()
-    server = create_server(registry)
+    resource_monitor = None
+    try:
+        resource_monitor = ResourceMonitor(ResourceStore(registry.path.with_name("resources.sqlite3")), registry)
+    except (OSError, sqlite3.Error, RuntimeError) as exc:
+        sys.stderr.write(f"[port-manager] 无法初始化本机资源台账（{type(exc).__name__}）\n")
+    server = create_server(registry, resource_monitor=resource_monitor)
     print("本机端口管理器: http://127.0.0.1:{}".format(server.server_port), flush=True)
     try:
         server.serve_forever()

@@ -59,3 +59,4 @@ jobs:
           mkdir "$RUNNER_TEMP/duankou-smoke"
           tar -xzf "$output/$asset" -C "$RUNNER_TEMP/duankou-smoke"
           python "$RUNNER_TEMP/duankou-smoke/fuwu_update.py" --help
+          (cd "$RUNNER_TEMP/duankou-smoke" && python -c 'import server')
