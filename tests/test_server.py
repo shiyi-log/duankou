@@ -40,7 +40,10 @@ class PortManagerApiTests(unittest.TestCase):
 
     def test_health_and_project_registration_routes(self):
         self.assertEqual(self.server.server_address[0], "127.0.0.1")
-        self.assertEqual(self.request_json("/api/health")[1]["ok"], True)
+        _, health = self.request_json("/api/health")
+        self.assertTrue(health["ok"])
+        version = (Path(__file__).resolve().parents[1] / "VERSION").read_text(encoding="ascii").strip()
+        self.assertEqual(health["version"], version)
         _, project = self.request_json("/api/projects", "POST", {"name": "Web App", "ports": [62001], "path": self.temp_dir.name})
         self.assertEqual(project["ports"], [62001])
         _, projects = self.request_json("/api/projects")

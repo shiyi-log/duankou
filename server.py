@@ -96,8 +96,10 @@ class PortScanMonitor:
 def create_server(registry=None, host="127.0.0.1", port=None, static_dir=None, register_system=True, scan_interval_seconds=15):
     if host != "127.0.0.1":
         raise ValueError("服务只能绑定 127.0.0.1")
+    release_dir = Path(__file__).resolve().parent
+    version = (release_dir / "VERSION").read_text(encoding="ascii").strip()
     registry = registry or PortRegistry()
-    web_root = Path(static_dir) if static_dir else Path(__file__).parent / "web"
+    web_root = Path(static_dir) if static_dir else release_dir / "web"
     monitor = PortScanMonitor(registry, scan_interval_seconds)
 
     class Handler(BaseHTTPRequestHandler):
@@ -150,7 +152,7 @@ def create_server(registry=None, host="127.0.0.1", port=None, static_dir=None, r
         def do_GET(self):
             parsed = urlsplit(self.path)
             if parsed.path == "/api/health":
-                return self._json(200, {"ok": True, "host": "127.0.0.1"})
+                return self._json(200, {"ok": True, "host": "127.0.0.1", "version": version})
             if parsed.path == "/api/projects":
                 try:
                     return self._json(200, registry.list_projects())

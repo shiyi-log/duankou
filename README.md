@@ -27,6 +27,30 @@ python3 server.py
 
 启动时会输出本机访问地址。打开该地址即可使用面板。停止服务不会释放登记端口；从面板显式删除项目登记后才会释放。
 
+## 通过 Fuwu 安装、升级和降级
+
+在本仓库目录运行以下命令。安装包来自 Fuwu 的 `duankou` 稳定频道，下载无需登录。
+
+```sh
+python3 fuwu_update.py versions
+python3 fuwu_update.py install
+python3 fuwu_update.py status
+python3 fuwu_update.py upgrade
+python3 fuwu_update.py downgrade 1.0.2
+```
+
+首次安装可用 `install --version X.Y.Z` 选择稳定频道的历史版本。升级只接受比当前安装更新的 stable 版本。降级只接受明确指定的较早稳定版，Fuwu 的 stable 指针维持原值。可降级范围以 `versions` 输出为准。GitHub 的 `v1.0.0` 和 `v1.0.1` 是旧的源码发布。
+
+安装器校验 Fuwu 的清单、`SHA256SUMS` 和安装包后，将代码安装到 `~/Library/Application Support/LocalPortManager/installation/releases/`。切换采用原子替换 `current` 链接，保留历史版本目录。各版本共用原有的 `registry.json`，项目端口登记随版本切换继续有效。
+
+如果面板已有 macOS LaunchAgent，可在首次安装后接管该服务。命令会检查旧配置和正在运行的面板。把示例标签替换为自己的 LaunchAgent 标签，并从旧服务入口所在的仓库运行。之后每次切换都会重启服务并核验运行版本，启动失败会恢复上一版。
+
+```sh
+python3 fuwu_update.py adopt-launch-agent com.shiyi.localportmanager
+```
+
+手工启动时，退出原来的前台进程，再运行 `python3 fuwu_update.py run` 启动当前版本。未接管 LaunchAgent 时，切换影响下一次启动。安装后也可以用安装目录下的 `current/fuwu_update.py` 执行更新。
+
 ## 端口使用约定
 
 1. 使用前先登记端口，并把端口配置写入对应项目。
@@ -70,7 +94,9 @@ node --test web/tests/*.test.mjs
 
 ## 发布
 
-提交到 `main` 和 Pull Request 会自动运行 Python 3.9 与最新稳定版 Python 测试，以及前端测试。正式版本使用 `v主版本.次版本.修订版本` 标签；推送标签后，发布工作流会再次运行全量测试，核对标签与 `VERSION` 一致，再创建 GitHub Release，附上源码 ZIP 和 SHA-256 校验文件。版本记录见 [CHANGELOG.md](CHANGELOG.md)。
+提交到 `main` 和 Pull Request 会自动运行 Python 3.9 与最新稳定版 Python 测试，以及前端测试。正式版本的标签由 `VERSION` 派生。发布工作流重新运行全量测试，校验标签提交后创建 GitHub Release，附上源码 ZIP 及校验文件和 Fuwu 所需的 `manifest.json`、`SHA256SUMS`、`duankou-python-X.Y.Z.tar.gz`。版本记录见 [CHANGELOG.md](CHANGELOG.md)。
+
+在 Fuwu 将项目 `duankou` 绑定到 `shiyi-log/duankou`。用发行管理的「立即检查并同步」导入首个带 Fuwu 制品的正式版，后续由 Fuwu 发现新发行。首版需手工导入，因为旧 GitHub Release 的源码资产没有 Fuwu 发行清单。
 
 ## 本地端口管理技能
 
@@ -85,7 +111,7 @@ cp skills/local-port-management/SKILL.md "$HOME/.codex/skills/local-port-managem
 
 ## API
 
-- `GET /api/health`
+- `GET /api/health`，返回监听地址、健康状态和该进程启动时的 `version`
 - `GET /api/ports`，返回最近监听快照及 `scan.interval_seconds`、`scan.scanned_at`、`scan.next_scan_at`、`scan.scanning`、`scan.error`
 - `POST /api/scan`，立即触发扫描并返回最新快照
 - `GET /api/projects`

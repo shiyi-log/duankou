@@ -29,6 +29,8 @@ jobs:
     steps:
       - name: 检出代码
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: 设置 Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -48,3 +50,12 @@ jobs:
 
       - name: 检查前端语法
         run: node --check web/app.js
+
+      - name: 构建并验证 Fuwu 制品
+        run: |
+          output="$RUNNER_TEMP/duankou-release"
+          asset="$(python scripts/package_release.py --revision "$(git rev-parse HEAD)" --output "$output")"
+          (cd "$output" && shasum -a 256 -c SHA256SUMS)
+          mkdir "$RUNNER_TEMP/duankou-smoke"
+          tar -xzf "$output/$asset" -C "$RUNNER_TEMP/duankou-smoke"
+          python "$RUNNER_TEMP/duankou-smoke/fuwu_update.py" --help
