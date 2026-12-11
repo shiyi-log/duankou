@@ -125,6 +125,8 @@ cp skills/local-port-management/SKILL.md "$HOME/.codex/skills/local-port-managem
 
 该技能指导 Codex 在选择或更改项目端口前检查共享登记表，并遵守项目端口归属。安装技能不会自动启动端口管理器。
 
+需要跨项目登记虚拟机、Docker、虚拟盘和目录，或核对归属与活跃历史时，可使用 [通用资源登记技能](skills/resource-registration/SKILL.md)。将整个 `skills/resource-registration` 目录复制到 `~/.codex/skills/` 后，可在其他项目中使用 `$resource-registration`。
+
 ## API
 
 - `GET /api/health`，返回监听地址、健康状态和该进程启动时的 `version`
