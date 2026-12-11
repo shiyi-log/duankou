@@ -36,8 +36,15 @@ test('区分探测登记、目录登记、无探测资源登记和虚拟盘改�
   assert.deepEqual(resourcePayload({ ...common, kind: 'disk', linkedVmId: 'vm1', detected: { provider: 'lima', native_key: 'disk1' } }), {
     name: '测试资源', kind: 'disk', provider: 'lima', native_key: 'disk1', project_ids: ['a', 'b'], linked_vm_id: 'vm1',
   });
-  assert.deepEqual(resourcePayload({ ...common, kind: 'disk', linkedVmId: '', existing: { id: 'disk1' } }), {
+  const existing = { id: 'disk1', linked_vm_id: 'archived-vm' };
+  assert.deepEqual(resourcePayload({ ...common, kind: 'disk', linkedVmId: 'archived-vm', existing }), {
+    name: '测试资源', project_ids: ['a', 'b'],
+  });
+  assert.deepEqual(resourcePayload({ ...common, kind: 'disk', linkedVmId: '', existing }), {
     name: '测试资源', project_ids: ['a', 'b'], linked_vm_id: null,
+  });
+  assert.deepEqual(resourcePayload({ ...common, kind: 'disk', linkedVmId: 'new-vm', existing }), {
+    name: '测试资源', project_ids: ['a', 'b'], linked_vm_id: 'new-vm',
   });
 });
 

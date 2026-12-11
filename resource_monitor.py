@@ -10,7 +10,9 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from directory_watch import DirectoryWatcher
 from resource_discovery import ResourceDiscoveryError, discover_project_processes, discover_resources
-from resource_store import ResourceConflictError, ResourceNotFoundError, ResourceValidationError
+from resource_store import (
+    ResourceConflictError, ResourceNotFoundError, ResourceValidationError, canonical_disk_path,
+)
 
 
 KINDS = {"vm", "container", "compose", "volume", "disk", "directory"}
@@ -31,6 +33,11 @@ def _local_path(path):
     except (OSError, RuntimeError, ValueError):
         pass
     return None
+
+
+def _disk_path(path):
+    resolved = _local_path(path)
+    return canonical_disk_path(resolved) if resolved is not None else None
 
 
 def _inside(root, paths):
@@ -189,17 +196,18 @@ class ResourceMonitor:
         disk_usage = {}
         for record in records:
             if record["kind"] == "disk" and record["state"] == "active":
-                path = _local_path(record.get("location"))
+                path = _disk_path(record.get("location"))
                 if path is not None:
                     signal = "mount" if record["provider"] == "hdiutil" else "attachment"
                     disk_usage.setdefault(path, set()).add(signal)
         for path in bind_paths:
-            disk_usage.setdefault(path, set()).add("container")
+            disk_usage.setdefault(canonical_disk_path(path), set()).add("container")
         watch_states = self.watcher.status()
         observations = {}
         for item in items:
             kind = item["kind"]
-            root = _local_path(item.get("path") or item.get("location"))
+            resolve = _disk_path if kind == "disk" else _local_path
+            root = resolve(item.get("path") or item.get("location"))
             if kind == "directory":
                 if root is None or not root.is_dir():
                     observation = _observation("unknown")
@@ -254,7 +262,7 @@ class ResourceMonitor:
         watch_states = self.watcher.status()
         registered_keys = {resource_key(item) for item in records if not item["archived"]}
         registered_disks = {
-            _local_path(item.get("path") or item.get("location"))
+            _disk_path(item.get("path") or item.get("location"))
             for item in records if item["kind"] == "disk" and not item["archived"]
         }
         registered_disks.discard(None)
@@ -271,7 +279,7 @@ class ResourceMonitor:
                 {**item, "id": None, "path": item.get("location"), "project_ids": []}
                 for item in candidates
                 if resource_key(item) not in registered_keys and (kind is None or item["kind"] == kind)
-                and not (item["kind"] == "disk" and _local_path(item.get("location")) in registered_disks)
+                and not (item["kind"] == "disk" and _disk_path(item.get("location")) in registered_disks)
             )
         return {"items": result, "sources": sources, "scan": scan}
 
@@ -297,7 +305,7 @@ class ResourceMonitor:
                 "metadata": discovered.get("metadata", {}),
             }
             if discovered["kind"] == "disk":
-                path = _local_path(discovered.get("location"))
+                path = _disk_path(discovered.get("location"))
                 if path is not None:
                     payload["path"] = str(path)
         saved = self.store.create_resource(payload)
