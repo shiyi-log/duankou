@@ -2,7 +2,23 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   activityQuery, directoryBatchPayload, durationText, filterResources, parseDirectoryRoots, resourcePayload,
+  sortDirectories, usageBytes, usageChange, usageDays,
 } from '../resources.js';
+
+test('占用趋势跨年按自然日排列，保留空缺和零值，每天取最后一条有效样本', () => {
+  const today = new Date(2026, 0, 2, 8);
+  const point = (day, bytes, hour = 12) => ({ at: new Date(2026, 0, day, hour).getTime() / 1000, bytes });
+  const days = usageDays([point(-30, 400), point(0, 220), point(0, 120, 8),
+    point(1, -1), point(2, 0, 6), point(2, null, 7), point(3, 150)], today);
+  assert.equal(days.length, 30);
+  assert.equal(days[0].label, '12/4');
+  assert.equal(days[27].label, '12/31');
+  assert.equal(days[28].label, '1/1');
+  assert.equal(days[28].sample, undefined);
+  assert.equal(days[29].label, '1/2');
+  assert.deepEqual(days.filter((day) => day.sample).map((day) => day.sample.bytes), [220, 0]);
+  assert.equal(today.getHours(), 8);
+});
 
 test('资源筛选组合区分发现、登记和归档，支持共享目录按多个项目查找', () => {
   const directory = { id: 'd', kind: 'directory', name: '编译目录', path: '/work/shared', project_ids: ['a', 'b'], state: 'active' };
@@ -138,4 +154,65 @@ test('扫描范围按行解析绝对路径并去重，空列表关闭扫描，�
   const roots = Array.from({ length: 32 }, (_, index) => '/root/' + index);
   assert.deepEqual(parseDirectoryRoots([...roots, roots[0]].join('\n')), roots);
   assert.throws(() => parseDirectoryRoots([...roots, '/extra'].join('\n')));
+});
+
+test('目录占用按二进制单位展示，保留零值、单位边界和两位小数以内的精度', () => {
+  assert.equal(usageBytes(0), '0 B');
+  assert.equal(usageBytes(1023), '1023 B');
+  assert.equal(usageBytes(1024), '1 KiB');
+  assert.equal(usageBytes(1536), '1.5 KiB');
+  assert.equal(usageBytes(1777), '1.74 KiB');
+  assert.equal(usageBytes(1024 ** 2), '1 MiB');
+  assert.equal(usageBytes(1024 ** 3), '1 GiB');
+  assert.equal(usageBytes(1024 ** 4), '1 TiB');
+  assert.equal(usageBytes(1024 ** 5), '1 PiB');
+  assert.equal(usageBytes(-1), '—');
+});
+
+test('近七天占用变化保留增减方向，缺少基准或无效数字显示未知', () => {
+  assert.equal(usageChange(0), '0 B');
+  assert.equal(usageChange(256), '+256 B');
+  assert.equal(usageChange(-1536), '−1.5 KiB');
+  assert.equal(usageChange(2 * 1024 ** 3), '+2 GiB');
+  for (const value of [null, undefined, '0', false, NaN, Infinity, -Infinity]) {
+    assert.equal(usageBytes(value), '—');
+    assert.equal(usageChange(value), '—');
+  }
+});
+
+test('目录占用和增量各自排序，零值参与、缺失值始终靠后，同值保持原顺序', () => {
+  const items = Object.freeze(['new', 'empty', 'down', 'up', 'same'].map((id) => ({ id, kind: 'directory' })));
+  const usage = {
+    new: { status: 'ok', bytes: 200, change_7d: null },
+    empty: { status: 'ok', bytes: 0, change_7d: 0 },
+    down: { status: 'ok', bytes: 100, change_7d: -50 },
+    up: { status: 'ok', bytes: 100, change_7d: 50 },
+    same: { status: 'ok', bytes: 50, change_7d: 0 },
+  };
+  const ordered = (order) => sortDirectories(items, usage, order).map((item) => item.id);
+  assert.deepEqual(ordered('size-desc'), ['new', 'down', 'up', 'same', 'empty']);
+  assert.deepEqual(ordered('size-asc'), ['empty', 'same', 'down', 'up', 'new']);
+  assert.deepEqual(ordered('change-desc'), ['up', 'empty', 'same', 'down', 'new']);
+  assert.deepEqual(ordered('change-asc'), ['down', 'empty', 'same', 'up', 'new']);
+  assert.deepEqual(ordered(''), ['new', 'empty', 'down', 'up', 'same']);
+});
+
+test('混合资源排序只采纳已登记且完整的目录样本，其他项原序后置', () => {
+  const valid = { id: 'valid', kind: 'directory' };
+  const missing = [
+    { id: 'vm', kind: 'vm' },
+    { id: 'archived', kind: 'directory', archived: true },
+    { id: null, kind: 'directory' },
+    { id: 'partial', kind: 'directory' },
+    { id: 'unavailable', kind: 'directory' },
+    { id: 'pending', kind: 'directory' },
+  ];
+  const sample = { status: 'ok', bytes: 100, change_7d: -10 };
+  const usage = {
+    valid: { status: 'ok', bytes: 1, change_7d: 1 }, vm: sample, archived: sample, null: sample,
+    partial: { ...sample, status: 'partial' }, unavailable: { ...sample, status: 'unavailable' },
+  };
+  for (const order of ['size-desc', 'size-asc', 'change-desc', 'change-asc']) {
+    assert.deepEqual(sortDirectories([...missing, valid], usage, order), [valid, ...missing]);
+  }
 });

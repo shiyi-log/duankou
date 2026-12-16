@@ -1,6 +1,7 @@
 """持久化本机资源、项目归属及可核实的活跃时段。"""
 
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -14,6 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from directory_inventory import directory_status
+from directory_usage import DEFERRED_ERROR, SKIPPED_ERROR, _LIMIT_ERROR
 
 
 RESOURCE_KINDS = frozenset({"vm", "container", "compose", "volume", "disk", "directory"})
@@ -23,7 +25,9 @@ DIRECTORY_CATEGORIES = frozenset({
 })
 SAMPLE_GAP_SECONDS = 90
 FILE_WINDOW_SECONDS = 300
-WEEK_SECONDS = 7 * 24 * 60 * 60
+DAY_SECONDS = 24 * 60 * 60
+WEEK_SECONDS = 7 * DAY_SECONDS
+USAGE_DAYS = 30
 PAGE_SIZE = 50
 
 _SCHEMA = """
@@ -94,6 +98,18 @@ CREATE TABLE IF NOT EXISTS port_directory_bindings (
     resource_id TEXT NOT NULL REFERENCES resources(id),
     path TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS directory_usage_samples (
+    subject TEXT NOT NULL,
+    measured_at REAL NOT NULL,
+    status TEXT NOT NULL,
+    bytes INTEGER,
+    error TEXT,
+    measured_count INTEGER,
+    total_count INTEGER,
+    coverage TEXT,
+    PRIMARY KEY (subject, measured_at)
+);
+CREATE INDEX IF NOT EXISTS directory_usage_expiry ON directory_usage_samples(measured_at);
 """
 
 
@@ -176,6 +192,10 @@ def _sqlite_inode(value):
     return value if value < 2 ** 63 else value - 2 ** 64
 
 
+def _directory_identity(row):
+    return row["device"], row["inode"] % (2 ** 64) if row["inode"] is not None else None
+
+
 def _directory(value, *, must_exist):
     path = _path(value)
     home = Path.home().resolve()
@@ -231,6 +251,83 @@ def _scan_roots(values):
 
 def _encode(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
+
+
+def _usage_subjects(roots):
+    # 合计的身份包含全部测量根，增删登记或复用路径后不能沿用旧的增长基线。
+    items = {
+        key: hashlib.sha256(_encode([key, path, identity]).encode()).hexdigest()
+        for key, (path, identity) in roots.items()
+    }
+    total = hashlib.sha256(_encode(sorted(items.values())).encode()).hexdigest()
+    return items, "total:" + total
+
+
+def _usage_sample(result):
+    if not isinstance(result, dict) or result.get("status") not in ("ok", "partial", "unavailable"):
+        raise ResourceValidationError("目录占用测量状态无效")
+    status, size = result["status"], result.get("bytes")
+    if size is not None and (type(size) is not int or not 0 <= size < 2 ** 63):
+        raise ResourceValidationError("目录占用须为非负整数字节数")
+    if (status == "ok" and size is None) or (status == "unavailable" and size is not None):
+        raise ResourceValidationError("目录占用与测量状态不符")
+    return status, size, _text(result.get("error"), "测量说明", 512, required=False)
+
+
+def _usage_detail(connection, subject):
+    row = connection.execute(
+        """SELECT status, bytes, error, measured_at, measured_count, total_count, coverage
+           FROM directory_usage_samples WHERE subject = ? ORDER BY measured_at DESC LIMIT 1""",
+        (subject,),
+    ).fetchone()
+    if row is None:
+        return None
+    detail = dict(row)
+    if row["error"] in {DEFERRED_ERROR, _LIMIT_ERROR}:
+        attempted_at, marker = row["measured_at"], row["error"]
+        previous = connection.execute(
+            """SELECT status, bytes, error, measured_at, measured_count, total_count, coverage
+               FROM directory_usage_samples
+               WHERE subject = ? AND status = 'ok' AND measured_at < ?
+               ORDER BY measured_at DESC LIMIT 1""", (subject, row["measured_at"]),
+        ).fetchone()
+        if previous:
+            row = previous
+            detail = dict(row)
+            detail.update(attempted_at=attempted_at, error=marker,
+                          retry_after_limit=marker == _LIMIT_ERROR, deferred=marker == DEFERRED_ERROR)
+        else:
+            detail.update(attempted_at=attempted_at, retry_after_limit=marker == _LIMIT_ERROR,
+                          deferred=marker == DEFERRED_ERROR)
+    coverage = detail.pop("coverage")
+    if detail["total_count"] is None:
+        del detail["measured_count"], detail["total_count"]
+    latest = row["measured_at"]
+    detail.update(change_7d=None, baseline_at=None)
+    if coverage is not None:
+        target = latest - WEEK_SECONDS
+        baseline = connection.execute(
+            """SELECT measured_at, bytes FROM directory_usage_samples
+               WHERE subject = ? AND coverage = ? AND measured_at BETWEEN ? AND ?
+               ORDER BY measured_at DESC LIMIT 1""",
+            (subject, coverage, target - DAY_SECONDS, target),
+        ).fetchone()
+        if baseline is not None:
+            detail.update(change_7d=row["bytes"] - baseline["bytes"], baseline_at=baseline["measured_at"])
+    # 保留同一天的多次原始采样供七天基线查询。趋势只展示每个本机自然日的末次完整采样。
+    trend = connection.execute(
+        """SELECT measured_at AS at, bytes FROM directory_usage_samples
+           WHERE subject = ? AND measured_at IN (
+               SELECT MAX(measured_at) FROM directory_usage_samples
+               WHERE subject = ? AND coverage = ?
+               AND date(measured_at, 'unixepoch', 'localtime') >= date(?, 'unixepoch', 'localtime', ?)
+               GROUP BY date(measured_at, 'unixepoch', 'localtime')
+           ) ORDER BY measured_at DESC LIMIT ?""",
+        (subject, subject, coverage if row["total_count"] is not None else "ok",
+         latest, f"-{USAGE_DAYS - 1} days", USAGE_DAYS),
+    )
+    detail["trend"] = list(reversed([dict(point) for point in trend]))
+    return detail
 
 
 def _metadata(kind, metadata, payload):
@@ -379,9 +476,81 @@ class ResourceStore:
     def directory_identities(self):
         with self._connection() as connection:
             return {
-                row["id"]: (row["device"], row["inode"] % (2 ** 64) if row["inode"] is not None else None)
+                row["id"]: _directory_identity(row)
                 for row in connection.execute("SELECT id, device, inode FROM resources WHERE kind = 'directory'")
             }
+
+    @staticmethod
+    def _usage_roots(connection):
+        return {
+            row["id"]: (row["path"], _directory_identity(row))
+            for row in connection.execute(
+                "SELECT id, path, device, inode FROM resources WHERE kind = 'directory' AND archived_at IS NULL",
+            )
+        }
+
+    def directory_usage_roots(self):
+        with self._connection() as connection:
+            return self._usage_roots(connection)
+
+    def record_directory_usage(self, roots, results, summary, observed_at):
+        """将同一轮的根目录与去重合计一并提交，保留不可用状态而不补零。"""
+        observed_at = _timestamp(observed_at)
+        if not isinstance(roots, dict) or not isinstance(results, dict) or roots.keys() != results.keys():
+            raise ResourceValidationError("测量结果未覆盖登记目录")
+        with self._connection(write=True) as connection:
+            if self._usage_roots(connection) != roots:
+                raise ResourceConflictError("登记目录已变化，请重新测量")
+            connection.execute(
+                "DELETE FROM directory_usage_samples WHERE measured_at < ?",
+                (observed_at - (USAGE_DAYS + 1) * DAY_SECONDS,),
+            )
+            if not roots:
+                return
+            subjects, total = _usage_subjects(roots)
+            samples = []
+            measured = []
+            for key, (path, identity) in roots.items():
+                sample = _usage_sample(results[key])
+                if results[key].get("skipped") is True:
+                    if sample[0] != "partial" or sample[1] is not None or sample[2] != SKIPPED_ERROR:
+                        raise ResourceValidationError("跳过目录的统计结果无效")
+                    continue
+                if results[key].get("deferred") is True or results[key].get("retry_after_limit") is True:
+                    if sample[0] != "partial" or sample[1] is not None:
+                        raise ResourceValidationError("待重试目录的统计结果无效")
+                    samples.append((subjects[key], observed_at, *sample, None, None, None))
+                    continue
+                if sample[1] is not None and directory_status(path, identity) != "ok":
+                    raise ResourceConflictError("目录身份已变化或不可访问，请重新测量")
+                if sample[0] == "ok":
+                    measured.append(subjects[key])
+                samples.append((subjects[key], observed_at, *sample, None, None, "ok" if sample[0] == "ok" else None))
+            combined = _usage_sample(summary)
+            if combined[0] == "ok" and len(measured) != len(roots):
+                raise ResourceValidationError("部分目录未完整测量，合计不可标记为完整")
+            # 合计只包括完整测量项。即使完成数量相同，也必须核对成功目录的集合。
+            coverage = None
+            if measured and combined[1] is not None:
+                coverage = hashlib.sha256(_encode(sorted(measured)).encode()).hexdigest()
+            samples.append((total, observed_at, *combined, len(measured), len(roots), coverage))
+            connection.executemany(
+                """INSERT OR REPLACE INTO directory_usage_samples
+                   (subject, measured_at, status, bytes, error, measured_count, total_count, coverage)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""", samples,
+            )
+
+    def directory_usage(self):
+        """在同一个 SQLite 读快照中返回当前登记范围的空间统计和历史。"""
+        with self._connection() as connection:
+            connection.execute("BEGIN")
+            subjects, total = _usage_subjects(self._usage_roots(connection))
+            items = {}
+            for key, subject in subjects.items():
+                detail = _usage_detail(connection, subject)
+                if detail is not None:
+                    items[key] = detail
+            return {"items": items, "summary": _usage_detail(connection, total) if subjects else None}
 
     def directory_settings(self):
         with self._connection() as connection:

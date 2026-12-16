@@ -31,6 +31,8 @@ const hasPathIssue = (item) => item.kind === 'directory' && Boolean(item.directo
   && !['ok', 'unknown'].includes(item.directory_status);
 const COMMON_STATES = { active: '活跃', inactive: '未活跃', unknown: '待确认' };
 const PAGE_SIZE = 40;
+const USAGE_API = '/api/resources/directories/usage';
+const SIZE_UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
 const dateFormat = new Intl.DateTimeFormat('zh-CN', {
   year: 'numeric', month: '2-digit', day: '2-digit',
   hour: '2-digit', minute: '2-digit', hour12: false,
@@ -48,6 +50,59 @@ export function durationText(seconds) {
 
 function timeText(seconds) {
   return typeof seconds === 'number' && Number.isFinite(seconds) ? dateFormat.format(seconds * 1000) : '—';
+}
+
+export function usageBytes(value) {
+  if (!Number.isFinite(value) || value < 0) return '—';
+  let index = 0;
+  while (value >= 1024 && index < SIZE_UNITS.length - 1) {
+    value /= 1024;
+    index += 1;
+  }
+  return `${Number(value.toFixed(2))} ${SIZE_UNITS[index]}`;
+}
+
+export function usageChange(value) {
+  if (!Number.isFinite(value)) return '—';
+  return (value > 0 ? '+' : value < 0 ? '−' : '') + usageBytes(Math.abs(value));
+}
+
+function directoryUsage(item, usageById) {
+  return item.kind === 'directory' && item.id && !item.archived ? usageById?.[item.id] : null;
+}
+
+export function sortDirectories(items, usageById, order) {
+  if (!['size-desc', 'size-asc', 'change-desc', 'change-asc'].includes(order)) return items;
+  const field = order.startsWith('size') ? 'bytes' : 'change_7d';
+  const direction = order.endsWith('desc') ? -1 : 1;
+  function value(item) {
+    const usage = directoryUsage(item, usageById);
+    return usage?.status === 'ok' && Number.isFinite(usage[field]) ? usage[field] : null;
+  }
+  return [...items].sort((a, b) => {
+    const left = value(a);
+    const right = value(b);
+    if (left === null || right === null) return Number(left === null) - Number(right === null);
+    return direction * (left - right);
+  });
+}
+
+// 以本机自然日对齐样本，保留缺测日期。夏令时切换时一天可能不是 24 小时。
+export function usageDays(trend = [], today = new Date()) {
+  const date = new Date(today);
+  date.setHours(0, 0, 0, 0);
+  date.setDate(date.getDate() - 29);
+  const samples = new Map();
+  for (const sample of trend) {
+    if (!Number.isFinite(sample.at) || !Number.isFinite(sample.bytes) || sample.bytes < 0) continue;
+    const day = new Date(sample.at * 1000).setHours(0, 0, 0, 0);
+    if (!samples.has(day) || sample.at > samples.get(day).at) samples.set(day, sample);
+  }
+  return Array.from({ length: 30 }, () => {
+    const entry = { label: `${date.getMonth() + 1}/${date.getDate()}`, sample: samples.get(date.getTime()) };
+    date.setDate(date.getDate() + 1);
+    return entry;
+  });
 }
 
 function stateLabel(item) {
@@ -174,6 +229,7 @@ function mountWorkspace(document) {
     loadedArchive: false, listError: '', projectError: '', scan: {}, archiveError: '',
     editor: null, detail: null, history: { requestId: 0, next: null, from: '', to: '' },
     settings: null, selected: new Set(), pageCandidates: [], batch: null,
+    usage: null, usageError: '', requestingUsage: false, usageGraph: '',
   };
 
   function setMessage(id, value = '', isError = false) {
@@ -214,7 +270,75 @@ function mountWorkspace(document) {
     filter.value = [...filter.options].some((item) => item.value === value) ? value : '';
   }
 
-  function renderResourceRow(item) {
+  function renderUsage() {
+    const { volume, summary, scan } = view.usage || {};
+    const scanning = view.requestingUsage || scan?.scanning;
+    const empty = view.loaded && !view.listError && !view.resources.some((r) => r.kind === 'directory' && r.id);
+    $('scan-usage').disabled = Boolean(scanning || empty);
+    $('scan-usage').textContent = scanning ? '统计中…' : '刷新统计';
+    $('usage-status').textContent = scanning ? (summary ? '后台统计中，保留上次结果' : '正在统计已登记目录')
+      : empty ? '暂未登记目录' : summary ? `上次统计 ${timeText(summary.measured_at)}` : '暂无统计';
+    const capacity = $('usage-capacity');
+    capacity.hidden = !volume?.total_bytes;
+    if (volume?.total_bytes) {
+      capacity.max = volume.total_bytes;
+      capacity.value = volume.used_bytes;
+    }
+    $('usage-free').textContent = volume ? `${usageBytes(volume.free_bytes)} 可用` : '—';
+    $('usage-volume').textContent = volume
+      ? `已用 ${usageBytes(volume.used_bytes)}，共 ${usageBytes(volume.total_bytes)}` : '卷信息暂不可用';
+    $('usage-total').textContent = usageBytes(summary?.bytes);
+    $('usage-coverage').textContent = summary
+      ? `已统计 ${summary.measured_count} / ${summary.total_count} 个目录` : '等待目录统计';
+    $('usage-delta').textContent = usageChange(summary?.change_7d);
+    $('usage-baseline').textContent = summary?.baseline_at ? `对比 ${timeText(summary.baseline_at)}`
+      : summary?.bytes == null ? '尚无有效统计' : '尚无同一范围的 7 天可比历史';
+    setMessage('usage-error', view.usageError || scan?.error || summary?.error || '');
+  }
+
+  function renderUsageDetail(item) {
+    const visible = item.kind === 'directory' && !item.archived;
+    $('usage-detail').hidden = !visible;
+    if (!visible) return;
+    const usage = directoryUsage(item, view.usage?.items);
+    $('usage-detail-info').textContent = !usage ? view.usageError || '暂无占用记录。'
+      : usage.status !== 'ok' ? usage.error || '未取得本次完整统计。'
+        : [`占用 ${usageBytes(usage.bytes)}`, `统计于 ${timeText(usage.measured_at)}`,
+          usage.deferred || usage.retry_after_limit ? '本轮未完成，显示上次完整统计' : '',
+          usage.baseline_at ? `较 ${timeText(usage.baseline_at)} 变化 ${usageChange(usage.change_7d)}` : '尚无 7 天可比历史'].join(' · ');
+    const days = usageDays(usage?.trend);
+    // 定时刷新资源状态时保留用户在图中选中的日期和键盘焦点。
+    const signature = JSON.stringify([item.id, days]);
+    if (signature === view.usageGraph) return;
+    view.usageGraph = signature;
+    const samples = days.filter((day) => day.sample);
+    $('usage-figure').hidden = !samples.length;
+    if (!samples.length) return;
+    const max = Math.max(1, ...samples.map((day) => day.sample.bytes));
+    $('usage-start').textContent = days[0].label;
+    $('usage-end').textContent = days[days.length - 1].label;
+    const bars = $('usage-bars');
+    const select = (button) => {
+      bars.querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed', 'false');
+      button.setAttribute('aria-pressed', 'true');
+      $('usage-reading').textContent = button.title;
+    };
+    bars.replaceChildren(...days.map(({ sample }) => {
+      if (!sample) return el('span');
+      const button = el('button');
+      button.type = 'button';
+      button.title = `${timeText(sample.at)} · ${usageBytes(sample.bytes)}`;
+      button.setAttribute('aria-label', button.title);
+      button.setAttribute('aria-pressed', 'false');
+      append(button, 'span').style.height = `${100 * sample.bytes / max}%`;
+      for (const event of ['focus', 'click', 'pointerenter']) button.addEventListener(event, () => select(button));
+      return button;
+    }));
+    const buttons = bars.querySelectorAll('button');
+    select(buttons[buttons.length - 1]);
+  }
+
+  function renderResourceRow(item, showUsage) {
     const row = el('tr');
     const first = append(row, 'td');
     if (isCandidate(item)) {
@@ -249,6 +373,16 @@ function mountWorkspace(document) {
       append(owners, 'span', `建议归属  ${ownersText(item.suggested_project_ids).join('、')}`, 'resource-observation');
     }
     if (!owners.hasChildNodes()) append(owners, 'span', '未分配', 'resource-observation');
+    if (showUsage) {
+      const usage = directoryUsage(item, view.usage?.items);
+      const size = !item.id ? '—' : !usage ? '暂无数据' : usage.status === 'ok' ? usageBytes(usage.bytes)
+        : usage.status === 'partial' ? '不完整' : '不可用';
+      const cell = append(row, 'td', size, 'resource-time');
+      cell.dataset.label = '磁盘占用';
+      if (usage) cell.title = usage.error || `统计于 ${timeText(usage.measured_at)}`;
+      const change = usage?.status === 'ok' ? usageChange(usage.change_7d) : '—';
+      append(row, 'td', change, 'resource-time').dataset.label = '7 天变化';
+    }
     const state = append(row, 'td');
     state.dataset.label = '活跃状态';
     const flavor = COMMON_STATES[item.state] && !item.archived ? item.state : item.archived ? 'inactive' : 'unknown';
@@ -289,6 +423,8 @@ function mountWorkspace(document) {
     const names = new Map(view.projects.map((item) => [item.id, item.name]));
     const kind = $('filter-resource-kind').value;
     const directories = kind === 'directory';
+    const showUsage = directories && ['registered', 'all'].includes(view.scope);
+    for (const id of ['usage-order-field', 'usage-size-heading', 'usage-change-heading']) $(id).hidden = !showUsage;
     $('directory-tools').hidden = !view.settings;
     $('directory-filters').hidden = !directories;
     $('pending-directories').textContent = view.scan.scanned_at && !view.scan.error
@@ -296,7 +432,7 @@ function mountWorkspace(document) {
     const issues = view.resources.filter((item) => item.id && hasPathIssue(item)).length;
     $('directory-issues').textContent = view.scan.scanned_at && !view.scan.error ? issues : '—';
     $('show-directory-issues').classList.toggle('directory-problem', issues > 0);
-    const matches = filterResources(chosen, {
+    const filtered = filterResources(chosen, {
       scope: view.scope,
       kind,
       category: directories && $('filter-directory-category').value,
@@ -305,6 +441,7 @@ function mountWorkspace(document) {
       state: $('filter-resource-state').value,
       search: $('search-resources').value,
     }, names);
+    const matches = showUsage ? sortDirectories(filtered, view.usage?.items, $('usage-order').value) : filtered;
     const totalPages = Math.max(1, Math.ceil(matches.length / PAGE_SIZE));
     view.page = Math.min(view.page, totalPages - 1);
     const start = view.page * PAGE_SIZE;
@@ -315,7 +452,7 @@ function mountWorkspace(document) {
     view.pageCandidates = page.filter(isCandidate);
     renderSelection();
     const rows = $('resource-rows');
-    rows.replaceChildren(...page.map(renderResourceRow));
+    rows.replaceChildren(...page.map((item) => renderResourceRow(item, showUsage)));
     if (active) [...rows.querySelectorAll('[data-resource-key]')].find((node) => node.dataset.resourceKey === active)?.focus({ preventScroll: true });
     const hasLoaded = view.scope === 'archived' ? view.loadedArchive : view.loaded;
     const failure = view.scope === 'archived' ? view.archiveError : view.listError;
@@ -355,9 +492,16 @@ function mountWorkspace(document) {
     const requests = [
       request('/api/resources?scope=all'),
       request('/api/resource-projects'),
+      request(USAGE_API),
     ];
     if (readArchive) requests.push(request('/api/resources?scope=archived'));
-    const [resources, projects, archived] = await Promise.allSettled(requests);
+    const [resources, projects, usage, archived] = await Promise.allSettled(requests);
+    if (usage.status === 'fulfilled' && usage.value?.scan) {
+      view.usage = usage.value;
+      view.usageError = '';
+    } else {
+      view.usageError = view.usage ? '无法读取磁盘统计，显示上次结果。' : '无法读取磁盘统计，正在重试。';
+    }
     if (resources.status === 'fulfilled') {
       view.resources = resources.value.items || [];
       view.settings = resources.value.directory_settings;
@@ -371,6 +515,7 @@ function mountWorkspace(document) {
       view.listError = resources.reason.message;
       $('scan-summary').textContent = '无法连接资源接口，正在重试';
     }
+    renderUsage();
     $('resource-service').classList.toggle('is-offline', Boolean(view.listError));
     $('resource-connection').textContent = view.listError ? '未连接' : '本机运行';
     if (projects.status === 'fulfilled') {
@@ -487,6 +632,7 @@ function mountWorkspace(document) {
 
   function renderDetail(item) {
     view.detail = item;
+    renderUsageDetail(item);
     $('resource-detail-title').textContent = item.name;
     const linked = item.linked_vm_id ? view.resources.find((candidate) => candidate.id === item.linked_vm_id) : null;
     const fields = [
@@ -647,6 +793,24 @@ function mountWorkspace(document) {
   }
 
   const poller = createSnapshotPoller(loadWorkspace, { intervalMs: 5000 });
+  listen('show-usage', 'click', () => {
+    $('usage-order').value = 'size-desc';
+    showDirectories('registered', '');
+    $('inventory-title').scrollIntoView({ block: 'start' });
+  });
+  listen('scan-usage', 'click', async () => {
+    view.requestingUsage = true;
+    renderUsage();
+    try {
+      await request(USAGE_API, 'POST', {});
+      await poller.refresh(loadWorkspace);
+    } catch {
+      view.usageError = '未能刷新统计，请稍后重试。';
+    } finally {
+      view.requestingUsage = false;
+      renderUsage();
+    }
+  });
   listen('show-pending-directories', 'click', () => showDirectories('discovered', ''));
   listen('show-directory-issues', 'click', () => showDirectories('registered', 'issues'));
   listen('select-page-directories', 'change', (event) => {
@@ -694,7 +858,7 @@ function mountWorkspace(document) {
 
   for (const node of controls) node.addEventListener('click', () => changeScope(node.dataset.resourceScope));
   for (const id of ['filter-resource-kind', 'filter-resource-project', 'filter-resource-state', 'search-resources',
-    'filter-directory-category', 'filter-directory-status']) {
+    'filter-directory-category', 'filter-directory-status', 'usage-order']) {
     listen(id, id === 'search-resources' ? 'input' : 'change', () => {
       if (id === 'filter-resource-kind') {
         $('filter-directory-category').value = '';

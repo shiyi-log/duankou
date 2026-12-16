@@ -15,6 +15,7 @@ from resource_discovery import ResourceDiscoveryError, discover_project_processe
 from resource_store import (
     ResourceConflictError, ResourceNotFoundError, ResourceValidationError, canonical_disk_path,
 )
+from usage_monitor import UsageMonitor
 
 
 KINDS = {"vm", "container", "compose", "volume", "disk", "directory"}
@@ -71,6 +72,7 @@ class ResourceMonitor:
         directories=discover_directories,
     ):
         self.store = store
+        self.usage = UsageMonitor(store, clock=wall_clock)
         self.registry = registry
         self.providers = providers
         self.processes = processes
@@ -118,6 +120,7 @@ class ResourceMonitor:
         self._wake.set()
         if self._thread is not None:
             self._thread.join(timeout=2)
+        self.usage.stop()
         self.watcher.stop()
 
     def request_scan(self):
@@ -134,6 +137,10 @@ class ResourceMonitor:
             self._wake.clear()
             if not self._stop.is_set():
                 self.scan()
+                try:
+                    self.usage.request(automatic=True)
+                except Exception as exc:
+                    logging.warning("空间统计调度失败（%s）", type(exc).__name__)
 
     def scan(self):
         with self._lock:
@@ -504,6 +511,13 @@ def handle_resource_request(handler, monitor):
         if items == ["api", "resources", "scan"] and method == "POST":
             monitor.request_scan()
             return handler._json(202, {"accepted": True})
+        if items == ["api", "resources", "directories", "usage"]:
+            if method == "GET":
+                return handler._json(200, monitor.usage.snapshot())
+            if method == "POST":
+                if payload:
+                    raise ResourceValidationError("仅可统计已登记目录，无需指定路径")
+                return handler._json(202, {"accepted": monitor.usage.request()})
         if items == ["api", "resources", "directories", "settings"] and method == "PATCH":
             return handler._json(200, monitor.set_directory_roots(payload))
         if items == ["api", "resources", "directories", "batch"] and method == "POST":

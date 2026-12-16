@@ -186,9 +186,16 @@ class ResourceMonitorTests(unittest.TestCase):
         self.assertTrue(request(endpoint, "DELETE")[1]["archived"])
         self.assertEqual(request("/api/resources?scope=archived")[1]["items"][0]["id"], item["id"])
         self.assertEqual(request("/api/projects")[0], 200)
+        usage = "/api/resources/directories/usage"
+        self.assertEqual(request(usage)[1]["scan"]["interval_seconds"], 86400)
+        self.assertEqual(request(usage, "POST", {})[0], 202)
+        with self.assertRaises(HTTPError) as invalid:
+            request(usage, "POST", {"path": str(self.root)})
+        self.assertEqual(invalid.exception.code, 400)
+        invalid.exception.close()
         settings = "/api/resources/directories/settings"
         batch = "/api/resources/directories/batch"
-        for path, method in ((settings, "PATCH"), (batch, "POST")):
+        for path, method in ((settings, "PATCH"), (batch, "POST"), (usage, "POST")):
             with self.assertRaises(HTTPError) as error:
                 request(path, method, {}, "https://example.com")
             self.assertEqual(error.exception.code, 403)

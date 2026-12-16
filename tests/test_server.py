@@ -65,6 +65,7 @@ class PortManagerApiTests(unittest.TestCase):
                 {"port": 62003},
             )
 
+        raised.exception.close()
         self.assertEqual(raised.exception.code, 403)
 
     def test_project_cannot_reuse_another_assignment(self):
@@ -73,12 +74,14 @@ class PortManagerApiTests(unittest.TestCase):
         with self.assertRaises(HTTPError) as raised:
             self.request_json("/api/projects", "POST", {"name": "Second", "ports": [62004], "path": self.temp_dir.name})
 
+        raised.exception.close()
         self.assertEqual(raised.exception.code, 409)
 
     def test_list_payload_is_rejected_with_bad_request(self):
         with self.assertRaises(HTTPError) as raised:
             self.request_json("/api/projects", "POST", ["API", 62004])
 
+        raised.exception.close()
         self.assertEqual(raised.exception.code, 400)
 
     def test_cross_origin_write_is_rejected(self):
@@ -92,6 +95,7 @@ class PortManagerApiTests(unittest.TestCase):
         with self.assertRaises(HTTPError) as raised:
             urlopen(request, timeout=3)
 
+        raised.exception.close()
         self.assertEqual(raised.exception.code, 403)
 
     def test_server_refuses_non_loopback_binding(self):
@@ -102,6 +106,7 @@ class PortManagerApiTests(unittest.TestCase):
         with self.assertRaises(HTTPError) as raised:
             self.request_json("/api/projects", "POST", {"name": "Missing path", "ports": [62006]})
 
+        raised.exception.close()
         self.assertEqual(raised.exception.code, 400)
 
     def test_host_header_must_match_loopback_service(self):
@@ -113,6 +118,7 @@ class PortManagerApiTests(unittest.TestCase):
         with self.assertRaises(HTTPError) as raised:
             urlopen(request, timeout=3)
 
+        raised.exception.close()
         self.assertEqual(raised.exception.code, 403)
 
     def test_ports_endpoint_exposes_scan_metadata_and_manual_scan(self):

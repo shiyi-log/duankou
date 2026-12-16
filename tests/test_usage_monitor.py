@@ -1,0 +1,162 @@
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from directory_usage import measure_directories
+from resource_store import ResourceStore
+from usage_monitor import INTERVAL, UsageMonitor
+
+
+class UsageMonitorTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.path = self.root / "demo"
+        self.path.mkdir()
+        (self.path / "payload").write_bytes(b"x" * 8192)
+        self.now = 1800000000
+        self.store = ResourceStore(self.root / "store.db", clock=lambda: self.now)
+        self.entry = self.store.create_resource({"kind": "directory", "name": "示例", "path": str(self.path)})
+        self.monitor = self.make_monitor()
+
+    def make_monitor(self, **kwargs):
+        instance = UsageMonitor(self.store, clock=lambda: self.now, **kwargs)
+        self.addCleanup(instance.stop)
+        return instance
+
+    def wait_for_result(self, instance):
+        for _ in range(300):
+            result = instance.snapshot()
+            if not result["scan"]["scanning"]:
+                return result
+            time.sleep(0.01)
+        self.fail("空间统计未结束")
+
+    def test_reuses_fresh_sample_across_restarts_and_refreshes_on_schedule(self):
+        self.assertTrue(self.monitor.request(automatic=True))
+        result = self.wait_for_result(self.monitor)
+        self.assertEqual(result["summary"]["bytes"], result["items"][self.entry["id"]]["bytes"])
+        self.assertIsNone(result["summary"]["change_7d"])
+        self.assertGreater(result["volume"]["total_bytes"], 0)
+        other = self.make_monitor()
+        self.assertFalse(other.request(automatic=True))
+        self.now += INTERVAL
+        self.assertTrue(other.request(automatic=True))
+        self.assertEqual(len(self.wait_for_result(other)["summary"]["trend"]), 2)
+        self.assertTrue(other.request())
+        self.assertFalse(self.wait_for_result(other)["scan"]["scanning"])
+        self.store.archive_resource(self.entry["id"])
+        self.assertFalse(other.request())
+        self.assertEqual(other.snapshot()["items"], {})
+        self.assertIsNone(other.snapshot()["summary"])
+
+    def test_ignores_duplicate_requests_and_detects_new_directory_during_scan(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow(roots, *, cancelled, focus=None, pending=None):
+            started.set()
+            release.wait(2)
+            return measure_directories(roots, cancelled=cancelled, focus=focus, pending=pending)
+
+        monitor = self.make_monitor(calculate=slow)
+        self.assertTrue(monitor.request())
+        self.assertTrue(started.wait(2))
+        self.assertFalse(monitor.request())
+        self.assertTrue(monitor.snapshot()["scan"]["scanning"])
+        extra = self.root / "extra"
+        extra.mkdir()
+        self.store.create_resource({"kind": "directory", "name": "额外目录", "path": str(extra)})
+        release.set()
+        failed = self.wait_for_result(monitor)
+        self.assertIn("变化", failed["scan"]["error"])
+        self.assertIsNone(failed["summary"])
+        self.assertTrue(monitor.request(automatic=True))
+        self.assertEqual(self.wait_for_result(monitor)["summary"]["measured_count"], 2)
+
+    def test_error_preserves_existing_measurements_and_does_not_expose_paths(self):
+        self.monitor.request()
+        first = self.wait_for_result(self.monitor)
+        self.now += 30
+
+        def failed(*args, **kwargs):
+            raise OSError(str(self.path))
+
+        monitor = self.make_monitor(calculate=failed)
+        with self.assertLogs(level="WARNING") as logs:
+            self.assertTrue(monitor.request())
+            result = self.wait_for_result(monitor)
+        self.assertEqual(result["summary"], first["summary"])
+        self.assertTrue(result["scan"]["error"])
+        self.assertNotIn(str(self.path), result["scan"]["error"] + str(logs.output))
+        with patch("usage_monitor.shutil.disk_usage", side_effect=OSError):
+            self.assertIsNone(monitor.snapshot()["volume"])
+        self.assertFalse(monitor.request(automatic=True))
+
+    def test_stop_cancels_scan_without_overwriting_samples(self):
+        started = threading.Event()
+
+        def slow(roots, *, cancelled, focus=None, pending=None):
+            started.set()
+            for _ in range(100):
+                if cancelled():
+                    break
+                time.sleep(0.01)
+            return measure_directories(roots, cancelled=cancelled, focus=focus, pending=pending)
+
+        monitor = self.make_monitor(calculate=slow)
+        self.assertTrue(monitor.request())
+        self.assertTrue(started.wait(2))
+        monitor.stop()
+        self.assertFalse(monitor.request())
+        self.assertFalse(monitor.snapshot()["scan"]["scanning"])
+        self.assertIsNone(monitor.snapshot()["summary"])
+
+    def test_deferred_directory_runs_first_after_restart(self):
+        # 第一棵目录树用尽条目预算。重启后优先处理上轮未打开的小目录。
+        small = self.path / "small"
+        small.mkdir()
+        small_id = self.store.create_resource({"kind": "directory", "name": "小目录", "path": str(small)})["id"]
+        roots = self.store.directory_usage_roots()
+        ordered = {key: roots[key] for key in (self.entry["id"], small_id)}
+        (self.path / "extra").touch()
+        results, total = measure_directories(ordered, max_entries=1)
+        self.assertTrue(results[small_id]["deferred"])
+        self.store.record_directory_usage(ordered, results, total, self.now)
+        monitor = self.make_monitor(calculate=lambda roots, **kw: measure_directories(roots, max_entries=1, **kw))
+        self.assertFalse(monitor.request(automatic=True))
+        self.now += 901
+        self.assertTrue(monitor.request(automatic=True))
+        snapshot = self.wait_for_result(monitor)
+        self.assertEqual(snapshot["items"][small_id]["status"], "ok")
+        self.assertEqual(snapshot["summary"]["measured_count"], 1)
+
+    def test_multiple_large_roots_cannot_permanently_starve_the_last_directory(self):
+        for name in ("more", "last"):
+            path = self.root / name
+            path.mkdir()
+            self.store.create_resource({"kind": "directory", "name": name, "path": str(path)})
+        order = list(self.store.directory_usage_roots())
+        started = []
+
+        def one_per_round(roots, *, cancelled, focus=None, pending=None):
+            selected = focus or next(iter(roots))
+            started.append(selected)
+            return measure_directories(
+                roots, cancelled=cancelled, max_entries=1,
+                focus=focus, pending=pending,
+            )
+
+        for key in order:
+            path = Path(self.store.directory_usage_roots()[key][0])
+            (path / "extra").touch()
+        monitor = self.make_monitor(calculate=one_per_round)
+        for _ in order:
+            self.assertTrue(monitor.request())
+            self.wait_for_result(monitor)
+            self.now += 1
+        self.assertEqual(started, order)
