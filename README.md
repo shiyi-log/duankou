@@ -43,6 +43,16 @@ python3 server.py
 
 资源登记和历史存放在 `~/Library/Application Support/LocalPortManager/resources.sqlite3`。端口登记仍通过 `registry.json` 读取和写入。降级到 `1.0.4` 可以继续使用端口面板，重新升级到 `1.1.0` 后可读取此前的资源历史。资源探测只读，登记和归档只修改台账。
 
+### 发现和核对目录
+
+在「资源台账」中选择「待登记」，按类型筛选「目录」。逐项查看路径、识别依据和主仓库，勾选后可批量登记或忽略。每批最多 100 项。要调整单项分类或项目归属，点击该行「登记」。已有关联的端口项目继续自动同步，共享目录保留全部归属。已归档的目录不会作为新候选出现。
+
+- **扫描范围**　默认检查 `~/Documents`、`~/Documents/ChatGPT`、`~/.codex/worktrees`、`~/.codex/private` 及各自下两级，另检查 `/private/tmp` 中属于当前用户的一级子目录。可在「目录设置」中指定最多 32 个绝对路径、恢复默认范围或取消忽略。清空范围只停用新目录发现，已登记目录继续监听。
+- **识别依据**　读取 Git 目录标志、工作树双向指针及常见项目清单的存在性，也识别范围内的进程工作目录、容器挂载和 Compose 工作目录。跳过子目录符号链接、隐藏目录、依赖及构建缓存。识别到项目的子目录后停止向下扫描。每轮最多检查 3,000 个目录、20,000 个目录项，并在遍历中检查 2 秒时间预算。权限不足或达到上限时保留部分结果并提示。空列表仅说明当前范围内没有可见候选。
+- **工作树归属**　只有 Git 双向指针吻合且已登记的主仓库有唯一有效归属时，才建议该项目。提交前仍可调整。登记时复核文件身份、主仓库指针和建议归属，过期或重复的选择会让整批回滚。手工登记的分类优先于扫描推断。
+- **路径异常**　点击「路径异常」核对原路径、可能的新位置与关联项目。区分缺失、同一设备及文件编号匹配的疑似移动、原位置被替换、无权访问及卷可能未挂载。跨卷移动、超出扫描范围的移动或文件编号复用需要人工核对。面板不自动改绑、归档、删除文件或释放端口。
+- **采集不完整**　进程及本机 Docker 采集遇到命令超时按来源限次重试。卷查询失败时保留已验证的容器信息。缺少充分证据时，活跃状态显示待确认。
+
 ## 通过 Fuwu 安装、升级和降级
 
 在本仓库目录运行以下命令。安装包来自 Fuwu 的 `duankou` 稳定频道，下载无需登录。
@@ -125,6 +135,8 @@ cp skills/local-port-management/SKILL.md "$HOME/.codex/skills/local-port-managem
 
 该技能指导 Codex 在选择或更改项目端口前检查共享登记表，并遵守项目端口归属。安装技能不会自动启动端口管理器。
 
+需要跨项目登记虚拟机、Docker、虚拟盘和目录，或核对归属与活跃历史时，可使用 [通用资源登记技能](skills/resource-registration/SKILL.md)。将整个 `skills/resource-registration` 目录复制到 `~/.codex/skills/` 后，可在其他项目中使用 `$resource-registration`。
+
 ## API
 
 - `GET /api/health`，返回监听地址、健康状态和该进程启动时的 `version`
@@ -140,6 +152,8 @@ cp skills/local-port-management/SKILL.md "$HOME/.codex/skills/local-port-managem
 | 方法与路径 | 成功响应与参数 |
 | --- | --- |
 | `GET /api/resources` | 200。支持 `kind`、`scope`，返回资源、数据源和扫描状态 |
+| `PATCH /api/resources/directories/settings` | 200。提交 `{"roots":["/绝对路径"]}`，空数组停用，`null` 恢复默认 |
+| `POST /api/resources/directories/batch` | 200。按 `action` 批量登记、忽略或取消忽略，返回 `count` 和 `ids`。详见[目录接口说明](skills/resource-registration/references/local-port-manager.md#目录发现与批量操作) |
 | `POST /api/resources` | 201。登记手工资源或探测到的资源，可以同时绑定项目 |
 | `PATCH /api/resources/{id}` | 200。更改资源名称或归属，虚拟盘可关联虚拟机 |
 | `DELETE /api/resources/{id}` | 200。归档资源，保留归属及活动历史 |

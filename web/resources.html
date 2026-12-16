@@ -60,6 +60,25 @@
               </select></label>
             </div>
           </div>
+          <div class="inventory-tools directory-tools" id="directory-tools" hidden>
+            <div class="directory-shortcuts">
+              <button class="text-button" type="button" id="show-pending-directories">待登记目录 <span id="pending-directories"></span></button>
+              <button class="text-button" type="button" id="show-directory-issues">路径异常 <span id="directory-issues"></span></button>
+              <button class="text-button" type="button" id="open-directory-settings">目录设置</button>
+            </div>
+            <div class="inventory-filters" id="directory-filters" hidden>
+              <label><span class="sr-only">按目录用途筛选</span><select id="filter-directory-category"><option value="">全部用途</option></select></label>
+              <label><span class="sr-only">按路径状态筛选</span><select id="filter-directory-status"><option value="">全部路径状态</option><option value="issues">路径异常</option></select></label>
+            </div>
+          </div>
+          <p class="directory-warning" id="directory-warning" role="status" hidden></p>
+          <div class="inventory-tools directory-selection" id="directory-selection" hidden>
+            <label><input type="checkbox" id="select-page-directories" /> 本页待登记目录</label>
+            <span id="selection-count" aria-live="polite"></span>
+            <button type="button" class="text-button" id="clear-selection">清空</button>
+            <button type="button" class="button button-subtle" id="ignore-directories">忽略所选</button>
+            <button type="button" class="button button-primary" id="register-directories">批量登记</button>
+          </div>
           <p id="resource-feedback" class="resource-feedback" role="status" hidden></p>
           <div class="inventory-scroll" tabindex="0" role="region" aria-label="资源列表">
             <table class="inventory-table" role="table">
@@ -100,6 +119,11 @@
           <label class="field-label" for="resource-path">本机路径</label>
           <input class="text-input" id="resource-path" autocomplete="off" placeholder="/Users/…" />
         </div>
+        <div id="resource-category-field" hidden>
+          <label class="field-label" for="resource-category">目录用途</label>
+          <select class="text-input" id="resource-category"></select>
+          <p class="directory-note" id="directory-evidence" hidden></p>
+        </div>
         <div id="resource-vm-field" hidden>
           <label class="field-label" for="resource-vm">关联虚拟机</label>
           <select class="text-input" id="resource-vm"><option value="">暂不关联</option></select>
@@ -118,6 +142,41 @@
         <div class="dialog-actions">
           <button class="button button-subtle" type="button" data-close-resource-dialog="resource-editor">取消</button>
           <button class="button button-primary" type="submit" id="save-resource">确认登记</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="directory-settings" class="dialog resource-dialog" aria-labelledby="directory-settings-title">
+      <form id="directory-settings-form">
+        <div class="dialog-heading">
+          <h2 id="directory-settings-title">目录设置</h2>
+          <button class="icon-button dialog-close" type="button" data-close-resource-dialog="directory-settings" aria-label="关闭">×</button>
+        </div>
+        <label class="field-label" for="directory-roots">扫描范围</label>
+        <textarea id="directory-roots" class="text-input mono" rows="6" spellcheck="false" aria-describedby="directory-roots-help"></textarea>
+        <p class="directory-note" id="directory-roots-help">每行一个绝对路径，最多 32 个。留空保存可关闭自动发现，已登记目录仍会监听。</p>
+        <p id="directory-settings-error" class="form-error" role="alert" hidden></p>
+        <div class="dialog-actions">
+          <button type="button" class="text-button" id="default-directory-roots">恢复默认范围</button>
+          <button type="submit" class="button button-primary" id="save-directory-settings">保存范围</button>
+        </div>
+      </form>
+      <section class="ignored-directories">
+        <h3>已忽略的路径</h3>
+        <p class="directory-note" id="ignored-feedback" role="status"></p>
+        <ul class="directory-list" id="ignored-list"></ul>
+      </section>
+    </dialog>
+
+    <dialog id="directory-confirm" class="dialog resource-dialog" aria-labelledby="directory-confirm-title">
+      <form id="directory-batch-form">
+        <div class="dialog-heading"><h2 id="directory-confirm-title"></h2></div>
+        <p class="directory-note" id="directory-confirm-note"></p>
+        <ul class="directory-list" id="directory-confirm-list"></ul>
+        <p id="directory-batch-error" class="form-error" role="alert" hidden></p>
+        <div class="dialog-actions">
+          <button class="button button-subtle" type="button" data-close-resource-dialog="directory-confirm">取消</button>
+          <button class="button button-primary" type="submit" id="confirm-directory-batch"></button>
         </div>
       </form>
     </dialog>

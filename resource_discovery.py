@@ -50,6 +50,14 @@ class ResourceDiscoveryError(RuntimeError):
         self.reason = reason
 
 
+class _DockerVolumesUnavailable(ResourceDiscoveryError):
+    """卷信息不可用时，仍保留已通过完整性检查的容器和 Compose 快照。"""
+
+    def __init__(self, error, records):
+        super().__init__(f"Docker 卷采集失败，{error}", reason=error.reason)
+        self.records = records
+
+
 @dataclass
 class _Source:
     provider: str
@@ -57,6 +65,7 @@ class _Source:
     records: list
     error: str = ""
     reason: str = ""
+    containers_ok: bool = False
 
     def summary(self):
         result = {"provider": self.provider, "label": self.label,
@@ -65,6 +74,8 @@ class _Source:
             result["error"] = self.error
         if self.reason:
             result["reason"] = self.reason
+        if self.containers_ok:
+            result["containers_ok"] = True
         return result
 
 
@@ -74,17 +85,36 @@ def _run(command, *, env=None, allow_empty=False, require_complete=False):
             command, capture_output=True, timeout=_COMMAND_TIMEOUT, env=env, check=False,
         )
     except FileNotFoundError as exc:
-        raise ResourceDiscoveryError("本机未安装对应的采集命令") from exc
+        raise ResourceDiscoveryError("本机未安装对应的采集命令", reason="missing_command") from exc
     except subprocess.TimeoutExpired as exc:
-        raise ResourceDiscoveryError("采集命令超时") from exc
+        raise ResourceDiscoveryError("采集命令超时", reason="timeout") from exc
+    except PermissionError as exc:
+        raise ResourceDiscoveryError("无权运行采集命令", reason="permission_denied") from exc
     except OSError as exc:
-        raise ResourceDiscoveryError("无法运行采集命令") from exc
+        raise ResourceDiscoveryError("无法运行采集命令", reason="execution_error") from exc
     empty_result = allow_empty and result.returncode == 1 and not result.stdout and not result.stderr
     if result.returncode != 0 and not empty_result:
-        raise ResourceDiscoveryError("采集命令失败")
+        raise ResourceDiscoveryError("采集命令失败", reason="command_failed")
     if require_complete and result.stderr:
-        raise ResourceDiscoveryError("采集命令无法完整读取状态")
+        raise ResourceDiscoveryError("采集命令无法完整读取状态", reason="incomplete")
     return result.stdout
+
+
+def _retry_timeout_once(runner):
+    # 每个来源整轮只增加一次命令超时预算，避免 Docker 分批读取时按批次反复重试。
+    retried = False
+
+    def run(command, **options):
+        nonlocal retried
+        try:
+            return runner(command, **options)
+        except ResourceDiscoveryError as exc:
+            if retried or exc.reason != "timeout":
+                raise
+            retried = True
+            return runner(command, **options)
+
+    return run
 
 
 def _json_rows(data):
@@ -167,6 +197,8 @@ def _source(provider, label, collect):
         if len(keys) != len(records):
             raise ResourceDiscoveryError("采集结果包含重复的资源身份")
         return _Source(provider, label, records)
+    except _DockerVolumesUnavailable as exc:
+        return _Source(provider, label, exc.records, str(exc), exc.reason, containers_ok=True)
     except ResourceDiscoveryError as exc:
         return _Source(provider, label, [], str(exc), exc.reason)
 
@@ -344,6 +376,7 @@ def _docker_socket_not_listening(socket_path):
 def _docker_inventory(runner, socket_path, source, env):
     # 显式传递已确认的本机 socket，避免 CLI 环境指向 SSH 或 TCP 端点。
     _check_docker_socket(socket_path)
+    runner = _retry_timeout_once(runner)
     docker = ["docker", "--host", f"unix://{socket_path}"]
     options = {"env": env}
     try:
@@ -357,12 +390,6 @@ def _docker_inventory(runner, socket_path, source, env):
                                            _DOCKER_CONTAINER_FORMAT], ids, options)
     if {_required_text(row.get("id")) for row in rows} != set(ids) or len(rows) != len(ids):
         raise ResourceDiscoveryError("容器在采集期间发生变化")
-    volume_names = _docker_values(runner(docker + ["volume", "ls", "--quiet"], **options), _DOCKER_VOLUME)
-    volume_rows = _docker_inspect(runner, docker + ["volume", "inspect", "--format", _DOCKER_VOLUME_FORMAT],
-                                  volume_names, options)
-    if {_required_text(row.get("name")) for row in volume_rows} != set(volume_names) \
-            or len(volume_rows) != len(volume_names):
-        raise ResourceDiscoveryError("Docker 卷在采集期间发生变化")
 
     records = []
     compose_groups = {}
@@ -406,6 +433,15 @@ def _docker_inventory(runner, socket_path, source, env):
             _group_state(members.values()), source=source, location=cwd,
             metadata={"working_dir": cwd, "container_keys": sorted(members)},
         ))
+    try:
+        volume_names = _docker_values(runner(docker + ["volume", "ls", "--quiet"], **options), _DOCKER_VOLUME)
+        volume_rows = _docker_inspect(runner, docker + ["volume", "inspect", "--format", _DOCKER_VOLUME_FORMAT],
+                                      volume_names, options)
+        if {_required_text(row.get("name")) for row in volume_rows} != set(volume_names) \
+                or len(volume_rows) != len(volume_names):
+            raise ResourceDiscoveryError("Docker 卷在采集期间发生变化")
+    except ResourceDiscoveryError as exc:
+        raise _DockerVolumesUnavailable(exc, records) from exc
     for row in volume_rows:
         name = row["name"]
         consumers = volume_consumers.get(name, {})
@@ -429,9 +465,9 @@ def _group_state(states):
 def _docker(runner):
     env = _docker_env()
     try:
-        endpoints = _docker_endpoints(runner, env)
+        endpoints = _docker_endpoints(_retry_timeout_once(runner), env)
     except ResourceDiscoveryError as exc:
-        return {"docker": _Source("docker", "Docker", [], str(exc))}
+        return {"docker": _Source("docker", "Docker", [], str(exc), exc.reason)}
     result = {"docker": _Source("docker", "Docker", [])}
     with ThreadPoolExecutor(max_workers=4) as pool:
         scans = {}
@@ -452,8 +488,8 @@ def discover_resources(runner=None):
     runner = runner or _run
     with ThreadPoolExecutor(max_workers=5) as pool:
         orbstack = pool.submit(_source, "orbstack", "OrbStack", lambda: _orbstack(runner))
-        lima = pool.submit(_source, "lima", "Lima", lambda: _lima_instances(runner))
-        colima = pool.submit(_source, "colima", "Colima", lambda: _colima(runner))
+        lima = pool.submit(_source, "lima", "Lima", lambda: _lima_instances(_retry_timeout_once(runner)))
+        colima = pool.submit(_source, "colima", "Colima", lambda: _colima(_retry_timeout_once(runner)))
         hdiutil = pool.submit(_source, "hdiutil", "macOS 磁盘映像", lambda: _disk_images(runner))
         docker = pool.submit(_docker, runner)
         instances = lima.result()
@@ -468,8 +504,8 @@ def discover_resources(runner=None):
 
 def discover_project_processes(runner=None):
     """返回当前用户可识别的进程工作目录，忽略交互 shell 和台账进程。"""
-    runner = runner or _run
-    raw = runner(["lsof", "-a", "-d", "cwd", "-u", str(os.getuid()), "-F0pcn"],
+    runner = _retry_timeout_once(runner or _run)
+    raw = runner(["lsof", "-nPl", "-a", "-d", "cwd", "-u", str(os.getuid()), "-F0pcn"],
                  allow_empty=True, require_complete=True)
     ignored_pids = {str(os.getpid()), str(os.getppid())}
     paths = set()

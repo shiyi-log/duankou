@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from resource_store import ResourceConflictError, ResourceStore, ResourceValidationError, canonical_disk_path
 
@@ -22,6 +23,216 @@ class ResourceStoreTests(unittest.TestCase):
             "kind": "vm", "provider": "orbstack", "source": "orbstack",
             "native_key": name, "name": name, "metadata": {"vm_id": name},
         })
+
+    def candidate(self, folder, **fields):
+        path = self.root.resolve() / folder
+        path.mkdir()
+        info = path.stat()
+        return {"path": str(path), "device": info.st_dev, "inode": info.st_ino, **fields}
+
+    def test_directory_category_edit_clear_and_restore(self):
+        item = self.candidate("目录")
+        payload = {"kind": "directory", "path": item["path"], "name": "目录"}
+        saved = self.store.create_resource({**payload, "category": "test", "metadata": {"note": 1}})
+        resource_id = saved["id"]
+        self.assertEqual(saved["category"], "test")
+        updated = self.store.update_resource(resource_id, {"category": "worktree"})
+        self.assertEqual(updated["metadata"], {"note": 1, "category": "worktree"})
+        self.store.archive_resource(resource_id)
+        restored = self.store.create_resource(payload)
+        self.assertEqual(restored["id"], resource_id)
+        self.assertEqual(restored["category"], "worktree")
+        for invalid in ["", "invalid", {}, True]:
+            with self.assertRaises(ResourceValidationError):
+                self.store.update_resource(resource_id, {"category": invalid})
+        self.assertEqual(self.store.get_resource(resource_id)["category"], "worktree")
+        cleared = self.store.update_resource(resource_id, {"category": None})
+        self.assertEqual(cleared["metadata"], {"note": 1})
+        self.assertIsNone(cleared["category"])
+        with self.assertRaises(ResourceValidationError):
+            self.store.create_resource({"kind": "vm", "name": "无效分类", "category": "other"})
+        vm = self.register_vm()
+        with self.assertRaises(ResourceValidationError):
+            self.store.update_resource(vm["id"], {"category": None})
+
+    def test_port_import_backfills_but_never_overwrites_directory_identity(self):
+        path = self.root / "稍后创建"
+        projects = [{"id": "a", "name": "项目", "path": str(path)}]
+        self.store.sync_port_projects(projects)
+        item, = self.store.list_resources("directory")
+        self.assertIsNone(item["category"])
+        self.assertEqual(self.store.directory_identities(), {item["id"]: (None, None)})
+        path.mkdir()
+        self.store.sync_port_projects(projects)
+        identity = (path.stat().st_dev, path.stat().st_ino)
+        self.assertEqual(self.store.directory_identities(), {item["id"]: identity})
+        moved = path.rename(self.root / "移动后")
+        path.mkdir()
+        self.store.sync_port_projects(projects)
+        self.assertEqual(self.store.directory_identities(), {item["id"]: identity})
+        self.store.archive_resource(item["id"])
+        self.assertEqual(self.store.directory_identities(), {item["id"]: identity})
+        with self.assertRaises(ResourceConflictError):
+            self.store.directory_batch("register", [{
+                "path": str(moved), "device": identity[0], "inode": identity[1],
+            }])
+        self.assertEqual(self.store.list_resources("directory"), [])
+
+    def test_scan_roots_validate_deduplicate_and_persist_empty_override(self):
+        self.assertEqual(self.store.directory_settings(), {"roots": None, "ignored": []})
+        directory = self.candidate("项目")["path"]
+        alias = self.root / "别名"
+        alias.symlink_to(directory, target_is_directory=True)
+        missing = str(self.root.resolve() / "待建")
+        self.store.set_directory_roots([directory, str(alias), missing, missing])
+        self.assertEqual(ResourceStore(self.db).directory_settings()["roots"], [directory, missing])
+        for invalid in ["非列表", [None], ["/"], [str(Path.home())], ["."], ["~/Documents"],
+                        [directory] * 33, [str(self.db)], [str(self.db / "子目录")]]:
+            with self.subTest(invalid=invalid), self.assertRaises(ResourceValidationError):
+                self.store.set_directory_roots(invalid)
+        self.assertEqual(self.store.directory_settings()["roots"], [directory, missing])
+        self.store.set_directory_roots([])
+        self.assertEqual(ResourceStore(self.db).directory_settings()["roots"], [])
+        self.store.set_directory_roots(None)
+        self.assertIsNone(self.store.directory_settings()["roots"])
+
+    def test_retargeted_symlinks_keep_port_binding_until_registry_path_changes(self):
+        source = Path(self.candidate("原目录")["path"])
+        destination = Path(self.candidate("其他目录")["path"])
+        alias = self.root / "别名"
+        alias.symlink_to(source, target_is_directory=True)
+        ports = [
+            {"id": "one", "name": "一", "path": str(source)},
+            {"id": "two", "name": "二", "path": str(alias)},
+            {"id": "three", "name": "三", "path": str(destination)},
+        ]
+        self.store.sync_port_projects(ports)
+        original = {row["path"]: row for row in self.store.list_resources("directory")}
+        self.assertEqual(original[str(source)]["port_project_ids"], ["port:one", "port:two"])
+        identities = self.store.directory_identities()
+        source.rename(self.root / "已移动")
+        for target in (destination, Path.home()):
+            source.symlink_to(target, target_is_directory=True)
+            ResourceStore(self.db).sync_port_projects(ports)
+            self.assertEqual(self.store.directory_identities(), identities)
+            self.assertEqual({r["path"]: r for r in self.store.list_resources("directory")}, original)
+            source.unlink()
+        ports[0]["path"] = str(destination)
+        self.store.sync_port_projects(ports)
+        changed = {row["path"]: row for row in self.store.list_resources("directory")}
+        self.assertEqual(changed[str(destination)]["port_project_ids"], ["port:one", "port:three"])
+        self.assertEqual(changed[str(source)]["port_project_ids"], ["port:two"])
+
+    def test_unsigned_inode_round_trip_and_out_of_range_batch_rollback(self):
+        first = self.candidate("一")
+        last = self.candidate("二")
+        with self.assertRaises(ResourceValidationError):
+            self.store.directory_batch("register", [first, {**last, "inode": 2 ** 64}])
+        self.assertEqual(self.store.list_resources(), [])
+        original_stat = Path.stat
+        last["inode"] = 2 ** 64 - 1
+
+        def large_inode(path, *args, **kwargs):
+            result = original_stat(path, *args, **kwargs)
+            if str(path) == last["path"]:
+                return os.stat_result((result.st_mode, last["inode"], *result[2:]))
+            return result
+
+        with patch.object(Path, "stat", large_inode):
+            resource_id, = self.store.directory_batch("register", [last])
+            self.assertEqual(self.store.directory_identities()[resource_id], (last["device"], last["inode"]))
+            with self.assertRaises(ResourceConflictError):
+                self.store.directory_batch("ignore", [last])
+
+    def test_worktree_suggestion_checks_main_identity_and_current_ownership_in_transaction(self):
+        project = self.store.create_project({"name": "主项目"})
+        main = self.candidate("主仓库", project_ids=[project["id"]])
+        main_id, = self.store.directory_batch("register", [main])
+        alias = self.root / "仓库别名"
+        alias.symlink_to(main["path"], target_is_directory=True)
+        worktree = self.candidate("工作树", main_path=str(alias), suggested_project_ids=[project["id"]])
+        first = self.candidate("另一个目录")
+        self.store.update_resource(main_id, {"project_ids": []})
+        with self.assertRaisesRegex(ResourceConflictError, "主仓库归属已变化"):
+            self.store.directory_batch("register", [first, worktree])
+        self.assertEqual(len(self.store.list_resources()), 1)
+        self.store.update_resource(main_id, {"project_ids": [project["id"]]})
+        recorded = Path(main["path"])
+        moved = recorded.rename(self.root / "移动后")
+        recorded.mkdir()
+        with self.assertRaisesRegex(ResourceConflictError, "主仓库归属已变化"):
+            self.store.directory_batch("register", [{**worktree, "main_path": str(moved)}])
+        recorded.rmdir()
+        moved.rename(recorded)
+        self.assertEqual(len(self.store.directory_batch("register", [worktree])), 1)
+
+    def test_directory_batch_detects_replaced_directory_and_symlink_to_moved_target(self):
+        first = self.candidate("目录一")
+        last = self.candidate("目录二")
+        original = Path(last["path"])
+        moved = original.rename(self.root / "已改名")
+        for action in ("register", "ignore"):
+            with self.assertRaises(ResourceConflictError):
+                self.store.directory_batch(action, [first, last])
+        original.mkdir()
+        with self.assertRaises(ResourceConflictError):
+            self.store.directory_batch("register", [first, last])
+        original.rmdir()
+        original.symlink_to(moved, target_is_directory=True)
+        with self.assertRaises(ResourceConflictError):
+            self.store.directory_batch("register", [first, last])
+        self.assertEqual(self.store.list_resources(), [])
+        self.assertEqual(self.store.directory_settings()["ignored"], [])
+
+    def test_directory_batch_checks_snapshot_and_rolls_back_ownership(self):
+        project = self.store.create_project({"name": "已有项目"})
+        first = self.candidate("主目录", category="main", project_ids=[project["id"]])
+        last = self.candidate("测试目录", name="测试环境", category="test")
+        for invalid in [first, {**last, "project_ids": ["missing"]}, {**last, "category": "bad"},
+                        {**last, "inode": last["inode"] + 1}, {**last, "device": True}]:
+            with self.assertRaises(ResourceValidationError):
+                self.store.directory_batch("register", [first, invalid])
+            self.assertEqual(self.store.list_resources(), [])
+            with sqlite3.connect(self.db) as connection:
+                self.assertEqual(connection.execute("SELECT COUNT(*) FROM resource_history").fetchone()[0], 0)
+        created = self.store.directory_batch("register", [first, last])
+        main, test = map(self.store.get_resource, created)
+        self.assertEqual(main["name"], "主目录")
+        self.assertEqual(main["project_ids"], [project["id"]])
+        self.assertEqual(self.store.activity(main["id"])["items"][0]["type"], "ownership")
+        self.assertEqual(test["name"], "测试环境")
+        self.assertEqual(test["category"], "test")
+        self.store.archive_resource(test["id"])
+        for action in ["register", "ignore"]:
+            for existing in [first, last]:
+                with self.assertRaises(ResourceConflictError):
+                    self.store.directory_batch(action, [existing])
+        self.assertTrue(self.store.get_resource(test["id"])["archived"])
+
+    def test_directory_ignore_is_reversible_transactional_and_does_not_block_manual_or_port(self):
+        first = self.candidate("甲")
+        last = self.candidate("乙")
+        for invalid in [[], [first] * 101, [None], [first, first]]:
+            with self.assertRaises(ResourceValidationError):
+                self.store.directory_batch("ignore", invalid)
+        self.assertEqual(self.store.directory_settings()["ignored"], [])
+        self.store.directory_batch("ignore", [first, last])
+        paths = sorted([first["path"], last["path"]])
+        self.assertEqual(ResourceStore(self.db).directory_settings()["ignored"], paths)
+        with self.assertRaises(ResourceConflictError):
+            self.store.directory_batch("register", [last])
+        Path(first["path"]).rmdir()
+        with self.assertRaises(ResourceConflictError):
+            self.store.directory_batch("unignore", [{"path": first["path"]}, {"path": "未忽略"}])
+        self.assertEqual(self.store.directory_settings()["ignored"], paths)
+        self.store.directory_batch("unignore", [{"path": first["path"]}])
+        self.store.create_resource({"kind": "directory", "name": "手动登记", "path": last["path"]})
+        self.assertEqual(self.store.directory_settings()["ignored"], [])
+        other = self.candidate("端口")
+        self.store.directory_batch("ignore", [other])
+        self.store.sync_port_projects([{"id": "web", "name": "端口项目", "path": other["path"]}])
+        self.assertEqual(self.store.directory_settings()["ignored"], [])
+        self.assertEqual(len(self.store.list_resources("directory")), 2)
 
     def test_imported_directory_preserves_shared_port_ownership_and_manual_links(self):
         directory = self.root / "共享目录"

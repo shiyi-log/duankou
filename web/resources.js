@@ -17,6 +17,18 @@ const WATCH_STATES = {
   watching: '正在观察文件变化', pending: '正在准备观察',
   directory_unavailable: '目录无法访问', watch_unavailable: '无法观察文件变化',
 };
+const CATEGORIES = {
+  main: '主项目', worktree: 'Git 工作树', copy: '项目副本', test: '测试环境', build: '构建目录',
+  dependency: '依赖目录', data: '数据目录', backup: '备份目录', temporary: '临时目录', other: '未分类',
+};
+const DIRECTORY_STATES = {
+  ok: '路径正常', missing: '路径不存在', moved: '可能已移动', replaced: '原路径已被替换',
+  inaccessible: '无法访问', unmounted: '磁盘未挂载', unknown: '路径待确认',
+};
+const BATCH_LIMIT = 100;
+const isCandidate = (item) => item.kind === 'directory' && !item.id && !item.archived;
+const hasPathIssue = (item) => item.kind === 'directory' && Boolean(item.directory_status)
+  && !['ok', 'unknown'].includes(item.directory_status);
 const COMMON_STATES = { active: '活跃', inactive: '未活跃', unknown: '待确认' };
 const PAGE_SIZE = 40;
 const dateFormat = new Intl.DateTimeFormat('zh-CN', {
@@ -55,16 +67,22 @@ function signalLabels(resource) {
   return [...new Set((resource.signals || []).map(signalText))];
 }
 
-export function filterResources(items, { scope, kind, project, state, search }, projectNames = new Map()) {
+export function filterResources(items, { scope, kind, project, state, search, category, directoryStatus }, projectNames = new Map()) {
   const query = search?.trim().toLowerCase();
   return items.filter((item) => {
     if (scope === 'archived' ? !item.archived : item.archived) return false;
     if ((scope === 'registered' && !item.id) || (scope === 'discovered' && item.id)) return false;
     if ((kind && item.kind !== kind) || (state && (item.state || 'unknown') !== state)) return false;
+    if ((category || directoryStatus) && item.kind !== 'directory') return false;
+    if (category && category !== (item.category || 'other')) return false;
+    if (directoryStatus === 'issues' ? !hasPathIssue(item)
+      : directoryStatus && directoryStatus !== (item.directory_status || 'unknown')) return false;
     const owners = item.project_ids || [];
     if (project === '__unassigned__' ? owners.length : project && !owners.includes(project)) return false;
-    const subject = [item.name, displayPath(item), item.provider, ...owners.map((id) => projectNames.get(id))];
-    return !query || subject.some((value) => value && String(value).toLowerCase().includes(query));
+    if (!query) return true;
+    const subject = [item.name, displayPath(item), item.provider, item.main_path, item.moved_to, ...(item.markers || []),
+      ...[...owners, ...(item.suggested_project_ids || [])].map((id) => projectNames.get(id))];
+    return subject.some((value) => value && String(value).toLowerCase().includes(query));
   });
 }
 
@@ -85,8 +103,9 @@ export function activityQuery(from, to, cursor) {
   return parameters.toString();
 }
 
-export function resourcePayload({ name, kind, path, linkedVmId, owners, existing, detected }) {
+export function resourcePayload({ name, kind, path, category, linkedVmId, owners, existing, detected }) {
   const changes = { name: name.trim(), project_ids: [...owners] };
+  if (kind === 'directory' && category) changes.category = category;
   if (existing) {
     const selected = linkedVmId || null;
     if (kind === 'disk' && selected !== (existing.linked_vm_id || null)) changes.linked_vm_id = selected;
@@ -100,6 +119,29 @@ export function resourcePayload({ name, kind, path, linkedVmId, owners, existing
   if (kind === 'directory' || (kind === 'disk' && path.trim())) resource.path = path.trim();
   if (kind === 'disk' && linkedVmId) resource.linked_vm_id = linkedVmId;
   return resource;
+}
+
+export function directoryBatchPayload(action, items) {
+  if (!['register', 'ignore', 'unignore'].includes(action)) throw new Error('未知的目录操作');
+  if (!items.length || items.length > BATCH_LIMIT) throw new Error(`每次请选择 1 至 ${BATCH_LIMIT} 个目录`);
+  return {
+    action,
+    items: items.map((item) => {
+      if (action === 'unignore') return { path: item };
+      if (action === 'ignore') return { native_key: item.native_key };
+      return {
+        native_key: item.native_key, category: item.category || 'other',
+        project_ids: [...(item.suggested_project_ids || [])],
+      };
+    }),
+  };
+}
+
+export function parseDirectoryRoots(text) {
+  const roots = [...new Set(text.split('\n').map((line) => line.trim()).filter(Boolean))];
+  if (roots.length > 32) throw new Error('最多可设置 32 个扫描路径');
+  if (roots.some((path) => !path.startsWith('/'))) throw new Error('请填写以 / 开头的绝对路径，每行一个');
+  return roots;
 }
 
 async function request(url, method = 'GET', body = undefined) {
@@ -131,6 +173,7 @@ function mountWorkspace(document) {
     resources: [], archived: [], projects: [], scope: 'registered', page: 0, loaded: false,
     loadedArchive: false, listError: '', projectError: '', scan: {}, archiveError: '',
     editor: null, detail: null, history: { requestId: 0, next: null, from: '', to: '' },
+    settings: null, selected: new Set(), pageCandidates: [], batch: null,
   };
 
   function setMessage(id, value = '', isError = false) {
@@ -150,6 +193,14 @@ function mountWorkspace(document) {
     return node;
   }
 
+  for (const [value, label] of Object.entries(CATEGORIES)) {
+    $('resource-category').append(option(value, label));
+    $('filter-directory-category').append(option(value, label));
+  }
+  for (const [value, label] of Object.entries(DIRECTORY_STATES)) {
+    $('filter-directory-status').append(option(value, label));
+  }
+
   function ownersText(ids = []) {
     const byId = new Map(view.projects.map((item) => [item.id, item]));
     return ids.map((id) => byId.get(id)?.name || '已移除项目');
@@ -165,16 +216,38 @@ function mountWorkspace(document) {
 
   function renderResourceRow(item) {
     const row = el('tr');
-    const identity = append(append(row, 'td'), 'div', null, 'resource-identity');
+    const first = append(row, 'td');
+    if (isCandidate(item)) {
+      const checkbox = append(first, 'input', null, 'directory-checkbox');
+      checkbox.type = 'checkbox';
+      checkbox.setAttribute('aria-label', `选择目录 ${item.path}`);
+      checkbox.dataset.resourceKey = 'select-' + item.native_key;
+      checkbox.checked = view.selected.has(item.native_key);
+      checkbox.addEventListener('change', () => {
+        if (checkbox.checked) view.selected.add(item.native_key);
+        else view.selected.delete(item.native_key);
+        renderSelection();
+      });
+    }
+    const identity = append(first, 'div', null, 'resource-identity');
     append(identity, 'strong', item.name);
     const source = PROVIDERS[item.provider] || item.provider;
     const type = KINDS[item.kind] || item.kind;
-    append(identity, 'small', source ? `${type} · ${source}` : type);
+    const description = item.kind === 'directory' ? CATEGORIES[item.category] || CATEGORIES.other : source;
+    append(identity, 'small', description ? `${type} · ${description}` : type);
     if (displayPath(item)) append(identity, 'small', displayPath(item), 'resource-path');
+    if (item.main_path && item.main_path !== item.path) append(identity, 'small', `主仓库  ${item.main_path}`);
+    if (hasPathIssue(item)) {
+      const hint = item.moved_to ? `，请核对 ${item.moved_to}` : '';
+      append(identity, 'small', DIRECTORY_STATES[item.directory_status] + hint, 'directory-problem');
+    }
     const ownerCell = append(row, 'td');
     ownerCell.dataset.label = '项目归属';
     const owners = append(ownerCell, 'div', null, 'project-tags');
     for (const name of ownersText(item.project_ids)) append(owners, 'span', name, 'project-tag');
+    if (isCandidate(item) && item.suggested_project_ids?.length) {
+      append(owners, 'span', `建议归属  ${ownersText(item.suggested_project_ids).join('、')}`, 'resource-observation');
+    }
     if (!owners.hasChildNodes()) append(owners, 'span', '未分配', 'resource-observation');
     const state = append(row, 'td');
     state.dataset.label = '活跃状态';
@@ -193,15 +266,41 @@ function mountWorkspace(document) {
     return row;
   }
 
+  function renderSelection() {
+    const count = view.selected.size;
+    const current = view.pageCandidates.filter((item) => view.selected.has(item.native_key)).length;
+    const toggle = $('select-page-directories');
+    $('directory-selection').hidden = !view.pageCandidates.length && !count;
+    toggle.disabled = !view.pageCandidates.length;
+    toggle.checked = current > 0 && current === view.pageCandidates.length;
+    toggle.indeterminate = current > 0 && !toggle.checked;
+    const overLimit = count > BATCH_LIMIT;
+    $('selection-count').textContent = `已选 ${count} 项` + (overLimit ? `，每批最多 ${BATCH_LIMIT} 项` : '');
+    $('clear-selection').hidden = !count;
+    $('ignore-directories').disabled = !count || overLimit || Boolean(view.listError);
+    $('register-directories').disabled = $('ignore-directories').disabled || Boolean(view.projectError);
+  }
+
   function renderResources() {
     const active = document.activeElement?.dataset.resourceKey;
     $('registered-count').textContent = view.loaded ? String(view.resources.filter((item) => item.id).length) : '';
     $('discovered-count').textContent = view.loaded ? String(view.resources.filter((item) => !item.id).length) : '';
     const chosen = view.scope === 'archived' ? view.archived : view.resources;
     const names = new Map(view.projects.map((item) => [item.id, item.name]));
+    const kind = $('filter-resource-kind').value;
+    const directories = kind === 'directory';
+    $('directory-tools').hidden = !view.settings;
+    $('directory-filters').hidden = !directories;
+    $('pending-directories').textContent = view.scan.scanned_at && !view.scan.error
+      ? view.resources.filter(isCandidate).length : '—';
+    const issues = view.resources.filter((item) => item.id && hasPathIssue(item)).length;
+    $('directory-issues').textContent = view.scan.scanned_at && !view.scan.error ? issues : '—';
+    $('show-directory-issues').classList.toggle('directory-problem', issues > 0);
     const matches = filterResources(chosen, {
       scope: view.scope,
-      kind: $('filter-resource-kind').value,
+      kind,
+      category: directories && $('filter-directory-category').value,
+      directoryStatus: directories && $('filter-directory-status').value,
       project: $('filter-resource-project').value,
       state: $('filter-resource-state').value,
       search: $('search-resources').value,
@@ -210,9 +309,14 @@ function mountWorkspace(document) {
     view.page = Math.min(view.page, totalPages - 1);
     const start = view.page * PAGE_SIZE;
     const end = Math.min(start + PAGE_SIZE, matches.length);
+    const page = matches.slice(start, end);
+    const available = new Set(matches.filter(isCandidate).map((item) => item.native_key));
+    for (const key of view.selected) if (!available.has(key)) view.selected.delete(key);
+    view.pageCandidates = page.filter(isCandidate);
+    renderSelection();
     const rows = $('resource-rows');
-    rows.replaceChildren(...matches.slice(start, end).map(renderResourceRow));
-    if (active) [...rows.querySelectorAll('button')].find((node) => node.dataset.resourceKey === active)?.focus({ preventScroll: true });
+    rows.replaceChildren(...page.map(renderResourceRow));
+    if (active) [...rows.querySelectorAll('[data-resource-key]')].find((node) => node.dataset.resourceKey === active)?.focus({ preventScroll: true });
     const hasLoaded = view.scope === 'archived' ? view.loadedArchive : view.loaded;
     const failure = view.scope === 'archived' ? view.archiveError : view.listError;
     $('resource-empty').hidden = Boolean(matches.length);
@@ -256,6 +360,10 @@ function mountWorkspace(document) {
     const [resources, projects, archived] = await Promise.allSettled(requests);
     if (resources.status === 'fulfilled') {
       view.resources = resources.value.items || [];
+      view.settings = resources.value.directory_settings;
+      const source = resources.value.sources?.directories;
+      setMessage('directory-warning', view.settings?.roots.length === 0 ? '目录自动发现已关闭，可在目录设置中添加扫描路径。'
+        : source?.status === 'unknown' ? (source.error || '目录探测未完成，待登记列表可能不完整。') : '');
       view.loaded = true;
       view.listError = '';
       renderScan(resources.value);
@@ -287,6 +395,7 @@ function mountWorkspace(document) {
   }
 
   function changeScope(scope) {
+    if (scope !== view.scope) view.selected.clear();
     view.scope = scope;
     view.page = 0;
     for (const node of controls) node.setAttribute('aria-pressed', String(node.dataset.resourceScope === scope));
@@ -301,6 +410,7 @@ function mountWorkspace(document) {
     $('resource-location').hidden = !usesPath && !displayPath(editor.existing || editor.detected || {});
     $('resource-path').required = kind === 'directory' && !editor.existing && !editor.detected;
     $('resource-vm-field').hidden = kind !== 'disk';
+    $('resource-category-field').hidden = kind !== 'directory';
     const selected = editor.existing?.linked_vm_id || editor.detected?.linked_vm_id || '';
     const vms = view.resources.filter((item) => item.id && item.kind === 'vm');
     const options = [option('', '暂不关联'), ...vms.map((item) => option(item.id, item.name))];
@@ -319,7 +429,8 @@ function mountWorkspace(document) {
     const search = $('owner-search').value.toLowerCase().trim();
     const { owners, locked } = view.editor;
     const available = view.projects.filter((item) => (!item.archived || owners.has(item.id))
-      && (!search || item.name.toLowerCase().includes(search)));
+      && (!search || item.name.toLowerCase().includes(search)))
+      .sort((a, b) => Number(owners.has(b.id)) - Number(owners.has(a.id)));
     const rows = available.map((item) => {
       const row = el('label', null, 'resource-owner-option');
       const input = append(row, 'input');
@@ -335,6 +446,7 @@ function mountWorkspace(document) {
       append(row, 'strong', item.name);
       if (locked.has(item.id)) append(row, 'span', '来自端口登记');
       else if (item.archived) append(row, 'span', '已归档');
+      else if (view.editor.detected?.suggested_project_ids?.includes(item.id)) append(row, 'span', '建议归属');
       return row;
     });
     $('owner-options').replaceChildren(...(rows.length ? rows
@@ -345,7 +457,7 @@ function mountWorkspace(document) {
   function openEditor(existing = null, detected = null) {
     const item = existing || detected || {};
     view.editor = {
-      existing, detected, owners: new Set(item.project_ids || []),
+      existing, detected, owners: new Set([...(item.project_ids || []), ...(detected?.suggested_project_ids || [])]),
       locked: new Set(item.port_project_ids || []),
     };
     $('editor-title').textContent = existing ? '修改登记' : '登记资源';
@@ -354,6 +466,11 @@ function mountWorkspace(document) {
     $('resource-name').value = item.name || '';
     $('resource-path').value = displayPath(item);
     $('resource-path').readOnly = Boolean(existing || detected);
+    $('resource-category').value = item.category || 'other';
+    setMessage('directory-evidence', [
+      item.markers?.join('、'), item.main_path && item.main_path !== item.path ? `主仓库  ${item.main_path}` : '',
+      detected?.suggested_project_ids?.length ? '可在下方调整建议归属。' : '',
+    ].filter(Boolean).join(' · '));
     $('owner-search').value = '';
     $('save-resource').textContent = existing ? '保存登记' : '确认登记';
     setMessage('editor-error');
@@ -383,8 +500,15 @@ function mountWorkspace(document) {
     if (item.directory_watch) fields.push(['文件变化探测', WATCH_STATES[item.directory_watch] || '状态待确认']);
     if (item.linked_vm_id) fields.push(['关联虚拟机', linked?.name || '已归档或不可用的虚拟机']);
     if (displayPath(item)) fields.push(['本机路径', displayPath(item)]);
+    if (item.kind === 'directory') {
+      fields.push(['目录用途', CATEGORIES[item.category] || CATEGORIES.other],
+        ['路径状态', DIRECTORY_STATES[item.directory_status] || DIRECTORY_STATES.unknown]);
+      if (item.moved_to) fields.push(['可能的新路径', item.moved_to]);
+      if (item.main_path && item.main_path !== item.path) fields.push(['主仓库', item.main_path]);
+      if (item.markers?.length) fields.push(['识别依据', item.markers.join('、')]);
+    }
     $('resource-detail-meta').replaceChildren(...fields.map(([label, value]) => {
-      const field = el('div', null, label === '本机路径' ? 'meta-path' : null);
+      const field = el('div', null, ['本机路径', '可能的新路径', '主仓库'].includes(label) ? 'meta-path' : null);
       append(field, 'dt', label);
       append(field, 'dd', value);
       return field;
@@ -462,10 +586,120 @@ function mountWorkspace(document) {
     });
   }
 
+  function showDirectories(scope, status) {
+    $('filter-resource-kind').value = 'directory';
+    $('filter-resource-project').value = '';
+    $('filter-resource-state').value = '';
+    $('filter-directory-category').value = '';
+    $('filter-directory-status').value = status;
+    $('search-resources').value = '';
+    changeScope(scope);
+  }
+
+  function reviewBatch(action) {
+    const selected = view.resources.filter((item) => isCandidate(item) && view.selected.has(item.native_key));
+    // 确认期间仍会刷新快照，提交时只发送已展示给用户的归属和用途。
+    view.batch = directoryBatchPayload(action, selected);
+    const register = action === 'register';
+    const verb = register ? '登记' : '忽略';
+    $('directory-confirm-title').textContent = `${verb} ${selected.length} 个目录？`;
+    $('directory-confirm-note').textContent = register
+      ? '请核对用途和项目归属。需要调整时，请取消并逐项登记。'
+      : '这些路径将从待登记列表隐藏。可在目录设置中恢复，磁盘文件保持原样。';
+    $('directory-confirm-list').replaceChildren(...selected.map((item, index) => {
+      const row = el('li');
+      append(row, 'code', item.path);
+      if (register) {
+        const { category, project_ids: ids } = view.batch.items[index];
+        append(row, 'span', `${CATEGORIES[category]} · ${ownersText(ids).join('、') || '未分配'}`);
+      }
+      return row;
+    }));
+    $('directory-confirm-list').scrollTop = 0;
+    $('confirm-directory-batch').textContent = `确认${verb}`;
+    setMessage('directory-batch-error');
+    $('directory-confirm').showModal();
+  }
+
+  function renderIgnored() {
+    const ignored = view.settings.ignored;
+    setMessage('ignored-feedback', ignored.length ? '' : '暂无忽略的路径。');
+    $('ignored-list').replaceChildren(...ignored.map((path) => {
+      const row = el('li');
+      append(row, 'code', path);
+      const button = append(row, 'button', '取消忽略', 'text-button');
+      button.type = 'button';
+      button.setAttribute('aria-label', `取消忽略 ${path}`);
+      button.addEventListener('click', async () => {
+        button.disabled = true;
+        try {
+          await request('/api/resources/directories/batch', 'POST', directoryBatchPayload('unignore', [path]));
+          row.remove();
+          setMessage('ignored-feedback', '已取消忽略。下次探测会重新检查扫描范围内的路径。');
+          await poller.refresh(loadWorkspace);
+        } catch (error) {
+          setMessage('ignored-feedback', error.message, true);
+          button.disabled = false;
+        }
+      });
+      return row;
+    }));
+  }
+
   const poller = createSnapshotPoller(loadWorkspace, { intervalMs: 5000 });
+  listen('show-pending-directories', 'click', () => showDirectories('discovered', ''));
+  listen('show-directory-issues', 'click', () => showDirectories('registered', 'issues'));
+  listen('select-page-directories', 'change', (event) => {
+    for (const item of view.pageCandidates) {
+      if (event.target.checked) view.selected.add(item.native_key);
+      else view.selected.delete(item.native_key);
+    }
+    renderResources();
+  });
+  listen('clear-selection', 'click', () => {
+    view.selected.clear();
+    renderResources();
+  });
+  listen('register-directories', 'click', () => reviewBatch('register'));
+  listen('ignore-directories', 'click', () => reviewBatch('ignore'));
+  submitForm('directory-batch-form', 'confirm-directory-batch', 'directory-batch-error', async () => {
+    const batch = view.batch;
+    const result = await request('/api/resources/directories/batch', 'POST', batch);
+    $('directory-confirm').close();
+    view.selected.clear();
+    feedback(`已${batch.action === 'register' ? '登记' : '忽略'} ${result.count} 个目录。`);
+    await poller.refresh(loadWorkspace);
+  });
+
+  listen('open-directory-settings', 'click', () => {
+    $('directory-roots').value = view.settings.roots.join('\n');
+    setMessage('directory-settings-error');
+    renderIgnored();
+    $('directory-settings').showModal();
+  });
+  listen('default-directory-roots', 'click', () => {
+    $('directory-roots').value = view.settings.default_roots.join('\n');
+    setMessage('directory-settings-error');
+    $('directory-roots').focus();
+  });
+  submitForm('directory-settings-form', 'save-directory-settings', 'directory-settings-error', async () => {
+    const roots = parseDirectoryRoots($('directory-roots').value);
+    const useDefaults = JSON.stringify(roots) === JSON.stringify(view.settings.default_roots);
+    view.settings = await request('/api/resources/directories/settings', 'PATCH', { roots: useDefaults ? null : roots });
+    $('directory-settings').close();
+    view.selected.clear();
+    feedback(roots.length ? '扫描范围已保存，正在更新目录列表。' : '已关闭目录自动发现。');
+    await poller.refresh(loadWorkspace);
+  });
+
   for (const node of controls) node.addEventListener('click', () => changeScope(node.dataset.resourceScope));
-  for (const id of ['filter-resource-kind', 'filter-resource-project', 'filter-resource-state', 'search-resources']) {
+  for (const id of ['filter-resource-kind', 'filter-resource-project', 'filter-resource-state', 'search-resources',
+    'filter-directory-category', 'filter-directory-status']) {
     listen(id, id === 'search-resources' ? 'input' : 'change', () => {
+      if (id === 'filter-resource-kind') {
+        $('filter-directory-category').value = '';
+        $('filter-directory-status').value = '';
+      }
       view.page = 0;
       renderResources();
     });
@@ -522,6 +756,7 @@ function mountWorkspace(document) {
       name: $('resource-name').value,
       kind: $('resource-kind').value,
       path: $('resource-path').value,
+      category: $('resource-category').value,
       linkedVmId: $('resource-vm').value,
       owners: editor.owners,
       existing: editor.existing,

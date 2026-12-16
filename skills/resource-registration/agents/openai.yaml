@@ -1,0 +1,4 @@
+interface:
+  display_name: "通用资源登记"
+  short_description: "跨项目登记和核对虚拟机、Docker、虚拟盘与目录的归属及活跃记录"
+  default_prompt: "使用 $resource-registration 核对当前项目的资源归属，并登记我指定的资源。"

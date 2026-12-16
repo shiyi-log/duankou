@@ -6,9 +6,10 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from resource_discovery import ResourceDiscoveryError
 from local_port_manager import PortRegistry
 from resource_monitor import ResourceMonitor
-from resource_store import ResourceStore
+from resource_store import ResourceConflictError, ResourceNotFoundError, ResourceStore, ResourceValidationError
 from server import create_server
 
 
@@ -50,6 +51,7 @@ class ResourceMonitorTests(unittest.TestCase):
             "hdiutil": {"status": "ok"},
         }
         self.store = ResourceStore(self.root / "resources.sqlite3", clock=lambda: self.now)
+        self.store.set_directory_roots([str(self.root)])
         self.monitor = ResourceMonitor(
             self.store, self.registry, providers=lambda: (self.records, self.sources), processes=lambda: self.paths,
             watcher_factory=Watcher, wall_clock=lambda: self.now, monotonic=lambda: self.now,
@@ -184,3 +186,208 @@ class ResourceMonitorTests(unittest.TestCase):
         self.assertTrue(request(endpoint, "DELETE")[1]["archived"])
         self.assertEqual(request("/api/resources?scope=archived")[1]["items"][0]["id"], item["id"])
         self.assertEqual(request("/api/projects")[0], 200)
+        settings = "/api/resources/directories/settings"
+        batch = "/api/resources/directories/batch"
+        for path, method in ((settings, "PATCH"), (batch, "POST")):
+            with self.assertRaises(HTTPError) as error:
+                request(path, method, {}, "https://example.com")
+            self.assertEqual(error.exception.code, 403)
+            error.exception.close()
+        self.assertEqual(request(settings, "PATCH", {"roots": []})[1]["roots"], [])
+        folders = [self.candidate("first"), self.candidate("second")]
+        request(settings, "PATCH", {"roots": [str(self.root)]})
+
+        def wait_for_candidates():
+            for _ in range(60):
+                data = request("/api/resources?scope=discovered&kind=directory")[1]
+                if len(data["items"]) == 2:
+                    return [{"native_key": row["native_key"]} for row in data["items"]]
+                threading.Event().wait(0.05)
+            self.fail("未取得完整目录快照")
+
+        keys = wait_for_candidates()
+        self.assertEqual(request(batch, "POST", {"action": "ignore", "items": keys})[1]["count"], 2)
+        ignored = request("/api/resources")[1]["directory_settings"]["ignored"]
+        self.assertEqual(ignored, list(map(str, folders)))
+        request(batch, "POST", {"action": "unignore", "items": [{"path": p} for p in ignored]})
+        keys = wait_for_candidates()
+        result = request(batch, "POST", {"action": "register", "items": keys})[1]
+        self.assertEqual((result["count"], len(result["ids"])), (2, 2))
+        edited = request("/api/resources/" + result["ids"][0], "PATCH", {"category": "backup"})[1]
+        self.assertEqual(edited["category"], "backup")
+        self.assertEqual(request("/api/resources?scope=discovered&kind=directory")[1]["items"], [])
+
+    def candidate(self, name):
+        folder = self.root / name
+        folder.mkdir()
+        (folder / "pyproject.toml").touch()
+        return folder
+
+    def test_discovered_directory_uses_snapshot_identity_and_preserves_manual_category(self):
+        found = self.candidate("candidate")
+        self.monitor.scan()
+        candidate, = self.monitor.list_resources("directory", "discovered")["items"]
+        self.assertEqual(candidate["path"], str(found))
+        self.assertFalse({"device", "inode"}.intersection(candidate))
+        payload = {key: candidate[key] for key in ("kind", "provider", "native_key")}
+        with self.assertRaises(ResourceValidationError):
+            self.monitor.register({**payload, "path": str(self.folder)})
+        created = self.monitor.register({**payload, "category": "copy"})
+        self.assertEqual(created["category"], "copy")
+        self.monitor.scan()
+        self.assertEqual(self.monitor.list_resources("directory", "discovered")["items"], [])
+        row = next(r for r in self.monitor.list_resources("directory")["items"] if r["id"] == created["id"])
+        self.assertEqual(row["category"], "copy")
+        self.assertIn("pyproject.toml", row["markers"])
+        self.store.archive_resource(created["id"])
+        self.monitor.scan()
+        self.assertEqual(self.monitor.list_resources("directory", "discovered")["items"], [])
+
+    def test_worktree_suggestion_only_for_a_unique_active_owner(self):
+        main = self.folder
+        admin = main / ".git/worktrees/preview"
+        admin.mkdir(parents=True)
+        (main / ".git/HEAD").touch()
+        preview = self.root / "preview"
+        preview.mkdir()
+        (preview / ".git").write_text(f"gitdir: {admin}\n")
+        (admin / "commondir").write_text("../..\n")
+        (admin / "gitdir").write_text(str(preview / ".git"))
+        self.monitor.scan()
+        first, = self.monitor.list_resources("directory", "discovered")["items"]
+        self.assertEqual(first["main_path"], str(main))
+        self.assertEqual(first["suggested_project_ids"], [])
+        project = self.registry.list_projects()["projects"][0]
+        self.registry.delete_project(project["id"])
+        self.monitor.scan()
+        second, = self.monitor.list_resources("directory", "discovered")["items"]
+        self.assertEqual(len(second["suggested_project_ids"]), 1)
+        self.assertNotEqual(first["native_key"], second["native_key"])
+        with self.assertRaises(ResourceNotFoundError):
+            self.monitor.register({"kind": "directory", "native_key": first["native_key"]})
+        (admin / "gitdir").write_text(str(main / ".git"))
+        with self.assertRaisesRegex(ResourceConflictError, "工作树关联"):
+            self.monitor.register({"kind": "directory", "native_key": second["native_key"]})
+        (admin / "gitdir").write_text(str(preview / ".git"))
+        saved = self.monitor.register({"kind": "directory", "native_key": second["native_key"]})
+        self.assertEqual(saved["project_ids"], second["suggested_project_ids"])
+        self.assertEqual(saved["category"], "worktree")
+
+    def test_moved_replaced_and_missing_directories_never_adopt_replacement_activity(self):
+        self.monitor.scan()
+        original, = self.monitor.list_resources("directory")["items"]
+        key = original["id"]
+        self.monitor.watcher.on_event(key, "created", self.now)
+        moved = self.folder.rename(self.root / "moved")
+        self.monitor.scan()
+        item, = self.monitor.list_resources("directory")["items"]
+        self.assertEqual((item["directory_status"], item["moved_to"]), ("moved", str(moved)))
+        self.assertEqual(item["path"], str(self.folder))
+        self.assertEqual(item["project_ids"], original["project_ids"])
+        self.assertEqual(item["state"], "unknown")
+        self.folder.mkdir()
+        self.paths = {self.folder}
+        self.monitor.scan()
+        self.monitor.watcher.on_event(key, "modified", self.now + 1)
+        item, = self.monitor.list_resources("directory")["items"]
+        self.assertEqual(item["directory_status"], "replaced")
+        self.assertEqual(item["moved_to"], str(moved))
+        self.assertEqual(item["state"], "unknown")
+        self.assertNotIn(key, self.monitor.watcher.roots)
+        self.folder.rmdir()
+        moved.rmdir()
+        self.monitor.scan()
+        item, = self.monitor.list_resources("directory")["items"]
+        self.assertEqual((item["directory_status"], item["moved_to"]), ("missing", None))
+
+    def test_changed_roots_invalidate_candidates_even_during_an_ongoing_scan(self):
+        self.candidate("found")
+        self.monitor.scan()
+        entry, = self.monitor.list_resources("directory", "discovered")["items"]
+        discover = self.monitor.directories
+
+        def update_roots(roots, **kwargs):
+            self.monitor.set_directory_roots({"roots": []})
+            return discover(roots, **kwargs)
+
+        self.monitor.directories = update_roots
+        self.monitor.scan()
+        self.assertEqual(self.monitor.list_resources("directory", "discovered")["items"], [])
+        with self.assertRaises(ResourceNotFoundError):
+            self.monitor.directory_batch({"action": "ignore", "items": [{"native_key": entry["native_key"]}]})
+        self.monitor.directories = discover
+        self.monitor.scan()
+        self.assertEqual(len(self.monitor.watcher.roots), 1)
+        self.assertEqual(self.monitor.directory_settings()["roots"], [])
+
+    def test_batch_fails_atomically_for_reused_path(self):
+        self.candidate("a")
+        other = self.candidate("b")
+        self.monitor.scan()
+        items = [{"native_key": item["native_key"]} for item in self.monitor.list_resources("directory", "discovered")["items"]]
+        self.assertEqual(len(items), 2)
+        other.rename(self.root / "old")
+        other.mkdir()
+        with self.assertRaises(ResourceConflictError):
+            self.monitor.directory_batch({"action": "register", "items": items})
+        self.assertEqual(len(self.store.list_resources()), 1)
+
+    def test_partial_probe_failures_do_not_erase_confirmed_activity(self):
+        def failed_process():
+            raise ResourceDiscoveryError("采集命令超时", reason="timeout")
+
+        def failed_discovery(*args, **kwargs):
+            raise OSError("临时故障")
+
+        self.monitor.processes = failed_process
+        self.monitor.directories = failed_discovery
+        self.sources["docker:local"] = {"status": "unknown", "containers_ok": True}
+        with self.assertLogs(level="WARNING"):
+            self.monitor.scan()
+        result = self.monitor.list_resources("directory")
+        self.assertEqual(result["sources"]["processes"]["reason"], "timeout")
+        self.assertEqual(result["sources"]["directories"]["status"], "unknown")
+        self.assertEqual(result["items"][0]["state"], "unknown")
+        self.monitor.processes = lambda: set()
+        with self.assertLogs(level="WARNING"):
+            self.monitor.scan()
+        self.assertEqual(self.monitor.list_resources("directory")["items"][0]["state"], "inactive")
+        self.paths = {self.folder}
+        self.monitor.processes = lambda: self.paths
+        with self.assertLogs(level="WARNING"):
+            self.monitor.scan()
+        self.assertEqual(self.monitor.list_resources("directory")["items"][0]["signals"], ["process"])
+
+    def test_watcher_is_running_before_slow_external_discovery(self):
+        def slow_provider():
+            resource_id, = self.monitor.watcher.roots
+            self.monitor.watcher.on_event(resource_id, "created", self.now)
+            return [], self.sources
+
+        self.monitor.providers = slow_provider
+        self.monitor.scan()
+        item, = self.monitor.list_resources("directory")["items"]
+        self.assertEqual(item["signals"], ["file"])
+
+    def test_missing_at_import_does_not_adopt_new_symlink_target(self):
+        self.folder.rmdir()
+        self.monitor.scan()
+        first, = self.monitor.list_resources("directory", "registered")["items"]
+        self.assertEqual(first["directory_status"], "missing")
+        target = self.root / "other"
+        target.mkdir()
+        self.folder.symlink_to(target, target_is_directory=True)
+        self.paths = {target}
+        self.monitor.scan()
+        linked, = self.monitor.list_resources("directory", "registered")["items"]
+        self.assertEqual(linked["directory_status"], "replaced")
+        self.assertEqual(linked["state"], "unknown")
+        self.assertNotIn(first["id"], self.monitor.watcher.roots)
+        self.folder.unlink()
+        self.folder.mkdir()
+        self.paths = {self.folder}
+        self.monitor.scan()
+        restored, = self.monitor.list_resources("directory", "registered")["items"]
+        self.assertEqual(restored["id"], first["id"])
+        self.assertEqual(restored["directory_status"], "ok")
+        self.assertEqual(restored["signals"], ["process"])

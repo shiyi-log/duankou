@@ -22,6 +22,8 @@ RUNTIME_FILES = (
     "README.md",
     "VERSION",
     "container_discovery.py",
+    "directory_discovery.py",
+    "directory_inventory.py",
     "directory_watch.py",
     "fuwu_catalog.py",
     "fuwu_launch_agent.py",

@@ -4,7 +4,7 @@
 
 本项目在 macOS 管理项目端口登记、监听状态及受管启动。仓库为 `shiyi-log/duankou`，默认分支为 `main`。截至 2026-12-12 接入前，远端基线为 `8de22ae`，已发布 `v1.0.0` 和 `v1.0.1` 两个源码版。
 
-2026-12-12 开始拓展本机资源台账，本地 `main` 与 `origin/main` 同在 `9393cf2`，版本为 `1.0.4`。此次目标版本由 `VERSION` 定为 `1.1.0`，发版、Fuwu 同步和本机最终验收待完成。
+截至 2026-12-17 05:44 +08:00，`git status --short --branch` 和 `git log -1` 显示本地 `main` 基线为 `03b9419`，领先本地跟踪的 `origin/main` 一个提交。工作区含目录登记扩展，`VERSION` 为 `1.2.0`。本机服务 `GET /api/health` 仍为 `1.1.1`。本次仅验证本地源码和隔离制品，未推送、发版或切换运行实例。
 
 ## 里程碑与版本
 
@@ -15,6 +15,7 @@
 | 首次线上同步 | 在 Fuwu 登记 `duankou` 后，手工导入首个符合清单协议的正式版 | 无 |
 | 双版本验收 | `1.0.2` 作为首次接入版本，`1.0.3` 作为稳定版升级目标 | 无 |
 | 资源台账 `1.1.0` | 发现和登记虚拟机、Docker、虚拟盘及目录，保存归属与活跃历史 | 保持原端口数据格式，初始化独立 `resources.sqlite3` 并导入既有目录关联 |
+| 目录发现 `1.2.0`（本地开发） | 合并采集可靠性和目录管理两个阶段。识别 Git 主仓库、工作树与候选路径，保留人工确认 | SQLite 新增 `directory_settings`、`ignored_directories` 和 `port_directory_bindings`。分类保存在原有 metadata 中，端口登记格式不变 |
 
 ## 接口约定
 
@@ -30,6 +31,10 @@
 | `GET /api/resources/{id}/activity` | 本机匿名 | 200，以 `from`、`to`、`cursor` 查询活动和归属变更。资源不存在为 404 |
 | `GET /api/resource-projects`、`POST /api/resource-projects` | 本机匿名、写入校验请求来源 | 200 列出项目，201 创建无端口项目 |
 | `POST /api/resources/scan` | 本机匿名、校验请求来源 | 202，接受后台资源扫描请求 |
+| `PATCH /api/resources/directories/settings` | 本机匿名、校验请求来源 | 200，提交 roots 绝对路径列表、空数组或 null，返回当前和默认范围及忽略列表。配置无效为 400 |
+| `POST /api/resources/directories/batch` | 本机匿名、校验请求来源 | 200，按 action 对 1 至 100 条 items 执行登记、忽略或取消忽略，返回 count 和 ids。无效参数为 400，候选失效为 404，身份或归属冲突为 409，整批回滚 |
+
+目录扩展沿用 `server.py` 的回环地址及来源校验。`resource_monitor.py` 的 `handle_resource_request` 处理 JSON 请求，存储错误返回 503。`GET /api/resources` 增加 directory_settings、目录路径状态和建议归属。单项登记和修改支持 category。字段及请求示例见[目录接口说明](skills/resource-registration/references/local-port-manager.md#目录发现与批量操作)。
 
 ## 资源台账决策与边界
 
@@ -47,7 +52,22 @@
 - 2026-12-12 `1.1.0` 的 Python 3.9 共 104 项测试、前端 41 项测试及 GitHub 正式构建通过。隔离环境验证了真实 Fuwu HTTP 安装链、目录文件事件、虚拟盘挂载及回退后数据恢复。
 - 2026-12-12 `1.1.1` 修正编辑虚拟盘时的已归档虚拟机关联保留，以及 macOS 等价虚拟盘路径的匹配。Chrome 复验了未更改关联及显式解除两条路径，SQLite 格式保持兼容。
 
+### 2026-12-17 目录管理验证
+
+- `/usr/bin/python3 -m unittest discover -q`（3.9.6）及 `python3 -m unittest discover -q`（3.15.2）各通过 134 项。`node --test web/tests/*.test.mjs` 通过 47 项。`node --check` 检查两个页面入口通过。`quick_validate.py` 验证仓库与个人技能副本通过。
+- 隔离 Chromium 验证桌面和小屏布局、跨页选择及确认。使用临时 SQLite、实际请求处理函数和目录扫描器，模拟端口项目、监听和外部采集，验证单项登记、批量登记、忽略恢复、移动提示和关闭发现。HTTP 测试另覆盖跨来源拒绝与写入读回。
+- 05:39 +08:00 只读核对旧服务目录清单与本机扫描结果。已登记 46 个，其中 36 个有效、10 个缺失。默认范围额外得到 59 个候选，含 27 个工作树。两个常用项目根下一级 Git 仓库共 29 个，已登记 17 个、候选 12 个。该观测不保证未来数量或全盘覆盖。旧服务的进程与 Docker 采集曾自行恢复，暂时无法确认原超时诱因。
+- 使用 `scripts/package_release.py` 的运行文件清单在临时 Git 仓库构建 `1.2.0`，校验摘要，用 `fuwu_update.extract_release` 解包并从安装目录导入服务。用基线 `resource_store.py` 和新代码对临时数据库完成 `1.1.1 → 1.2.0 → 1.1.1 → 1.2.0` 读写，原有归属和历史、新增分类、扫描范围与忽略项均保留。
+
+## 风险与后续工作
+
+- 扫描仅覆盖配置范围，存在深度、时间和数量限制。疑似移动仅提示。识别异常时不自动改绑、删除或释放端口。现有数据库回退演练未涵盖旧版对已替换路径的重新采集。
+- 后续发布需单独验证 GitHub CI、Fuwu 发行包和本机升级。磁盘占用统计、工作树清理评估等仍属后续规划。
+
 ## 变更记录
+
+- 2026-12-17 在本地实现目录发现与批量登记，更新登记技能及验证记录。详见 [更新记录](CHANGELOG.md)。
+- 2026-12-12 开始扩展资源台账时，`main` 与 `origin/main` 同在 `9393cf2`，版本为 `1.0.4`，当时计划升级至 `1.1.0`。
 
 - 2026-12-12 接入 Fuwu 稳定版发行和本机版本切换，详见 [更新记录](CHANGELOG.md)。
 - 2026-12-12 增加资源台账版本和接口，保留原端口与 Fuwu 发行契约。

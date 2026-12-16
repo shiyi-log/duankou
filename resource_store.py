@@ -13,9 +13,14 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from directory_inventory import directory_status
+
 
 RESOURCE_KINDS = frozenset({"vm", "container", "compose", "volume", "disk", "directory"})
 RESOURCE_STATES = frozenset({"active", "inactive", "unknown"})
+DIRECTORY_CATEGORIES = frozenset({
+    "main", "worktree", "copy", "test", "build", "dependency", "data", "backup", "temporary", "other",
+})
 SAMPLE_GAP_SECONDS = 90
 FILE_WINDOW_SECONDS = 300
 WEEK_SECONDS = 7 * 24 * 60 * 60
@@ -77,6 +82,18 @@ CREATE UNIQUE INDEX IF NOT EXISTS resource_open_history ON resource_history(reso
 CREATE INDEX IF NOT EXISTS resource_timeline ON resource_history(resource_id, start_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS resource_activity_end ON resource_history(resource_id, end_at)
     WHERE type = 'activity';
+CREATE TABLE IF NOT EXISTS directory_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    roots TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ignored_directories (
+    path TEXT PRIMARY KEY NOT NULL
+);
+CREATE TABLE IF NOT EXISTS port_directory_bindings (
+    project_id TEXT PRIMARY KEY REFERENCES resource_projects(id),
+    resource_id TEXT NOT NULL REFERENCES resources(id),
+    path TEXT NOT NULL
+);
 """
 
 
@@ -152,14 +169,24 @@ def _same_file(first, second):
         return False
 
 
+def _sqlite_inode(value):
+    # macOS 的 inode 为无符号 64 位，SQLite INTEGER 用补码保留最高位。
+    if type(value) is not int or not 0 <= value < 2 ** 64:
+        raise ResourceValidationError("目录文件编号超出范围")
+    return value if value < 2 ** 63 else value - 2 ** 64
+
+
 def _directory(value, *, must_exist):
     path = _path(value)
-    if path in (Path("/").resolve(), Path.home().resolve()):
+    home = Path.home().resolve()
+    if path in (Path("/").resolve(), home) or _same_file(path, home):
         raise ResourceValidationError("不能登记根目录或用户主目录")
     try:
         info = path.stat()
         if stat.S_ISDIR(info.st_mode):
-            return str(path), info.st_dev, info.st_ino
+            if not -(2 ** 63) <= info.st_dev < 2 ** 63:
+                raise ResourceValidationError("目录设备编号超出范围")
+            return str(path), info.st_dev, _sqlite_inode(info.st_ino)
     except OSError:
         pass
     if must_exist:
@@ -173,8 +200,60 @@ def _project_ids(value):
     return {_text(item, "项目编号", 128) for item in value}
 
 
+def _scan_roots(values):
+    if not isinstance(values, list) or len(values) > 32:
+        raise ResourceValidationError("扫描根目录须为不超过 32 项的列表")
+    roots = []
+    seen = set()
+    home = Path.home().resolve()
+    excluded = (home, *home.parents)
+    for value in values:
+        if not Path(_text(value, "扫描根目录", 4096)).is_absolute():
+            raise ResourceValidationError("扫描根目录必须是绝对路径")
+        path = _path(value)
+        if path in excluded or any(_same_file(path, parent) for parent in excluded):
+            raise ResourceValidationError("禁止扫描用户主目录及其上级目录")
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            key = path
+        except OSError as exc:
+            raise ResourceValidationError("无法访问扫描根目录") from exc
+        else:
+            if not stat.S_ISDIR(info.st_mode):
+                raise ResourceValidationError("扫描根目录必须是文件夹")
+            key = info.st_dev, info.st_ino
+        if key not in seen:
+            seen.add(key)
+            roots.append(str(path))
+    return roots
+
+
 def _encode(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
+
+
+def _metadata(kind, metadata, payload):
+    if not isinstance(metadata, dict):
+        raise ResourceValidationError("资源元数据必须是对象")
+    if "category" in payload or (kind == "directory" and "category" in metadata):
+        if kind != "directory":
+            raise ResourceValidationError("只有目录可以设置分类")
+        category = payload.get("category", metadata.get("category"))
+        metadata = dict(metadata)
+        if category is None:
+            metadata.pop("category", None)
+        elif not isinstance(category, str) or category not in DIRECTORY_CATEGORIES:
+            raise ResourceValidationError("未知目录分类")
+        else:
+            metadata["category"] = category
+    try:
+        encoded = _encode(metadata)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ResourceValidationError("资源元数据无效") from exc
+    if len(encoded.encode()) > 32 * 1024:
+        raise ResourceValidationError("资源元数据过大")
+    return encoded
 
 
 def _seconds(intervals, lower, upper):
@@ -251,6 +330,8 @@ class ResourceStore:
         resource.pop("device")
         resource.pop("inode")
         resource["metadata"] = json.loads(resource["metadata"])
+        if resource["kind"] == "directory":
+            resource["category"] = resource["metadata"].get("category")
         resource["archived"] = resource["archived_at"] is not None
         observed_at = resource["observed_at"]
         fresh = observed_at is not None and 0 <= now - observed_at <= SAMPLE_GAP_SECONDS
@@ -294,6 +375,116 @@ class ResourceStore:
         with self._connection() as connection:
             connection.execute("BEGIN")
             return self._describe(connection, self._lookup(connection, resource_id), self.clock())
+
+    def directory_identities(self):
+        with self._connection() as connection:
+            return {
+                row["id"]: (row["device"], row["inode"] % (2 ** 64) if row["inode"] is not None else None)
+                for row in connection.execute("SELECT id, device, inode FROM resources WHERE kind = 'directory'")
+            }
+
+    def directory_settings(self):
+        with self._connection() as connection:
+            connection.execute("BEGIN")
+            settings = connection.execute("SELECT roots FROM directory_settings WHERE id = 1").fetchone()
+            ignored = connection.execute("SELECT path FROM ignored_directories ORDER BY path")
+            return {
+                "roots": json.loads(settings["roots"]) if settings else None,
+                "ignored": [row["path"] for row in ignored],
+            }
+
+    def set_directory_roots(self, roots):
+        # 未设置时沿用默认扫描范围，显式空列表则停用目录发现。
+        values = _scan_roots(roots) if roots is not None else None
+        with self._connection(write=True) as connection:
+            if values is None:
+                connection.execute("DELETE FROM directory_settings WHERE id = 1")
+            else:
+                connection.execute(
+                    "INSERT OR REPLACE INTO directory_settings (id, roots) VALUES (1, ?)", (_encode(values),),
+                )
+
+    @staticmethod
+    def _insert_directory(connection, directory, name, now, metadata="{}"):
+        path, device, inode = directory
+        resource_id = uuid.uuid4().hex
+        connection.execute(
+            """INSERT INTO resources (id, kind, provider, native_key, name, path, device, inode, created_at, metadata)
+               VALUES (?, 'directory', 'filesystem', ?, ?, ?, ?, ?, ?, ?)""",
+            (resource_id, path, name, path, device, inode, now, metadata),
+        )
+        return resource_id
+
+    @staticmethod
+    def _check_candidate(connection, item):
+        if type(item.get("device")) is not int or type(item.get("inode")) is not int:
+            raise ResourceValidationError("缺少目录探测身份")
+        directory = _directory(item.get("path"), must_exist=False)
+        path, device, inode = directory
+        if path != item["path"] or (device, inode) != (item["device"], _sqlite_inode(item["inode"])):
+            raise ResourceConflictError("目录已变化或无法访问，请重新探测")
+        # 旧路径已失效时也要保留同一身份的登记，避免把移动目录当成新资源。
+        if connection.execute(
+            """SELECT 1 FROM resources WHERE kind = 'directory'
+               AND (path = ? OR (device = ? AND inode = ?))""", directory,
+        ).fetchone():
+            raise ResourceConflictError("目录已登记或归档，请刷新列表")
+        if connection.execute("SELECT 1 FROM ignored_directories WHERE path = ?", (path,)).fetchone():
+            raise ResourceConflictError("目录已忽略，请刷新列表")
+        return directory
+
+    @staticmethod
+    def _main_suggestion(connection, main_path):
+        try:
+            info = Path(main_path).stat()
+        except OSError:
+            return []
+        rows = connection.execute(
+            """SELECT r.path, p.id FROM resources r
+               JOIN resource_owners o ON o.resource_id = r.id
+               JOIN resource_projects p ON p.id = o.project_id
+               WHERE r.kind = 'directory' AND r.archived_at IS NULL AND p.archived = 0
+               AND r.device = ? AND r.inode = ?""", (info.st_dev, _sqlite_inode(info.st_ino)),
+        )
+        identity = info.st_dev, info.st_ino
+        owners = {row["id"] for row in rows if directory_status(row["path"], identity) == "ok"}
+        return list(owners) if len(owners) == 1 else []
+
+    def directory_batch(self, action, items):
+        if action not in ("register", "ignore", "unignore"):
+            raise ResourceValidationError("未知目录操作")
+        if not isinstance(items, list) or not 1 <= len(items) <= 100:
+            raise ResourceValidationError("每次须选择 1 至 100 个目录")
+        created = []
+        now = self.clock()
+        with self._connection(write=True) as connection:
+            # 同一批次可能同时登记主仓库和工作树，全部建议按写入前的归属核对。
+            for item in items:
+                if not isinstance(item, dict):
+                    raise ResourceValidationError("目录条目必须是对象")
+                if action == "register" and item.get("main_path"):
+                    if self._main_suggestion(connection, item["main_path"]) != item.get("suggested_project_ids", []):
+                        raise ResourceConflictError("主仓库归属已变化，请刷新探测")
+            for item in items:
+                if action == "unignore":
+                    # 路径可能已被删除或改为链接，按原始记录撤销忽略。
+                    path = _text(item.get("path"), "原目录路径", 4096)
+                    deleted = connection.execute("DELETE FROM ignored_directories WHERE path = ?", (path,))
+                    if not deleted.rowcount:
+                        raise ResourceConflictError("目录不在忽略列表中，请刷新列表")
+                    continue
+                directory = self._check_candidate(connection, item)
+                path = directory[0]
+                if action == "ignore":
+                    connection.execute("INSERT INTO ignored_directories (path) VALUES (?)", (path,))
+                    continue
+                name = _text(item.get("name", Path(path).name), "名称", 240)
+                metadata = _metadata("directory", {}, item)
+                resource_id = self._insert_directory(connection, directory, name, now, metadata)
+                self._set_manual_owners(connection, resource_id, _project_ids(item.get("project_ids", [])))
+                self._note_ownership(connection, resource_id, [], now)
+                created.append(resource_id)
+        return created
 
     @staticmethod
     def _find_directory(connection, path, device, inode):
@@ -354,15 +545,7 @@ class ResourceStore:
         project_ids = _project_ids(payload.get("project_ids", []))
         source = _text(payload.get("source"), "探测来源", 256, required=False)
         location = _text(payload.get("location"), "位置", 4096, required=False)
-        metadata = payload.get("metadata", {})
-        if not isinstance(metadata, dict):
-            raise ResourceValidationError("资源元数据必须是对象")
-        try:
-            metadata = _encode(metadata)
-        except (TypeError, ValueError, RecursionError) as exc:
-            raise ResourceValidationError("资源元数据无效") from exc
-        if len(metadata.encode()) > 32 * 1024:
-            raise ResourceValidationError("资源元数据过大")
+        metadata = _metadata(kind, payload.get("metadata", {}), payload)
         path = device = inode = None
         if kind == "directory":
             path, device, inode = _directory(payload.get("path"), must_exist=True)
@@ -383,6 +566,7 @@ class ResourceStore:
             linked_vm_id = self._linked_vm(connection, kind, payload.get("linked_vm_id"))
             if kind == "directory":
                 existing = self._find_directory(connection, path, device, inode)
+                connection.execute("DELETE FROM ignored_directories WHERE path = ?", (path,))
             else:
                 matches = connection.execute(
                     """SELECT * FROM resources WHERE kind = ? AND
@@ -412,7 +596,10 @@ class ResourceStore:
                 )
             elif existing["archived_at"] is not None:
                 resource_id = existing["id"]
-                if (existing["provider"], existing["native_key"]) != (provider, native_key):
+                if kind == "directory":
+                    prior = json.loads(existing["metadata"])
+                    metadata = _metadata(kind, {**prior, **payload.get("metadata", {})}, payload)
+                elif (existing["provider"], existing["native_key"]) != (provider, native_key):
                     source, location, metadata = existing["source"], existing["location"], existing["metadata"]
                 connection.execute(
                     """UPDATE resources SET archived_at = NULL, name = ?, source = ?, location = ?,
@@ -427,8 +614,9 @@ class ResourceStore:
             return self._describe(connection, self._lookup(connection, resource_id), now)
 
     def update_resource(self, resource_id, payload):
-        if not isinstance(payload, dict) or not payload or payload.keys() - {"name", "project_ids", "linked_vm_id"}:
-            raise ResourceValidationError("只能修改名称、项目归属或关联虚拟机")
+        fields = {"name", "project_ids", "linked_vm_id", "category"}
+        if not isinstance(payload, dict) or not payload or payload.keys() - fields:
+            raise ResourceValidationError("只能修改名称、项目归属、目录分类或关联虚拟机")
         now = self.clock()
         with self._connection(write=True) as connection:
             row = self._lookup(connection, resource_id, require_active=True)
@@ -436,8 +624,12 @@ class ResourceStore:
             linked_vm_id = row["linked_vm_id"]
             if "linked_vm_id" in payload and payload["linked_vm_id"] != linked_vm_id:
                 linked_vm_id = self._linked_vm(connection, row["kind"], payload["linked_vm_id"])
+            metadata = row["metadata"]
+            if "category" in payload:
+                metadata = _metadata(row["kind"], json.loads(metadata), payload)
             connection.execute(
-                "UPDATE resources SET name = ?, linked_vm_id = ? WHERE id = ?", (name, linked_vm_id, resource_id),
+                "UPDATE resources SET name = ?, linked_vm_id = ?, metadata = ? WHERE id = ?",
+                (name, linked_vm_id, metadata, resource_id),
             )
             if "project_ids" in payload:
                 previous = self._owners(connection, resource_id)
@@ -497,12 +689,19 @@ class ResourceStore:
                     directory = _directory(project["path"], must_exist=False)
                 except ResourceValidationError:
                     pass
-            records.append((port_id, name, directory))
+            records.append((port_id, name, project.get("path"), directory))
         now = self.clock()
         with self._connection(write=True) as connection:
             links = set()
             project_ids = set()
-            for port_id, name, directory in records:
+            # 保留端口登记表里的原始路径，才能区分用户改绑与文件系统链接被替换。
+            prior = {row["project_id"]: row for row in connection.execute(
+                """SELECT o.project_id, r.id, r.path, r.device, COALESCE(b.path, r.path) AS bound_path
+                   FROM resource_owners o JOIN resources r ON r.id = o.resource_id
+                   LEFT JOIN port_directory_bindings b ON b.project_id = o.project_id AND b.resource_id = r.id
+                   WHERE o.provenance = 'port'"""
+            )}
+            for port_id, name, bound_path, directory in records:
                 project_id = f"port:{port_id}"
                 project_ids.add(project_id)
                 connection.execute(
@@ -511,25 +710,35 @@ class ResourceStore:
                        WHERE resource_projects.name != excluded.name OR resource_projects.archived = 1""",
                     (project_id, name, name, port_id),
                 )
+                previous = prior.get(project_id)
+                if previous and previous["bound_path"] == bound_path:
+                    can_backfill = (
+                        previous["device"] is None and directory is not None
+                        and directory[0] == previous["path"] and directory[1] is not None
+                    )
+                    if not can_backfill:
+                        links.add((previous["id"], project_id))
+                        continue
                 if directory is None:
                     continue
                 path, device, inode = directory
                 existing = self._find_directory(connection, path, device, inode)
                 if existing is None:
-                    resource_id = uuid.uuid4().hex
-                    connection.execute(
-                        """INSERT INTO resources (id, kind, provider, native_key, name, path, device, inode, created_at)
-                           VALUES (?, 'directory', 'filesystem', ?, ?, ?, ?, ?, ?)""",
-                        (resource_id, path, Path(path).name, path, device, inode, now),
-                    )
+                    connection.execute("DELETE FROM ignored_directories WHERE path = ?", (path,))
+                    resource_id = self._insert_directory(connection, directory, Path(path).name, now)
                 else:
                     resource_id = existing["id"]
-                    if device is not None and (existing["device"], existing["inode"]) != (device, inode):
+                    # 仅补齐导入时缺失的身份，防止原路径被复用后丢失移动线索。
+                    if device is not None and existing["device"] is None:
                         connection.execute(
                             "UPDATE resources SET device = ?, inode = ? WHERE id = ?",
                             (device, inode, resource_id),
                         )
                 links.add((resource_id, project_id))
+                connection.execute(
+                    """INSERT OR REPLACE INTO port_directory_bindings (project_id, resource_id, path)
+                       VALUES (?, ?, ?)""", (project_id, resource_id, bound_path),
+                )
             existing_ids = connection.execute(
                 "SELECT id FROM resource_projects WHERE port_project_id IS NOT NULL AND archived = 0",
             )
@@ -549,6 +758,10 @@ class ResourceStore:
             connection.executemany(
                 "INSERT INTO resource_owners (resource_id, project_id, provenance) VALUES (?, ?, 'port')",
                 sorted(links - old_links),
+            )
+            connection.executemany(
+                "DELETE FROM port_directory_bindings WHERE resource_id = ? AND project_id = ?",
+                sorted(old_links - links),
             )
             for resource_id, owners in before.items():
                 self._note_ownership(connection, resource_id, owners, now)
