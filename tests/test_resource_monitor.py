@@ -368,3 +368,26 @@ class ResourceMonitorTests(unittest.TestCase):
         self.monitor.scan()
         item, = self.monitor.list_resources("directory")["items"]
         self.assertEqual(item["signals"], ["file"])
+
+    def test_missing_at_import_does_not_adopt_new_symlink_target(self):
+        self.folder.rmdir()
+        self.monitor.scan()
+        first, = self.monitor.list_resources("directory", "registered")["items"]
+        self.assertEqual(first["directory_status"], "missing")
+        target = self.root / "other"
+        target.mkdir()
+        self.folder.symlink_to(target, target_is_directory=True)
+        self.paths = {target}
+        self.monitor.scan()
+        linked, = self.monitor.list_resources("directory", "registered")["items"]
+        self.assertEqual(linked["directory_status"], "replaced")
+        self.assertEqual(linked["state"], "unknown")
+        self.assertNotIn(first["id"], self.monitor.watcher.roots)
+        self.folder.unlink()
+        self.folder.mkdir()
+        self.paths = {self.folder}
+        self.monitor.scan()
+        restored, = self.monitor.list_resources("directory", "registered")["items"]
+        self.assertEqual(restored["id"], first["id"])
+        self.assertEqual(restored["directory_status"], "ok")
+        self.assertEqual(restored["signals"], ["process"])

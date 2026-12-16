@@ -23,9 +23,15 @@ def directory_status(path, identity):
         return "inaccessible"
     except OSError:
         return "unknown"
-    if not stat.S_ISDIR(current.st_mode) or (
-        None not in identity and (current.st_dev, current.st_ino) != identity
-    ):
+    if not stat.S_ISDIR(current.st_mode):
+        return "replaced"
+    if None in identity:
+        # 首次导入时缺失的路径必须先由端口同步回填身份，不能把链接目标当作原目录。
+        try:
+            return "replaced" if path.resolve(strict=True) != path else "unknown"
+        except (OSError, RuntimeError):
+            return "unknown"
+    if (current.st_dev, current.st_ino) != identity:
         return "replaced"
     if not os.access(path, os.R_OK | os.X_OK):
         return "inaccessible"
