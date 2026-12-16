@@ -48,3 +48,26 @@ PY
 需要更新探测结果时，`POST /api/resources/scan` 返回 202，随后有限等待列表中出现新的 `scan.scanned_at` 且 `scan.scanning` 为假。核对 `scan.error` 和目标 `sources`。Docker 引擎未监听、目录不可访问或资源状态未知时，按实际观测报告。
 
 `GET /api/resources/{id}/activity` 支持 `from`、`to` 和 `cursor`，时间以 Unix 秒计。按用户时区计算自然日或自然周的起止，使用 `next_cursor` 读取所需分页。统计指定区间时，用查询起止裁剪各活动时段，再对重叠时段取并集，归属变更只按事件列出。列表中的 `active_seconds_7d` 已汇总重叠时段，口径为截至当前时刻的滚动七天。
+
+## 目录发现与批量操作
+
+先读 `GET /api/resources?kind=directory&scope=all`。支持目录发现的版本返回 `directory_settings`，其中 `roots` 是当前范围，`default_roots` 是默认范围，`ignored` 是已忽略的规范路径。若无该字段，沿用旧版本的手工登记流程，按实际需要用只读方式比对已知目录。不能根据空候选列表推断所有仓库已登记。
+
+1. 核对 `scan` 与 `sources.directories`，确认扫描完成、范围非空、结果完整。扫描默认只检查根及下两级，共享临时区只检查当前用户的一级子目录。识别到项目的子目录后停止向下扫描，额外路径需明确加入扫描范围。
+2. 对照 `path`、`markers`、`main_path` 和 `suggested_project_ids`。主仓库的唯一有效归属可作为建议。已登记的实际归属以 `project_ids` 为准。用途 `category` 支持 `main`、`worktree`、`copy`、`test`、`build`、`dependency`、`data`、`backup`、`temporary`、`other`。目录单项登记和修改也支持该字段，修改时传 `null` 可清除手工分类。
+3. 分开检查 `directory_status` 和 `directory_watch`。路径状态包括 `ok`、`missing`、`moved`、`replaced`、`inaccessible`、`unmounted`、`unknown`。`moved_to` 仅为原文件身份在扫描范围内的可能位置，不能据此改动端口、清理文件或判断工作已结束。
+
+单项登记候选时，`POST /api/resources` 使用候选的 `kind`、`provider`、`native_key`，不附加 `path`。批量使用 `POST /api/resources/directories/batch`。每批 1 至 100 项，以下为登记请求示例，须替换为实际候选标识和目标归属。
+
+```json
+{
+  "action": "register",
+  "items": [
+    {"native_key": "<候选编号>", "category": "worktree", "project_ids": ["<项目编号>"]}
+  ]
+}
+```
+
+- 省略分类或归属时分别使用扫描推断和建议归属。明确保留未分配状态时传 `"project_ids":[]`。成功返回 `count` 和按请求顺序排列的 `ids`，按这些 ID 重新查询已登记列表。单条失败整批回滚。遇到 404 或 409，重新探测并核对文件身份及归属后再决定是否重试。
+- 忽略使用 `action: "ignore"`，每条只含 `native_key`。取消忽略使用 `action: "unignore"`，每条只含忽略列表中的原始 `path`。成功后核对 `directory_settings.ignored`。忽略操作不归档已登记目录。
+- 变更范围时使用 `PATCH /api/resources/directories/settings`，请求体为 `{"roots":["/项目父目录"]}`。数组会替换整个范围，添加路径时合并已有设置，最多 32 个绝对路径。`null` 恢复默认值，空数组关闭新目录发现。已登记目录继续监听。等待新一轮探测完成再判断结果。

@@ -8,6 +8,8 @@ import unicodedata
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from directory_discovery import default_roots, discover_directories, worktree_main
+from directory_inventory import directory_status, reconcile_directories
 from directory_watch import DirectoryWatcher
 from resource_discovery import ResourceDiscoveryError, discover_project_processes, discover_resources
 from resource_store import (
@@ -66,11 +68,13 @@ class ResourceMonitor:
     def __init__(
         self, store, registry, *, providers=discover_resources, processes=discover_project_processes,
         watcher_factory=DirectoryWatcher, interval=60, wall_clock=time.time, monotonic=time.monotonic,
+        directories=discover_directories,
     ):
         self.store = store
         self.registry = registry
         self.providers = providers
         self.processes = processes
+        self.directories = directories
         self.interval = interval
         self.wall_clock = wall_clock
         self.monotonic = monotonic
@@ -82,10 +86,18 @@ class ResourceMonitor:
         self._thread = None
         self._sources = {}
         self._candidates = {}
+        self._directory_candidates = {}
+        self._directory_info = {}
+        self._watched = {}
+        self._directory_revision = 0
         self._last_started = None
         self._scan = {"scanning": False, "scanned_at": None, "interval_seconds": interval, "error": None}
 
     def _directory_event(self, resource_id, kind, observed_at):
+        with self._lock:
+            watched = self._watched.get(resource_id)
+        if not watched or directory_status(*watched) != "ok":
+            return
         try:
             self.store.record_directory_event(resource_id, kind, observed_at)
         except ResourceNotFoundError:
@@ -128,6 +140,7 @@ class ResourceMonitor:
             if self._scan["scanning"]:
                 return
             self._scan.update(scanning=True, error=None)
+            revision = self._directory_revision
         try:
             result = self._collect()
         except Exception as exc:
@@ -140,13 +153,21 @@ class ResourceMonitor:
                 self._scan["error"] = "资源登记或探测暂不可用"
                 self._scan["scanning"] = False
                 self._candidates = {}
+                self._directory_candidates = {}
+                self._directory_info = {}
                 self._sources = {}
                 self._last_started = None
             logging.warning("资源探测失败（%s）", type(exc).__name__)
         else:
             with self._lock:
                 if result is not None:
-                    self._sources, self._candidates, observed_at = result
+                    self._sources, self._candidates, observed_at, info, candidates = result
+                    if revision == self._directory_revision:
+                        self._directory_info = info
+                        self._directory_candidates = candidates
+                    else:
+                        # 扫描过程中用户修改了设置，旧候选不能重新出现。
+                        self._sources.pop("directories", None)
                     self._scan["scanned_at"] = observed_at
                 self._scan["scanning"] = False
 
@@ -161,17 +182,23 @@ class ResourceMonitor:
             or abs((wall - prior[0]) - (monotonic - prior[1])) > 2
         )
         self.store.sync_port_projects(self.registry.list_projects()["projects"])
-        items = self.store.list_resources()
+        all_items = self.store.list_resources(include_archived=True)
+        items = [item for item in all_items if not item["archived"]]
         if discontinuity:
             self.store.end_directory_activity()
-        self.watcher.sync_roots({item["id"]: item["path"] for item in items if item["kind"] == "directory"})
+        directories = [item for item in all_items if item["kind"] == "directory"]
+        identities = self.store.directory_identities()
+        # 外部命令可能很慢，必须先订阅已确认的目录，避免错过启动阶段的修改。
+        self._sync_watcher(directories, identities)
         records, sources = self.providers()
+        process_source = {"provider": "processes", "label": "本机项目进程", "status": "ok"}
         try:
             host_paths = {_local_path(path) for path in self.processes()}
-            process_ok = True
-        except ResourceDiscoveryError:
+        except ResourceDiscoveryError as exc:
             host_paths = set()
-            process_ok = False
+            process_source.update(status="unknown", error=str(exc))
+            if exc.reason:
+                process_source["reason"] = exc.reason
         host_paths.discard(None)
         container_paths = set()
         bind_paths = set()
@@ -183,13 +210,12 @@ class ResourceMonitor:
         bind_paths.discard(None)
         container_paths.discard(None)
         container_paths.update(bind_paths)
-        sources = {
-            **sources, "processes": {
-                "provider": "processes", "label": "本机项目进程", "status": "ok" if process_ok else "unknown",
-            },
-        }
+        directory_info, candidates, directory_source = self._collect_directories(
+            directories, identities, host_paths, container_paths,
+        )
+        sources = {**sources, "processes": process_source, "directories": directory_source}
         docker_ok = sources.get("docker", {}).get("status") == "ok" and all(
-            source["status"] == "ok" or source.get("reason") == "socket_missing"
+            source["status"] == "ok" or source.get("reason") == "socket_missing" or source.get("containers_ok") is True
             for key, source in sources.items() if key.startswith("docker:")
         )
         detected = {resource_key(record): record for record in records}
@@ -209,7 +235,7 @@ class ResourceMonitor:
             resolve = _disk_path if kind == "disk" else _local_path
             root = resolve(item.get("path") or item.get("location"))
             if kind == "directory":
-                if root is None or not root.is_dir():
+                if root is None or directory_info[item["id"]]["directory_status"] != "ok":
                     observation = _observation("unknown")
                 else:
                     signals = []
@@ -217,7 +243,7 @@ class ResourceMonitor:
                         signals.append("process")
                     if _inside(root, container_paths):
                         signals.append("container")
-                    ready = process_ok and docker_ok and watch_states.get(item["id"]) == "watching"
+                    ready = process_source["status"] == "ok" and docker_ok and watch_states.get(item["id"]) == "watching"
                     state = "active" if signals else ("inactive" if ready else "unknown")
                     observation = _observation(state, *signals)
             elif kind == "disk" and root in disk_usage:
@@ -242,7 +268,45 @@ class ResourceMonitor:
             return None
         observed_at = self.wall_clock()
         self.store.apply_observations(observations, observed_at, discontinuity=discontinuity)
-        return sources, detected, observed_at
+        return sources, detected, observed_at, directory_info, candidates
+
+    def directory_settings(self):
+        settings = self.store.directory_settings()
+        settings["default_roots"] = default_roots()
+        if settings["roots"] is None:
+            settings["roots"] = settings["default_roots"]
+        return settings
+
+    def _sync_watcher(self, directories, identities):
+        watched = {}
+        for row in directories:
+            if row["archived"]:
+                continue
+            key, path = row["id"], row["path"]
+            if directory_status(path, identities[key]) == "ok":
+                watched[key] = (path, identities[key])
+        with self._lock:
+            self._watched = watched
+        self.watcher.sync_roots({key: entry[0] for key, entry in watched.items()})
+
+    def _collect_directories(self, directories, identities, host_paths, container_paths):
+        settings = self.directory_settings()
+        try:
+            discovered, source = self.directories(
+                settings["roots"], process_paths=host_paths, container_paths=container_paths,
+                known_identities={key for key in identities.values() if None not in key},
+            )
+        except Exception as exc:
+            logging.warning("项目目录发现失败（%s）", type(exc).__name__)
+            discovered = []
+            source = {"provider": "directories", "label": "项目目录", "status": "unknown", "error": "目录发现失败"}
+        info, candidates = reconcile_directories(
+            directories, identities, discovered, self.store.list_projects(), settings["ignored"],
+        )
+        unavailable = [key for key, row in info.items() if row["directory_status"] != "ok"]
+        if unavailable:
+            self.store.end_directory_activity(unavailable)
+        return info, candidates, source
 
     @staticmethod
     def _detected_state(item, detected, sources):
@@ -256,9 +320,12 @@ class ResourceMonitor:
     def list_resources(self, kind=None, scope="all"):
         with self._lock:
             candidates = tuple(self._candidates.values())
+            directories = tuple(self._directory_candidates.values())
+            directory_info = self._directory_info
             scan = dict(self._scan)
             sources = dict(self._sources)
         records = self.store.list_resources(kind=kind, include_archived=True)
+        settings = self.directory_settings()
         watch_states = self.watcher.status()
         registered_keys = {resource_key(item) for item in records if not item["archived"]}
         registered_disks = {
@@ -272,7 +339,13 @@ class ResourceMonitor:
                 if item["archived"] != (scope == "archived"):
                     continue
                 if item["kind"] == "directory":
-                    item["directory_watch"] = watch_states.get(item["id"], "pending")
+                    info = directory_info.get(item["id"], {}) if not item["archived"] else {}
+                    category = item.get("category") or info.get("category", "other")
+                    item.update({"directory_status": "unknown", **info, "category": category})
+                    unavailable = item["directory_status"] not in ("ok", "unknown")
+                    item["directory_watch"] = (
+                        "directory_unavailable" if unavailable else watch_states.get(item["id"], "pending")
+                    )
                 result.append(item)
         if scope in {"all", "discovered"}:
             result.extend(
@@ -281,14 +354,81 @@ class ResourceMonitor:
                 if resource_key(item) not in registered_keys and (kind is None or item["kind"] == kind)
                 and not (item["kind"] == "disk" and _disk_path(item.get("location")) in registered_disks)
             )
-        return {"items": result, "sources": sources, "scan": scan}
+            if kind in (None, "directory"):
+                existing = {row["path"] for row in records if row["kind"] == "directory"}
+                existing.update(settings["ignored"])
+                for entry in directories:
+                    if entry["path"] not in existing:
+                        candidate = {k: v for k, v in entry.items() if k not in {"device", "inode"}}
+                        result.append({**candidate, "id": None, "project_ids": []})
+        return {"items": result, "sources": sources, "scan": scan, "directory_settings": settings}
+
+    def set_directory_roots(self, payload):
+        if set(payload) != {"roots"}:
+            raise ResourceValidationError("请提供目录扫描范围")
+        with self._lock:
+            self.store.set_directory_roots(payload["roots"])
+            self._directory_revision += 1
+            self._directory_candidates.clear()
+            self._directory_info = {}
+            self._sources.pop("directories", None)
+        self._changed()
+        return self.directory_settings()
+
+    def directory_batch(self, payload):
+        if set(payload) != {"action", "items"} or payload["action"] not in ("register", "ignore", "unignore"):
+            raise ResourceValidationError("目录操作参数无效")
+        action, items = payload["action"], payload["items"]
+        if not isinstance(items, list) or not 1 <= len(items) <= 100:
+            raise ResourceValidationError("每次须选择 1 至 100 个目录")
+        allowed = {"native_key", "name", "category", "project_ids"} if action == "register" else {"native_key"}
+        entries = []
+        with self._lock:
+            for item in items:
+                if not isinstance(item, dict):
+                    raise ResourceValidationError("目录条目必须是对象")
+                if action == "unignore":
+                    if set(item) != {"path"}:
+                        raise ResourceValidationError("请提供已忽略的目录路径")
+                    entries.append(item)
+                    continue
+                key = item.get("native_key")
+                if not isinstance(key, str) or not key or set(item) - allowed:
+                    raise ResourceValidationError("目录候选参数无效")
+                found = self._directory_candidates.get(key)
+                if not found:
+                    raise ResourceNotFoundError("目录候选已失效，请刷新探测")
+                if action == "register" and found["main_path"]:
+                    try:
+                        current = worktree_main(Path(found["path"]) / ".git")
+                    except (OSError, RuntimeError, ValueError):
+                        current = None
+                    if current != found["main_path"]:
+                        raise ResourceConflictError("工作树关联已变化，请刷新探测")
+                entries.append({
+                    "main_path": found["main_path"], "suggested_project_ids": found["suggested_project_ids"],
+                    "path": found["path"], "device": found["device"], "inode": found["inode"],
+                    "name": item.get("name", found["name"]), "category": item.get("category", found["category"]),
+                    "project_ids": item.get("project_ids", found["suggested_project_ids"]),
+                })
+            created = self.store.directory_batch(action, entries)
+            self._directory_revision += 1
+            if action != "unignore":
+                for item in items:
+                    self._directory_candidates.pop(item["native_key"], None)
+        self._changed()
+        return {"count": len(entries), "ids": created}
 
     def register(self, payload):
         provider = payload.get("provider", "filesystem" if payload.get("kind") == "directory" else "manual")
         if not isinstance(provider, str):
             raise ResourceValidationError("资源来源无效")
+        if provider == "filesystem" and payload.get("kind") == "directory" and "native_key" in payload:
+            item = {key: value for key, value in payload.items() if key not in {"kind", "provider"}}
+            result = self.directory_batch({"action": "register", "items": [item]})
+            return self.store.get_resource(result["ids"][0])
         if provider in {"manual", "filesystem"}:
-            if set(payload) - {"kind", "provider", "name", "path", "project_ids", "linked_vm_id"}:
+            if set(payload) - {"kind", "provider", "name", "path", "project_ids", "linked_vm_id", "category"}:
                 raise ResourceValidationError("手工登记参数无效")
         else:
             if set(payload) - {"kind", "provider", "native_key", "name", "project_ids", "linked_vm_id"}:
@@ -364,6 +504,10 @@ def handle_resource_request(handler, monitor):
         if items == ["api", "resources", "scan"] and method == "POST":
             monitor.request_scan()
             return handler._json(202, {"accepted": True})
+        if items == ["api", "resources", "directories", "settings"] and method == "PATCH":
+            return handler._json(200, monitor.set_directory_roots(payload))
+        if items == ["api", "resources", "directories", "batch"] and method == "POST":
+            return handler._json(200, monitor.directory_batch(payload))
         if len(items) >= 3 and items[:2] == ["api", "resources"]:
             resource_id = items[2]
             if len(items) == 3 and method == "PATCH":

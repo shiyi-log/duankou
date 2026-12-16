@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import plistlib
 import socket
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -167,7 +168,69 @@ class ResourceDiscoveryTests(unittest.TestCase):
             source = next(item for key, item in discovery._docker(run).items() if key != "docker")
         self.assertEqual(source.summary()["status"], "unknown")
         self.assertNotIn("reason", source.summary())
+        self.assertNotIn("containers_ok", source.summary())
         self.assertEqual(source.records, [])
+
+    def test_docker_timeout_budget_and_volume_failure_keep_valid_container_signals(self):
+        identifier = "e" * 64
+        calls = []
+
+        def run(command, **options):
+            if command[:3] == ["docker", "context", "ls"]:
+                return json_lines({"name": "local", "endpoint": "unix:///socket"})
+            calls.append(command[3])
+            if len(calls) == 1 or command[3] == "volume":
+                raise discovery.ResourceDiscoveryError("采集命令超时", reason="timeout")
+            if command[3] == "ps":
+                return identifier.encode() + b"\n"
+            if command[3] == "inspect":
+                return json_lines({"id": identifier, "name": "/web", "state": "running",
+                                   "compose_project": "app", "working_dir": "/work",
+                                   "mounts": [{"type": "bind", "source": "/work/src"}]})
+            raise AssertionError(command)
+
+        with patch.object(discovery, "_check_docker_socket"), patch.dict(os.environ, {}, clear=True):
+            source = next(item for key, item in discovery._docker(run).items() if key != "docker")
+        self.assertEqual(calls, ["ps", "ps", "inspect", "volume"])
+        self.assertEqual(source.summary()["status"], "unknown")
+        self.assertEqual(source.summary()["reason"], "timeout")
+        self.assertTrue(source.summary()["containers_ok"])
+        self.assertEqual([record["kind"] for record in source.records], ["container", "compose"])
+        self.assertEqual(source.records[0]["metadata"]["bind_paths"], ["/work/src"])
+
+    def test_docker_context_timeout_remains_unknown_after_retry(self):
+        with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("docker", 6)) as run:
+            sources = discovery._docker(discovery._run)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(list(sources), ["docker"])
+        self.assertEqual(sources["docker"].summary()["reason"], "timeout")
+        self.assertEqual(sources["docker"].summary()["status"], "unknown")
+
+    def test_process_timeout_retries_once_without_returning_partial_output(self):
+        timeout = subprocess.TimeoutExpired("lsof", 6, output=b"p812346\0cnode\0\nfcwd\0n/partial\0\n")
+        success = subprocess.CompletedProcess(["lsof"], 0, b"p812346\0cnode\0\nfcwd\0n/current\0\n", b"")
+        with patch.object(subprocess, "run", side_effect=[timeout, success]) as run:
+            self.assertEqual(discovery.discover_project_processes(), {"/current"})
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args_list[0], run.call_args_list[1])
+            self.assertEqual(run.call_args.kwargs["timeout"], 6)
+        with patch.object(subprocess, "run", side_effect=timeout) as run:
+            with self.assertRaises(discovery.ResourceDiscoveryError) as error:
+                discovery.discover_project_processes()
+            self.assertEqual(error.exception.reason, "timeout")
+            self.assertEqual(run.call_count, 2)
+
+    def test_process_incomplete_or_denied_does_not_retry_or_expose_details(self):
+        incomplete = subprocess.CompletedProcess(["lsof"], 0, b"", b"internal detail")
+        for failure, reason in [(PermissionError("internal detail"), "permission_denied"),
+                                (FileNotFoundError("internal detail"), "missing_command"),
+                                (incomplete, "incomplete")]:
+            with self.subTest(reason=reason), patch.object(subprocess, "run", side_effect=[failure]) as run:
+                with self.assertRaises(discovery.ResourceDiscoveryError) as error:
+                    discovery.discover_project_processes()
+                self.assertEqual(error.exception.reason, reason)
+                self.assertNotIn("internal detail", str(error.exception))
+                self.assertEqual(run.call_count, 1)
 
     def test_stale_unix_socket_and_probe_permission_error_are_distinct(self):
         def failed_listing(command, **options):
@@ -198,7 +261,7 @@ class ResourceDiscoveryTests(unittest.TestCase):
         ).encode("utf-8")
 
         def run(command, **options):
-            self.assertEqual(command, ["lsof", "-a", "-d", "cwd", "-u", str(os.getuid()), "-F0pcn"])
+            self.assertEqual(command, ["lsof", "-nPl", "-a", "-d", "cwd", "-u", str(os.getuid()), "-F0pcn"])
             self.assertEqual(options, {"allow_empty": True, "require_complete": True})
             return raw
 
