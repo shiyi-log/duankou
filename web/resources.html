@@ -37,6 +37,36 @@
           </div>
         </div>
 
+        <section class="inventory usage-overview" aria-labelledby="usage-title">
+          <div class="inventory-heading">
+            <h2 id="usage-title">磁盘空间</h2>
+            <p id="usage-status" role="status">正在读取统计…</p>
+            <button class="button button-subtle" type="button" id="scan-usage" disabled>刷新统计</button>
+          </div>
+          <div class="usage-metrics">
+            <div>
+              <span>台账所在卷</span>
+              <strong id="usage-free">—</strong>
+              <progress id="usage-capacity" aria-label="卷已用空间" hidden></progress>
+              <small id="usage-volume"></small>
+            </div>
+            <div>
+              <span>已登记目录占用</span>
+              <strong id="usage-total">—</strong>
+              <small id="usage-coverage"></small>
+            </div>
+            <div>
+              <span>目录近 7 天变化</span>
+              <strong id="usage-delta">—</strong>
+              <small id="usage-baseline"></small>
+            </div>
+          </div>
+          <p id="usage-error" class="directory-warning" role="status" hidden></p>
+          <div class="usage-footer">
+            <span>按分配块估算，合计已对嵌套目录和硬链接去重。APFS 克隆可能重复计入。</span>
+            <button type="button" class="text-button" id="show-usage">按目录占用查看</button>
+          </div>
+        </section>
         <section class="inventory" aria-labelledby="inventory-title">
           <div class="inventory-heading">
             <h2 id="inventory-title">本机资源</h2>
@@ -69,6 +99,10 @@
             <div class="inventory-filters" id="directory-filters" hidden>
               <label><span class="sr-only">按目录用途筛选</span><select id="filter-directory-category"><option value="">全部用途</option></select></label>
               <label><span class="sr-only">按路径状态筛选</span><select id="filter-directory-status"><option value="">全部路径状态</option><option value="issues">路径异常</option></select></label>
+              <label id="usage-order-field" hidden><span class="sr-only">目录空间排序</span><select id="usage-order">
+                <option value="">默认排序</option><option value="size-desc">占用从大到小</option><option value="size-asc">占用从小到大</option>
+                <option value="change-desc">增长最多优先</option><option value="change-asc">减少最多优先</option>
+              </select></label>
             </div>
           </div>
           <p class="directory-warning" id="directory-warning" role="status" hidden></p>
@@ -82,7 +116,9 @@
           <p id="resource-feedback" class="resource-feedback" role="status" hidden></p>
           <div class="inventory-scroll" tabindex="0" role="region" aria-label="资源列表">
             <table class="inventory-table" role="table">
-              <thead><tr><th scope="col">资源</th><th scope="col">项目归属</th><th scope="col">活跃状态</th><th scope="col">最近活跃</th><th scope="col">近 7 天</th><th scope="col"><span class="sr-only">操作</span></th></tr></thead>
+              <thead><tr><th scope="col">资源</th><th scope="col">项目归属</th>
+                <th scope="col" id="usage-size-heading" hidden>磁盘占用</th><th scope="col" id="usage-change-heading" hidden>7 天变化</th>
+                <th scope="col">活跃状态</th><th scope="col">最近活跃</th><th scope="col">7 天活跃</th><th scope="col"><span class="sr-only">操作</span></th></tr></thead>
               <tbody id="resource-rows"></tbody>
             </table>
             <p class="resource-empty" id="resource-empty">正在读取本机资源…</p>
@@ -194,6 +230,15 @@
     <dialog id="resource-detail" class="dialog resource-dialog resource-detail" aria-labelledby="resource-detail-title">
       <div class="dialog-heading"><h2 id="resource-detail-title">资源详情</h2><button class="icon-button dialog-close" type="button" data-close-resource-dialog="resource-detail" aria-label="关闭">×</button></div>
       <dl id="resource-detail-meta" class="resource-meta"></dl>
+      <section class="usage-detail" id="usage-detail" aria-labelledby="usage-detail-title" hidden>
+        <div class="activity-heading"><h3 id="usage-detail-title">近 30 天磁盘占用</h3></div>
+        <p class="directory-note" id="usage-detail-info"></p>
+        <figure id="usage-figure" hidden>
+          <figcaption id="usage-reading" aria-live="polite"></figcaption>
+          <div id="usage-bars" aria-label="每日最后一次完整统计，空白表示没有完整样本" role="group"></div>
+          <div class="usage-axis"><span id="usage-start"></span><span>空白表示缺少样本</span><span id="usage-end"></span></div>
+        </figure>
+      </section>
       <section aria-labelledby="activity-title">
         <div class="activity-heading"><h3 id="activity-title">活动与归属记录</h3></div>
         <form id="activity-form" class="activity-filters">

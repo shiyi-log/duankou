@@ -11,6 +11,30 @@
 .resource-actions { display: flex; flex-wrap: wrap; gap: 9px; }
 .resource-actions button { flex: 0 0 auto; }
 .resource-actions span { font-size: 15px; }
+.usage-overview { margin-bottom: 16px; }
+.usage-overview .inventory-heading { align-items: center; padding-block: 12px; }
+.usage-overview .inventory-heading p { margin-left: auto; }
+.usage-overview .button { min-height: 31px; padding: 0 11px; font-size: 12px; }
+.usage-metrics { display: grid; grid-template-columns: 1.3fr 1fr 1fr; margin: 0 21px 12px; gap: 20px; color: #496455; font-size: 12px; }
+.usage-metrics > div { display: grid; align-content: start; gap: 3px; min-width: 0; }
+.usage-metrics > div + div { padding-left: 20px; border-left: 1px solid var(--line); }
+.usage-metrics > div:first-child { grid-template-columns: auto minmax(40px, 1fr); column-gap: 14px; align-items: center; }
+.usage-metrics > div:first-child :is(span, small) { grid-column: 1 / -1; }
+.usage-metrics strong { font-size: 21px; line-height: 1.4; font-weight: 600; color: #1d4937; font-variant-numeric: tabular-nums; }
+.usage-metrics progress { display: block; width: 100%; height: 8px; border: 0; border-radius: 5px; overflow: hidden; background: #e2ebe6; accent-color: var(--green); }
+.usage-metrics progress::-webkit-progress-bar { background: #e2ebe6; }
+.usage-metrics progress::-webkit-progress-value { background: var(--green); border-radius: 5px; }
+.usage-metrics small, .usage-footer { color: #567063; font-size: 11px; }
+.usage-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 5px 21px; background: #f8faf8; border-top: 1px solid var(--line); }
+.usage-footer button { flex-shrink: 0; font-size: 12px; }
+.usage-detail { margin-bottom: 20px; }
+#usage-figure { margin: 0; padding: 10px 14px; background: #f8faf8; border: 1px solid var(--line); border-radius: 6px; }
+#usage-reading { color: #1e523d; font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
+#usage-bars { display: grid; grid-template-columns: repeat(30, minmax(0, 1fr)); height: 86px; margin: 8px 0 5px; border-bottom: 1px solid #b1c7bb; background: repeating-linear-gradient(to top, transparent 0 calc(50% - 1px), #e1eae5 calc(50% - 1px) 50%); }
+#usage-bars button { display: flex; align-items: end; min-width: 0; padding: 0 1px; background: none; border: 0; cursor: pointer; }
+#usage-bars button span { width: 100%; min-height: 2px; border-radius: 2px 2px 0 0; background: #87b5a1; }
+#usage-bars button[aria-pressed="true"] span { background: var(--green); }
+.usage-axis { display: flex; justify-content: space-between; font-size: 10px; color: #547161; }
 .inventory { overflow: hidden; background: var(--paper); border: 1px solid var(--line-strong); border-radius: 9px; }
 .inventory-heading { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 5px 14px; padding: 19px 21px 16px; }
 .inventory-heading h2 { margin: 0; font-size: 17px; font-weight: 620; }
@@ -45,6 +69,8 @@
 .inventory-scroll { min-height: 170px; overflow-x: auto; }
 .inventory-table { min-width: 785px; border-top: 1px solid var(--line); }
 .inventory-table thead { background: #eef3ef; }
+.inventory-table th:not(:last-child) { padding-right: 13px; }
+@media (min-width: 641px) { .inventory-table:has(#usage-size-heading:not([hidden])) { min-width: 1020px; } }
 .inventory-table th { height: 37px; color: #4e6558; font-size: 11px; font-weight: 650; white-space: nowrap; }
 .inventory-table td { height: auto; padding: 11px 13px 11px 0; border-top: 1px solid #e9efeb; color: #284b3c; font-size: 12px; vertical-align: middle; }
 .inventory-table th:first-child, .inventory-table td:first-child { padding-left: 21px; width: 34%; }
@@ -121,6 +147,13 @@
 #ignored-list button { flex-shrink: 0; }
 
 @media (max-width: 640px) {
+  .usage-overview .inventory-heading p { margin: 0; width: 100%; order: 1; }
+  .usage-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-inline: 12px; }
+  .usage-metrics > div:first-child { grid-column: 1 / -1; }
+  .usage-metrics > div + div { border: none; padding-left: 0; }
+  .usage-metrics strong { font-size: 17px; }
+  .usage-footer { padding: 7px 12px; }
+  #usage-figure { padding-inline: 6px; }
   .workspace-header { gap: 13px; }
   .workspace-nav { gap: 11px; }
   .workspace-nav a { font-size: 11px; }

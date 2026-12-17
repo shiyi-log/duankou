@@ -4,7 +4,7 @@
 
 本项目在 macOS 管理项目端口登记、监听状态及受管启动。仓库为 `shiyi-log/duankou`，默认分支为 `main`。截至 2026-12-12 接入前，远端基线为 `8de22ae`，已发布 `v1.0.0` 和 `v1.0.1` 两个源码版。
 
-截至 2026-12-17 05:44 +08:00，`git status --short --branch` 和 `git log -1` 显示本地 `main` 基线为 `03b9419`，领先本地跟踪的 `origin/main` 一个提交。工作区含目录登记扩展，`VERSION` 为 `1.2.0`。本机服务 `GET /api/health` 仍为 `1.1.1`。本次仅验证本地源码和隔离制品，未推送、发版或切换运行实例。
+截至 2026-12-17 08:16 +08:00，`git status --short --branch` 显示 `codex/disk-usage-1-3-0` 工作区干净，当前开发基于远端 `main` 的 `231dd61`，含轮转队列与重启时序修复。当前 PR #6 最终候选等待必需检查。版本为 `1.3.0`。本机健康接口仍为 `1.2.0`。新版尚未发布。
 
 ## 里程碑与版本
 
@@ -15,7 +15,8 @@
 | 首次线上同步 | 在 Fuwu 登记 `duankou` 后，手工导入首个符合清单协议的正式版 | 无 |
 | 双版本验收 | `1.0.2` 作为首次接入版本，`1.0.3` 作为稳定版升级目标 | 无 |
 | 资源台账 `1.1.0` | 发现和登记虚拟机、Docker、虚拟盘及目录，保存归属与活跃历史 | 保持原端口数据格式，初始化独立 `resources.sqlite3` 并导入既有目录关联 |
-| 目录发现 `1.2.0`（本地开发） | 合并采集可靠性和目录管理两个阶段。识别 Git 主仓库、工作树与候选路径，保留人工确认 | SQLite 新增 `directory_settings`、`ignored_directories` 和 `port_directory_bindings`。分类保存在原有 metadata 中，端口登记格式不变 |
+| 目录发现 `1.2.0`（已发布） | 合并采集可靠性和目录管理两个阶段。识别 Git 主仓库、工作树与候选路径，保留人工确认 | SQLite 新增 `directory_settings`、`ignored_directories` 和 `port_directory_bindings`。分类保存在原有 metadata 中，端口登记格式不变 |
+| 目录占用 `1.3.0`（本地开发） | 独立后台测量、占用和增长排序、历史趋势 | 新增 directory_usage_samples 表，旧版可继续读取原有数据 |
 
 ## 接口约定
 
@@ -33,6 +34,8 @@
 | `POST /api/resources/scan` | 本机匿名、校验请求来源 | 202，接受后台资源扫描请求 |
 | `PATCH /api/resources/directories/settings` | 本机匿名、校验请求来源 | 200，提交 roots 绝对路径列表、空数组或 null，返回当前和默认范围及忽略列表。配置无效为 400 |
 | `POST /api/resources/directories/batch` | 本机匿名、校验请求来源 | 200，按 action 对 1 至 100 条 items 执行登记、忽略或取消忽略，返回 count 和 ids。无效参数为 400，候选失效为 404，身份或归属冲突为 409，整批回滚 |
+| `GET /api/resources/directories/usage` | 本机匿名 | 200，返回 scan、volume、summary 及以资源 ID 为键的 items。bytes、change_7d、baseline_at 可为空，时间为 Unix 秒 |
+| `POST /api/resources/directories/usage` | 本机匿名、校验请求来源 | 空对象，202 返回 accepted。已有任务或无目录为 false。额外字段为 400，跨来源为 403，台账不可用为 503 |
 
 目录扩展沿用 `server.py` 的回环地址及来源校验。`resource_monitor.py` 的 `handle_resource_request` 处理 JSON 请求，存储错误返回 503。`GET /api/resources` 增加 directory_settings、目录路径状态和建议归属。单项登记和修改支持 category。字段及请求示例见[目录接口说明](skills/resource-registration/references/local-port-manager.md#目录发现与批量操作)。
 
@@ -59,12 +62,20 @@
 - 05:39 +08:00 只读核对旧服务目录清单与本机扫描结果。已登记 46 个，其中 36 个有效、10 个缺失。默认范围额外得到 59 个候选，含 27 个工作树。两个常用项目根下一级 Git 仓库共 29 个，已登记 17 个、候选 12 个。该观测不保证未来数量或全盘覆盖。旧服务的进程与 Docker 采集曾自行恢复，暂时无法确认原超时诱因。
 - 使用 `scripts/package_release.py` 的运行文件清单在临时 Git 仓库构建 `1.2.0`，校验摘要，用 `fuwu_update.extract_release` 解包并从安装目录导入服务。用基线 `resource_store.py` 和新代码对临时数据库完成 `1.1.1 → 1.2.0 → 1.1.1 → 1.2.0` 读写，原有归属和历史、新增分类、扫描范围与忽略项均保留。
 
+### 2026-12-17 正式发布与空间统计开发
+
+- [PR #5](https://github.com/shiyi-log/duankou/pull/5) 的候选提交 `284f4c8` 修复首次导入缺失路径后被符号链接替换的误计问题。独立复审通过，必需的 Shiyi PR Agent 结论 neutral，额外云端 Codex 审查额度不足。[主分支 CI](https://github.com/shiyi-log/duankou/actions/runs/49916747339) 和[发行流程](https://github.com/shiyi-log/duankou/actions/runs/49917127489) 均成功，标签 `v1.2.0` 与 Fuwu stable 均核对为 `231dd61`。本机升级后原有登记、资源归属与历史均保留。因文件描述符软上限不足，单独调整本机用户启动任务为 4096，正式包未更改该默认设置。
+- `1.3.0` 使用 `usage_monitor.py` 独立调度。按设备、文件编号及根目录集合比对历史，完整测量的集合不同则不计算合计变化。缺测不补零。APFS 克隆共享块可能重复计量，不作为清理依据。
+- 本地执行 `/usr/bin/python3 -m unittest discover -q` 和 `python3 -m unittest discover -q`，Python 3.9.6 与 3.15.2 各通过 166 项。前端 `node --test web/tests/*.test.mjs` 通过 52 项。隔离 Chrome 验证桌面、小屏、排序、趋势和错误状态。临时库验证旧版读回及模拟七天基线。备份副本试算包含缺失路径时的去重合计，真实七天增长尚无基线。初轮为 66 个登记目录测量 56 个完整项，按嵌套目录与硬链接去重后合计 61,691,256,832 B，路径缺失的 10 项保持未统计。本地和远端复审提出的限额队列饥饿、归档后旧编号、失败读数覆盖、重启重试时序、排队子项顺序、队列未结束、私有常量跨模块引用、超限标记丢失及无目录时样本过期问题均已修复并增加回归。最终 PR 审查和 CI 状态以最终候选 SHA 为准。
+
 ## 风险与后续工作
 
 - 扫描仅覆盖配置范围，存在深度、时间和数量限制。疑似移动仅提示。识别异常时不自动改绑、删除或释放端口。现有数据库回退演练未涵盖旧版对已替换路径的重新采集。
-- 后续发布需单独验证 GitHub CI、Fuwu 发行包和本机升级。磁盘占用统计、工作树清理评估等仍属后续规划。
+- 后续发布需单独验证 GitHub CI、Fuwu 发行包和本机升级。真实长期采样及工作树清理评估仍待后续验证。
 
 ## 变更记录
+
+- 2026-12-17 记录 1.2.0 正式发布、本机 20 个目录登记及 v1.3.0 空间统计开发与临时数据库测量。
 
 - 2026-12-17 在本地实现目录发现与批量登记，更新登记技能及验证记录。详见 [更新记录](CHANGELOG.md)。
 - 2026-12-12 开始扩展资源台账时，`main` 与 `origin/main` 同在 `9393cf2`，版本为 `1.0.4`，当时计划升级至 `1.1.0`。

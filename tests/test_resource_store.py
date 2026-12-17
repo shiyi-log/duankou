@@ -1,7 +1,9 @@
+from contextlib import closing
 import os
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -29,6 +31,159 @@ class ResourceStoreTests(unittest.TestCase):
         path.mkdir()
         info = path.stat()
         return {"path": str(path), "device": info.st_dev, "inode": info.st_ino, **fields}
+
+    def usage_directory(self, name):
+        return self.store.directory_batch("register", [self.candidate(name)])[0]
+
+    def record_size(self, size, timestamp, status="ok"):
+        roots = self.store.directory_usage_roots()
+        reading = {"status": status, "bytes": size, "error": None}
+        self.store.record_directory_usage(roots, dict.fromkeys(roots, reading), reading, timestamp)
+
+    def test_usage_keeps_full_samples_for_baseline_and_latest_daily_trend(self):
+        key = self.usage_directory("仓库")
+        # 用本地中午避开日期边界，验证同日最新采样不一定适合充当七天基线。
+        start = time.mktime((2026, 1, 10, 12, 0, 0, 0, 0, -1))
+        week = 7 * 86400
+        self.record_size(500, start - 90)
+        self.record_size(300, start - 60)
+        self.record_size(200, start - 10, "partial")
+        self.record_size(100, start + 5)
+        self.assertIsNone(self.store.directory_usage()["summary"]["change_7d"])
+        self.record_size(0, start + week)
+        saved = ResourceStore(self.db).directory_usage()
+        for entry in [saved["items"][key], saved["summary"]]:
+            self.assertEqual(entry["change_7d"], -300)
+            self.assertEqual(entry["baseline_at"], start - 60)
+            self.assertEqual(entry["trend"], [{"at": start + 5, "bytes": 100}, {"at": start + week, "bytes": 0}])
+        self.record_size(400, start + week + 5)
+        self.assertEqual(self.store.directory_usage()["summary"]["change_7d"], 300)
+        self.record_size(146, start + week + 5 + 86400)
+        self.assertEqual(self.store.directory_usage()["summary"]["change_7d"], 46)
+        self.record_size(210, start + week + 6 + 86400)
+        self.assertIsNone(self.store.directory_usage()["summary"]["change_7d"])
+
+    def test_usage_unknowns_preserve_the_completed_subset_total(self):
+        self.assertEqual(self.store.directory_usage(), {"items": {}, "summary": None})
+        present = self.usage_directory("可用")
+        self.store.sync_port_projects([{"name": "缺失", "id": "a", "path": str(self.root / "未知")}])
+        roots = self.store.directory_usage_roots()
+        missing, = roots.keys() - {present}
+        self.assertEqual(roots[missing][1], (None, None))
+        results = {
+            present: {"status": "ok", "bytes": 256},
+            missing: {"status": "unavailable", "bytes": None, "error": "路径不存在"},
+        }
+        self.store.record_directory_usage(roots, results, {"status": "partial", "bytes": 256}, self.now)
+        saved = self.store.directory_usage()
+        self.assertEqual(saved["items"][missing]["error"], "路径不存在")
+        self.assertIsNone(saved["items"][missing]["bytes"])
+        self.assertEqual(saved["items"][missing]["trend"], [])
+        self.assertEqual(saved["summary"]["total_count"], 2)
+        self.assertEqual(saved["summary"]["measured_count"], 1)
+        self.assertEqual(saved["summary"]["bytes"], 256)
+        self.assertEqual(saved["summary"]["trend"], [{"at": self.now, "bytes": 256}])
+        self.assertIsNone(saved["summary"]["change_7d"])
+        self.assertEqual(saved["items"][present]["trend"], [{"at": self.now, "bytes": 256}])
+
+    def test_usage_partial_totals_require_same_members_not_only_the_same_count(self):
+        first = self.usage_directory("第一项")
+        second = self.usage_directory("第二项")
+        roots = self.store.directory_usage_roots()
+
+        def record(completed, size, at):
+            results = dict.fromkeys(roots, {"status": "partial", "bytes": 30})
+            results[completed] = {"status": "ok", "bytes": size}
+            self.store.record_directory_usage(roots, results, {"status": "partial", "bytes": size}, at)
+
+        week = 7 * 86400
+        record(first, 100, self.now)
+        record(second, 250, self.now + week)
+        changed = self.store.directory_usage()
+        self.assertEqual(changed["summary"]["measured_count"], 1)
+        self.assertIsNone(changed["summary"]["change_7d"])
+        self.assertEqual(changed["summary"]["trend"], [{"at": self.now + week, "bytes": 250}])
+        self.assertEqual(changed["items"][first]["trend"], [{"at": self.now, "bytes": 100}])
+        record(first, 320, self.now + week + 10)
+        same = self.store.directory_usage()
+        self.assertEqual(same["summary"]["change_7d"], 220)
+        self.assertEqual(same["summary"]["baseline_at"], self.now)
+        self.assertEqual([p["bytes"] for p in same["summary"]["trend"]], [100, 320])
+        self.assertIsNone(same["items"][second]["change_7d"])
+
+    def test_deferred_directory_retains_last_completed_measurement(self):
+        first = self.usage_directory("父目录")
+        second = self.usage_directory("优先目录")
+        roots = self.store.directory_usage_roots()
+        initial = {first: {"status": "ok", "bytes": 100},
+                   second: {"status": "ok", "bytes": 200}}
+        self.store.record_directory_usage(roots, initial, {"status": "ok", "bytes": 300}, self.now)
+        self.now += 60
+        results = {
+            first: {"status": "partial", "bytes": None, "error": "本轮已达扫描上限，尚未开始统计", "deferred": True},
+            second: {"status": "ok", "bytes": 260},
+        }
+        self.store.record_directory_usage(roots, results, {"status": "partial", "bytes": 260}, self.now)
+        usage = self.store.directory_usage()["items"]
+        self.assertEqual((usage[first]["bytes"], usage[first]["measured_at"]), (100, self.now - 60))
+        self.assertEqual((usage[second]["bytes"], usage[second]["measured_at"]), (260, self.now))
+
+    def test_usage_stale_snapshot_rolls_back_on_change_or_archive(self):
+        first = self.usage_directory("仓库")
+        self.record_size(512, self.now)
+        roots = self.store.directory_usage_roots()
+        another = self.usage_directory("第二项")
+        self.assertIsNone(self.store.directory_usage()["summary"])
+        reading = {"status": "ok", "bytes": 100}
+        with self.assertRaises(ResourceConflictError):
+            self.store.record_directory_usage(roots, {first: reading}, reading, self.now + 1)
+        roots = self.store.directory_usage_roots()
+        results = dict.fromkeys(roots, reading)
+        old = Path(roots[another][0])
+        moved = old.rename(self.root / "移动")
+        old.mkdir()
+        with self.assertRaises(ResourceConflictError):
+            self.store.record_directory_usage(roots, results, reading, self.now + 1)
+        old.rmdir()
+        moved.rename(old)
+        ResourceStore(self.db).archive_resource(first)
+        with self.assertRaises(ResourceConflictError):
+            self.store.record_directory_usage(roots, results, reading, self.now + 2)
+        self.assertEqual(self.store.directory_usage(), {"items": {}, "summary": None})
+
+    def test_usage_summary_uses_measured_total_and_current_membership(self):
+        first = self.usage_directory("项目")
+        self.record_size(1000, self.now)
+        self.usage_directory("共享目录")
+        roots = self.store.directory_usage_roots()
+        results = dict.fromkeys(roots, {"status": "ok", "bytes": 1200})
+        self.store.record_directory_usage(roots, results, {"status": "ok", "bytes": 1400}, self.now + 7 * 86400)
+        data = self.store.directory_usage()
+        self.assertEqual(data["items"][first]["change_7d"], 200)
+        self.assertEqual(data["summary"]["bytes"], 1400)
+        self.assertIsNone(data["summary"]["change_7d"])
+        self.store.archive_resource(first)
+        self.assertIsNone(self.store.directory_usage()["summary"])
+
+    def test_usage_history_expires_and_limits_daily_points(self):
+        self.usage_directory("归档")
+        for index in range(36):
+            self.record_size(index, self.now + 86400 * index)
+        points = self.store.directory_usage()["summary"]["trend"]
+        self.assertEqual(len(points), 30)
+        self.assertEqual((points[0]["bytes"], points[-1]["bytes"]), (6, 35))
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("SELECT min(bytes) FROM directory_usage_samples").fetchone()[0], 4)
+
+    def test_usage_rejects_invalid_and_cancelled_results_without_losing_data(self):
+        self.usage_directory("回滚")
+        self.record_size(123, self.now)
+        previous = self.store.directory_usage()
+        for size, status in [(True, "ok"), (-1, "ok"), (2 ** 63, "ok"), (None, "ok"),
+                             (0, "unavailable"), (None, "cancelled")]:
+            with self.subTest(size=size, status=status), self.assertRaises(ResourceValidationError):
+                self.record_size(size, self.now + 1, status)
+        self.assertEqual(self.store.directory_usage(), previous)
 
     def test_directory_category_edit_clear_and_restore(self):
         item = self.candidate("目录")
@@ -193,7 +348,7 @@ class ResourceStoreTests(unittest.TestCase):
             with self.assertRaises(ResourceValidationError):
                 self.store.directory_batch("register", [first, invalid])
             self.assertEqual(self.store.list_resources(), [])
-            with sqlite3.connect(self.db) as connection:
+            with closing(sqlite3.connect(self.db)) as connection, connection:
                 self.assertEqual(connection.execute("SELECT COUNT(*) FROM resource_history").fetchone()[0], 0)
         created = self.store.directory_batch("register", [first, last])
         main, test = map(self.store.get_resource, created)
@@ -408,7 +563,7 @@ class ResourceStoreTests(unittest.TestCase):
 
         manual = self.store.create_resource({"kind": "disk", "name": "手工登记", "path": str(path)})
         legacy_path = str(alias.resolve())
-        with sqlite3.connect(self.db) as connection:
+        with closing(sqlite3.connect(self.db)) as connection, connection:
             connection.execute(
                 "UPDATE resources SET path = ?, native_key = ? WHERE id = ?",
                 (legacy_path, legacy_path, manual["id"]),
