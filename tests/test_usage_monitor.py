@@ -112,32 +112,38 @@ class UsageMonitorTests(unittest.TestCase):
     def test_restarts_retry_oldest_limit_failure_first(self):
         other_path = self.root / "other"
         other_path.mkdir()
-        other = self.store.create_resource({"kind": "directory", "name": "另一个目录", "path": str(other_path)})
+        self.store.create_resource({"kind": "directory", "name": "另一个目录", "path": str(other_path)})
         roots = self.store.directory_usage_roots()
         first, second = list(roots)
-        latest = self.now - 2000
-        for key, failed_at in ((first, latest - 30), (second, latest)):
-            self.store.record_directory_usage(
-                roots, {first: {"status": "ok", "bytes": 100},
-                        second: {"status": "ok", "bytes": 200}},
-                {"status": "ok", "bytes": 300}, failed_at - 1,
-            )
-            self.store.record_directory_usage(
-                roots,
-                {first: {"status": "partial", "bytes": None, "error": LIMIT_ERROR, "retry_after_limit": True},
-                 second: {"status": "partial", "bytes": None, "error": LIMIT_ERROR, "retry_after_limit": True}},
-                {"status": "partial", "bytes": None, "error": LIMIT_ERROR, "retry_after_limit": True},
-                failed_at,
-            )
-        self.now = latest + 901
+        failure = {"status": "partial", "bytes": None, "error": LIMIT_ERROR, "retry_after_limit": True}
+        self.store.record_directory_usage(roots, dict.fromkeys(roots, failure), failure, self.now - 2000)
+        self.store.record_directory_usage(
+            roots, {first: failure, second: {"status": "partial", "bytes": None, "error": DEFERRED_ERROR,
+                                          "deferred": True}}, failure, self.now - 1000,
+        )
         started = []
+
         def observe(roots, *, cancelled, focus=None, pending=None):
             started.append(focus)
-            return measure_directories({focus: roots[focus]}, cancelled=cancelled)
+            return measure_directories(roots, cancelled=cancelled, focus=focus, pending=pending)
+
         monitor = self.make_monitor(calculate=observe)
         self.assertTrue(monitor.request(automatic=True))
-        self.wait_for_result(monitor)
-        self.assertEqual(started, [first])
+        self.assertIsNone(self.wait_for_result(monitor)["scan"]["error"])
+        self.assertEqual(started, [second])
+
+    def test_restart_after_registration_change_runs_full_scan(self):
+        roots = self.store.directory_usage_roots()
+        failure = {"status": "partial", "bytes": None, "error": LIMIT_ERROR, "retry_after_limit": True}
+        self.store.record_directory_usage(roots, dict.fromkeys(roots, failure), failure, self.now)
+        new = self.root / "new"
+        new.mkdir()
+        self.store.create_resource({"kind": "directory", "name": "新增目录", "path": str(new)})
+        monitor = self.make_monitor()
+        self.assertTrue(monitor.request(automatic=True))
+        result = self.wait_for_result(monitor)
+        self.assertEqual(result["summary"]["measured_count"], 2)
+        self.assertEqual(result["summary"]["status"], "ok")
 
     def test_stop_cancels_scan_without_overwriting_samples(self):
         started = threading.Event()

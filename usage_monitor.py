@@ -1,7 +1,6 @@
 """独立调度目录空间统计，避免磁盘遍历阻塞资源探测和面板请求。"""
 
 import logging
-from pathlib import Path
 import shutil
 import threading
 import time
@@ -67,15 +66,16 @@ class UsageMonitor:
             if self._roots is None:
                 # 进程重启后复用上次统计，并优先轮转此前未开始的根目录。
                 previous = self.store.directory_usage()
-                self._deferred = [
-                    key for key in roots if (item := previous["items"].get(key)) and item.get("deferred")
-                ] + sorted(
-                    (key for key in roots
-                     if (item := previous["items"].get(key)) and item.get("retry_after_limit")),
-                    key=lambda key: previous["items"][key].get("attempted_at", 0),
-                )
                 summary = previous["summary"]
                 if summary:
+                    # 单项历史可以跨登记范围保留，只有当前范围的合计才能恢复轮转任务。
+                    items = previous["items"]
+                    self._deferred = [
+                        key for key in roots if items.get(key, {}).get("deferred")
+                    ] + sorted(
+                        (key for key in roots if items.get(key, {}).get("retry_after_limit")),
+                        key=lambda key: items[key]["attempted_at"],
+                    )
                     interval = RETRY_INTERVAL if self._deferred else INTERVAL
                     self._roots = roots
                     last_attempt = summary.get("attempted_at", summary["measured_at"])
@@ -88,10 +88,10 @@ class UsageMonitor:
                 self._deferred = []
                 self._next_at = 0
             # 逐项优先处理等待的根，包括大型父目录内独立登记的子目录。
-            focus = self._deferred[0] if self._deferred else None
+            pending = tuple(self._deferred)
             self._roots = roots
             self._scan.update(scanning=True, started_at=now, finished_at=None, error=None)
-            worker = threading.Thread(target=self._measure, args=(roots, focus), name="directory-usage", daemon=True)
+            worker = threading.Thread(target=self._measure, args=(roots, pending), name="directory-usage", daemon=True)
             try:
                 worker.start()
             except RuntimeError:
@@ -101,31 +101,31 @@ class UsageMonitor:
             self._worker = worker
             return True
 
-    def _measure(self, roots, focus=None):
+    def _measure(self, roots, pending):
         error = None
+        focus = pending[0] if pending else None
+        queue = list(pending)
         try:
-            pending = set(self._deferred)
             results, summary = self.calculate(
-                roots, cancelled=self._stop.is_set, focus=focus, pending=pending,
+                roots, cancelled=self._stop.is_set, focus=focus, pending=set(pending),
             )
             if self._stop.is_set() or summary["status"] == "cancelled":
                 return
             self.store.record_directory_usage(roots, results, summary, self.clock())
             if focus is None:
-                self._deferred = [
+                queue = [
                     key for key in roots if results[key].get("deferred")
                 ] + [
                     key for key in roots if results[key].get("retry_after_limit")
                 ]
             else:
                 # 一个超大目录失败后，先沿用队列顺序让其他目录各获得一次机会，再重试它。
-                queue = [key for key in self._deferred if key in roots and key != focus]
+                queue = list(pending[1:])
                 if results[focus].get("retry_after_limit") or results[focus].get("deferred"):
                     if not queue:
                         # 其他目录均完成一次机会后，开始新轮次，再次优先照顾这些目录。
                         queue = [key for key in roots if key != focus]
                     queue.append(focus)
-                self._deferred = queue
         except ResourceConflictError:
             error = "登记目录或文件身份已变化，本轮未写入，请重新统计"
         except Exception as exc:
@@ -134,6 +134,7 @@ class UsageMonitor:
         finally:
             with self._lock:
                 now = self.clock()
+                self._deferred = queue
                 self._scan.update(scanning=False, finished_at=now, error=error)
                 self._next_at = now + (RETRY_INTERVAL if error or self._deferred else INTERVAL)
                 self._worker = None
