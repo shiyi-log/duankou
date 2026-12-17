@@ -516,6 +516,14 @@ class ResourceStore:
                     if sample[0] != "partial" or sample[1] is not None or sample[2] != SKIPPED_ERROR:
                         raise ResourceValidationError("跳过目录的统计结果无效")
                     continue
+                if results[key].get("deferred") is True:
+                    latest = connection.execute(
+                        "SELECT error FROM directory_usage_samples WHERE subject = ? "
+                        "ORDER BY measured_at DESC LIMIT 1", (subjects[key],),
+                    ).fetchone()
+                    if latest and latest["error"] == _LIMIT_ERROR:
+                        # 尚未得到重试机会时保留限额失败标记，避免轮转队列在重启后消失。
+                        continue
                 if results[key].get("deferred") is True or results[key].get("retry_after_limit") is True:
                     if sample[0] != "partial" or sample[1] is not None:
                         raise ResourceValidationError("待重试目录的统计结果无效")

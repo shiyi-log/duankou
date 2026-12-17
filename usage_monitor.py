@@ -74,6 +74,10 @@ class UsageMonitor:
                     self._scan["finished_at"] = summary["measured_at"]
             if automatic and self._roots == roots and 0 < self._next_at - now <= INTERVAL:
                 return False
+            if self._roots is not None and self._roots != roots:
+                # 登记范围、归档状态或身份变化后，旧队列中的编号不能继续传给扫描器。
+                self._deferred = []
+                self._next_at = 0
             # 逐项优先处理等待的根，包括大型父目录内独立登记的子目录。
             focus = self._deferred[0] if self._deferred else None
             self._roots = roots
@@ -105,10 +109,10 @@ class UsageMonitor:
                     key for key in roots if results[key].get("retry_after_limit")
                 ]
             else:
-                self._deferred = [
-                    key for key in self._deferred[1:]
-                    if results[key].get("deferred")
-                ]
+                # 一个超大目录失败后，先沿用队列顺序让其他目录各获得一次机会，再重试它。
+                queue = [key for key in self._deferred if key in roots and key != focus]
+                queue.extend(key for key in roots if key not in queue and key != focus)
+                self._deferred = queue
                 if results[focus].get("retry_after_limit"):
                     self._deferred.append(focus)
         except ResourceConflictError:

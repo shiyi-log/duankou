@@ -5,7 +5,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from directory_usage import measure_directories
+from directory_usage import DEFERRED_ERROR, _LIMIT_ERROR, measure_directories
 from resource_store import ResourceStore
 from usage_monitor import INTERVAL, UsageMonitor
 
@@ -124,9 +124,19 @@ class UsageMonitorTests(unittest.TestCase):
         roots = self.store.directory_usage_roots()
         ordered = {key: roots[key] for key in (self.entry["id"], small_id)}
         (self.path / "extra").touch()
-        results, total = measure_directories(ordered, max_entries=1)
-        self.assertTrue(results[small_id]["deferred"])
-        self.store.record_directory_usage(ordered, results, total, self.now)
+        results = {
+            self.entry["id"]: {
+                "status": "partial", "bytes": None, "error": _LIMIT_ERROR,
+                "retry_after_limit": True,
+            },
+            small_id: {
+                "status": "partial", "bytes": None, "error": DEFERRED_ERROR,
+                "deferred": True,
+            },
+        }
+        self.store.record_directory_usage(
+            ordered, results, {"status": "partial", "bytes": None, "error": _LIMIT_ERROR}, self.now,
+        )
         monitor = self.make_monitor(calculate=lambda roots, **kw: measure_directories(roots, max_entries=1, **kw))
         self.assertFalse(monitor.request(automatic=True))
         self.now += 901
@@ -143,20 +153,67 @@ class UsageMonitorTests(unittest.TestCase):
         order = list(self.store.directory_usage_roots())
         started = []
 
+        attempts = {}
+
         def one_per_round(roots, *, cancelled, focus=None, pending=None):
             selected = focus or next(iter(roots))
             started.append(selected)
-            return measure_directories(
-                roots, cancelled=cancelled, max_entries=1,
-                focus=focus, pending=pending,
-            )
+            attempts[selected] = attempts.get(selected, 0) + 1
+            results = {}
+            total = 0
+            for key in roots:
+                if key != selected:
+                    results[key] = {
+                        "status": "partial", "bytes": None,
+                        "error": "本轮已达扫描上限，尚未开始统计", "deferred": True,
+                    }
+                elif key == order[0]:
+                    results[key] = {
+                        "status": "partial", "bytes": None, "error": "已达到扫描上限，未完成统计",
+                        "retry_after_limit": True,
+                    }
+                else:
+                    size = 1000 * attempts[key]
+                    total += size
+                    results[key] = {"status": "ok", "bytes": size}
+            return results, {"status": "partial", "bytes": total, "error": "部分目录待重试"}
 
         for key in order:
             path = Path(self.store.directory_usage_roots()[key][0])
             (path / "extra").touch()
         monitor = self.make_monitor(calculate=one_per_round)
-        for _ in order:
+        for _ in range(len(order) + 2):
             self.assertTrue(monitor.request())
             self.wait_for_result(monitor)
-            self.now += 1
-        self.assertEqual(started, order)
+            self.now += 901
+        self.assertEqual(started[:len(order)], order)
+        self.assertEqual(started[-2:], order[:2])
+        usage = monitor.snapshot()["items"]
+        self.assertEqual(usage[order[1]]["bytes"], 2000)
+        self.assertEqual(usage[order[1]]["measured_at"], self.now - 901)
+        self.assertTrue(usage[order[0]]["retry_after_limit"])
+
+    def test_archiving_a_deferred_root_resets_the_queue(self):
+        other_path = self.root / "other"
+        other_path.mkdir()
+        other = self.store.create_resource({
+            "kind": "directory", "name": "另一个目录", "path": str(other_path),
+        })
+        roots = self.store.directory_usage_roots()
+
+        def defer_all(roots, *, cancelled, focus=None, pending=None):
+            results = {
+                key: {"status": "partial", "bytes": None, "error": "本轮已达扫描上限，尚未开始统计",
+                      "deferred": True}
+                for key in roots
+            }
+            return results, {"status": "partial", "bytes": None, "error": "等待下轮"}
+
+        monitor = self.make_monitor(calculate=defer_all)
+        self.assertTrue(monitor.request())
+        self.wait_for_result(monitor)
+        self.store.archive_resource(other["id"])
+        self.assertTrue(monitor.request())
+        result = self.wait_for_result(monitor)
+        self.assertEqual(result["scan"]["error"], None)
+        self.assertEqual(set(result["items"]), {self.entry["id"]})
