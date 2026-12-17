@@ -217,3 +217,27 @@ class UsageMonitorTests(unittest.TestCase):
         result = self.wait_for_result(monitor)
         self.assertEqual(result["scan"]["error"], None)
         self.assertEqual(set(result["items"]), {self.entry["id"]})
+
+    def test_restart_waits_from_the_latest_failed_attempt_not_an_old_sample(self):
+        key = self.entry["id"]
+        roots = self.store.directory_usage_roots()
+        previous_at = self.now - INTERVAL
+        self.store.record_directory_usage(
+            roots, {key: {"status": "ok", "bytes": 8192}},
+            {"status": "ok", "bytes": 8192}, previous_at,
+        )
+        failed_at = self.now
+        self.store.record_directory_usage(
+            roots,
+            {key: {"status": "partial", "bytes": None, "error": "已达到扫描上限，未完成统计",
+                   "retry_after_limit": True}},
+            {"status": "partial", "bytes": None, "error": "已达到扫描上限，未完成统计",
+             "retry_after_limit": True},
+            failed_at,
+        )
+        restarted = self.make_monitor()
+        self.assertFalse(restarted.request(automatic=True))
+        self.assertFalse(restarted.snapshot()["scan"]["scanning"])
+        self.now = failed_at + 901
+        self.assertTrue(restarted.request(automatic=True))
+        self.assertTrue(self.wait_for_result(restarted)["items"][key]["bytes"] is not None)

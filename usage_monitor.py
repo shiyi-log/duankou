@@ -70,7 +70,8 @@ class UsageMonitor:
                 if summary:
                     interval = RETRY_INTERVAL if self._deferred else INTERVAL
                     self._roots = roots
-                    self._next_at = summary["measured_at"] + interval
+                    last_attempt = summary.get("attempted_at", summary["measured_at"])
+                    self._next_at = last_attempt + interval
                     self._scan["finished_at"] = summary["measured_at"]
             if automatic and self._roots == roots and 0 < self._next_at - now <= INTERVAL:
                 return False
