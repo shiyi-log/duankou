@@ -5,7 +5,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from directory_usage import DEFERRED_ERROR, _LIMIT_ERROR, measure_directories
+from directory_usage import DEFERRED_ERROR, LIMIT_ERROR, measure_directories
 from resource_store import ResourceStore
 from usage_monitor import INTERVAL, UsageMonitor
 
@@ -97,6 +97,48 @@ class UsageMonitorTests(unittest.TestCase):
             self.assertIsNone(monitor.snapshot()["volume"])
         self.assertFalse(monitor.request(automatic=True))
 
+    def test_empty_scope_prunes_expired_usage_history_without_spawning_worker(self):
+        self.store.record_directory_usage(
+            self.store.directory_usage_roots(), {self.entry["id"]: {"status": "ok", "bytes": 123}},
+            {"status": "ok", "bytes": 123}, self.now - 32 * INTERVAL,
+        )
+        self.store.archive_resource(self.entry["id"])
+        self.now = 1800000000
+        self.assertFalse(self.monitor.request(automatic=True))
+        self.assertFalse(self.monitor.snapshot()["scan"]["scanning"])
+        with self.store._connection() as connection:
+            self.assertEqual(connection.execute("SELECT count(*) FROM directory_usage_samples").fetchone()[0], 0)
+
+    def test_restarts_retry_oldest_limit_failure_first(self):
+        other_path = self.root / "other"
+        other_path.mkdir()
+        other = self.store.create_resource({"kind": "directory", "name": "另一个目录", "path": str(other_path)})
+        roots = self.store.directory_usage_roots()
+        first, second = list(roots)
+        latest = self.now - 2000
+        for key, failed_at in ((first, latest - 30), (second, latest)):
+            self.store.record_directory_usage(
+                roots, {first: {"status": "ok", "bytes": 100},
+                        second: {"status": "ok", "bytes": 200}},
+                {"status": "ok", "bytes": 300}, failed_at - 1,
+            )
+            self.store.record_directory_usage(
+                roots,
+                {first: {"status": "partial", "bytes": None, "error": LIMIT_ERROR, "retry_after_limit": True},
+                 second: {"status": "partial", "bytes": None, "error": LIMIT_ERROR, "retry_after_limit": True}},
+                {"status": "partial", "bytes": None, "error": LIMIT_ERROR, "retry_after_limit": True},
+                failed_at,
+            )
+        self.now = latest + 901
+        started = []
+        def observe(roots, *, cancelled, focus=None, pending=None):
+            started.append(focus)
+            return measure_directories({focus: roots[focus]}, cancelled=cancelled)
+        monitor = self.make_monitor(calculate=observe)
+        self.assertTrue(monitor.request(automatic=True))
+        self.wait_for_result(monitor)
+        self.assertEqual(started, [first])
+
     def test_stop_cancels_scan_without_overwriting_samples(self):
         started = threading.Event()
 
@@ -126,7 +168,7 @@ class UsageMonitorTests(unittest.TestCase):
         (self.path / "extra").touch()
         results = {
             self.entry["id"]: {
-                "status": "partial", "bytes": None, "error": _LIMIT_ERROR,
+                "status": "partial", "bytes": None, "error": LIMIT_ERROR,
                 "retry_after_limit": True,
             },
             small_id: {
@@ -135,7 +177,7 @@ class UsageMonitorTests(unittest.TestCase):
             },
         }
         self.store.record_directory_usage(
-            ordered, results, {"status": "partial", "bytes": None, "error": _LIMIT_ERROR}, self.now,
+            ordered, results, {"status": "partial", "bytes": None, "error": LIMIT_ERROR}, self.now,
         )
         monitor = self.make_monitor(calculate=lambda roots, **kw: measure_directories(roots, max_entries=1, **kw))
         self.assertFalse(monitor.request(automatic=True))

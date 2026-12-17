@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from directory_inventory import directory_status
-from directory_usage import DEFERRED_ERROR, SKIPPED_ERROR, _LIMIT_ERROR
+from directory_usage import DEFERRED_ERROR, LIMIT_ERROR, SKIPPED_ERROR
 
 
 RESOURCE_KINDS = frozenset({"vm", "container", "compose", "volume", "disk", "directory"})
@@ -283,7 +283,7 @@ def _usage_detail(connection, subject):
     if row is None:
         return None
     detail = dict(row)
-    if row["error"] in {DEFERRED_ERROR, _LIMIT_ERROR}:
+    if row["error"] in {DEFERRED_ERROR, LIMIT_ERROR}:
         attempted_at, marker = row["measured_at"], row["error"]
         previous = connection.execute(
             """SELECT status, bytes, error, measured_at, measured_count, total_count, coverage
@@ -295,9 +295,9 @@ def _usage_detail(connection, subject):
             row = previous
             detail = dict(row)
             detail.update(attempted_at=attempted_at, error=marker,
-                          retry_after_limit=marker == _LIMIT_ERROR, deferred=marker == DEFERRED_ERROR)
+                          retry_after_limit=marker == LIMIT_ERROR, deferred=marker == DEFERRED_ERROR)
         else:
-            detail.update(attempted_at=attempted_at, retry_after_limit=marker == _LIMIT_ERROR,
+            detail.update(attempted_at=attempted_at, retry_after_limit=marker == LIMIT_ERROR,
                           deferred=marker == DEFERRED_ERROR)
     coverage = detail.pop("coverage")
     if detail["total_count"] is None:
@@ -521,7 +521,7 @@ class ResourceStore:
                         "SELECT error FROM directory_usage_samples WHERE subject = ? "
                         "ORDER BY measured_at DESC LIMIT 1", (subjects[key],),
                     ).fetchone()
-                    if latest and latest["error"] == _LIMIT_ERROR:
+                    if latest and latest["error"] == LIMIT_ERROR:
                         # 尚未得到重试机会时保留限额失败标记，避免轮转队列在重启后消失。
                         continue
                 if results[key].get("deferred") is True or results[key].get("retry_after_limit") is True:

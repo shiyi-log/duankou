@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
-from directory_usage import DEFERRED_ERROR, measure_directories
+from directory_usage import DEFERRED_ERROR, LIMIT_ERROR, measure_directories
 
 
 def registered(path):
@@ -242,3 +242,22 @@ class DirectoryUsageTests(unittest.TestCase):
         exact, _ = measure_directories(roots, max_entries=2)
         self.assertEqual(exact["parent"]["status"], "ok")
         self.assertTrue(exact["after"]["deferred"])
+
+    def test_budget_interruption_overrides_an_earlier_partial_entry_error(self):
+        first = self.first / "unreadable"
+        second = self.first / "after"
+        first.touch()
+        second.touch()
+        first_entry = MagicMock()
+        first_entry.name = "unreadable"
+        first_entry.stat.side_effect = PermissionError("private file")
+        second_entry = MagicMock()
+        second_entry.name = "after"
+        second_entry.stat.return_value = second.lstat()
+        scanner = MagicMock()
+        scanner.__enter__.return_value = [first_entry, second_entry]
+        scanner.__exit__.return_value = False
+        with patch("directory_usage.os.scandir", return_value=scanner):
+            results, _ = measure_directories({"root": registered(self.first)}, max_entries=1)
+        self.assertEqual(results["root"]["error"], LIMIT_ERROR)
+        self.assertTrue(results["root"]["retry_after_limit"])

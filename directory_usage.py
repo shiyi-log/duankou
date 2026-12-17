@@ -10,7 +10,7 @@ import time
 _OPEN_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _ROOT_ERROR = "目录不可访问或文件身份已变化"
 _PARTIAL_ERROR = "部分条目无法读取或在扫描时发生变化"
-_LIMIT_ERROR = "已达到扫描上限，未完成统计"
+LIMIT_ERROR = "已达到扫描上限，未完成统计"
 DEFERRED_ERROR = "本轮已达扫描上限，尚未开始统计"
 SKIPPED_ERROR = "本轮优先统计其他目录"
 
@@ -54,7 +54,7 @@ class _Scan:
         if self.cancelled():
             raise _StopScan("cancelled", "已取消空间统计")
         if time.monotonic() >= self.deadline:
-            raise _StopScan("partial", _LIMIT_ERROR)
+            raise _StopScan("partial", LIMIT_ERROR)
 
     def scan_order(self, paths, roots):
         # 每组沿用组内最靠前的优先级，组内先扫描父目录。按文件身份兼容不同的路径拼写。
@@ -88,7 +88,7 @@ class _Scan:
                 self.groups[old_owners] -= old_size
                 owners = old_owners | owners
             elif len(self.links) >= self.max_links:
-                raise _StopScan("partial", _LIMIT_ERROR)
+                raise _StopScan("partial", LIMIT_ERROR)
             self.links[key] = owners, size
         self.groups[owners] += size
 
@@ -108,7 +108,7 @@ class _Scan:
                     for entry in entries:
                         self.check()
                         if self.remaining <= 0:
-                            raise _StopScan("partial", _LIMIT_ERROR)
+                            raise _StopScan("partial", LIMIT_ERROR)
                         self.remaining -= 1
                         if self.remaining % 1024 == 0:
                             time.sleep(0.002)
@@ -122,7 +122,7 @@ class _Scan:
                         if not stat.S_ISDIR(child.st_mode):
                             self.account(child, owners)
                         elif depth >= 64:
-                            self.mark_partial(owners, _LIMIT_ERROR)
+                            self.mark_partial(owners, LIMIT_ERROR)
                         else:
                             self.walk(entry.name, _identity(child), fd, owners, depth + 1)
             finally:
@@ -168,7 +168,7 @@ def measure_directories(
             if item not in scan.finished:
                 scan.check()
                 if scan.remaining <= 0:
-                    raise _StopScan("partial", _LIMIT_ERROR)
+                    raise _StopScan("partial", LIMIT_ERROR)
                 scan.walk(paths[item], roots[item][1])
     except _StopScan as stop:
         status, error = stop.args
@@ -176,11 +176,14 @@ def measure_directories(
         for item in roots.keys() - scan.finished:
             if status == "partial" and item not in scan.started:
                 scan.errors.setdefault(item, dict(_result("partial", error=DEFERRED_ERROR), deferred=True))
+            elif status == "partial" and item in scan.started:
+                result = scan.errors.setdefault(item, _result("partial", error=LIMIT_ERROR))
+                result.update(error=LIMIT_ERROR, retry_after_limit=True)
             else:
                 scan.errors.setdefault(item, interrupted)
 
     for item, result in scan.errors.items():
-        if result.get("error") == _LIMIT_ERROR and item in scan.started:
+        if result.get("error") == LIMIT_ERROR and item in scan.started:
             result["retry_after_limit"] = True
 
     for item in scan.finished:

@@ -23,7 +23,7 @@ class UsageMonitor:
         self._stop = threading.Event()
         self._worker = None
         self._roots = None
-        self._deferred = set()
+        self._deferred = []
         self._next_at = 0
         self._scan = {
             "scanning": False, "started_at": None, "finished_at": None,
@@ -55,7 +55,13 @@ class UsageMonitor:
             now = self.clock()
             roots = self.store.directory_usage_roots()
             if not roots:
+                if self._roots != {} or now >= self._next_at:
+                    # 即使没有可统计目录，也定期清理过期历史样本。
+                    self.store.record_directory_usage({}, {}, {}, now)
+                    self._next_at = now + INTERVAL
+                    self._scan["finished_at"] = now
                 self._roots = {}
+                self._deferred = []
                 self._scan["error"] = None
                 return False
             if self._roots is None:
@@ -63,9 +69,11 @@ class UsageMonitor:
                 previous = self.store.directory_usage()
                 self._deferred = [
                     key for key in roots if (item := previous["items"].get(key)) and item.get("deferred")
-                ] + [
-                    key for key in roots if (item := previous["items"].get(key)) and item.get("retry_after_limit")
-                ]
+                ] + sorted(
+                    (key for key in roots
+                     if (item := previous["items"].get(key)) and item.get("retry_after_limit")),
+                    key=lambda key: previous["items"][key].get("attempted_at", 0),
+                )
                 summary = previous["summary"]
                 if summary:
                     interval = RETRY_INTERVAL if self._deferred else INTERVAL
@@ -112,10 +120,12 @@ class UsageMonitor:
             else:
                 # 一个超大目录失败后，先沿用队列顺序让其他目录各获得一次机会，再重试它。
                 queue = [key for key in self._deferred if key in roots and key != focus]
-                queue.extend(key for key in roots if key not in queue and key != focus)
+                if results[focus].get("retry_after_limit") or results[focus].get("deferred"):
+                    if not queue:
+                        # 其他目录均完成一次机会后，开始新轮次，再次优先照顾这些目录。
+                        queue = [key for key in roots if key != focus]
+                    queue.append(focus)
                 self._deferred = queue
-                if results[focus].get("retry_after_limit"):
-                    self._deferred.append(focus)
         except ResourceConflictError:
             error = "登记目录或文件身份已变化，本轮未写入，请重新统计"
         except Exception as exc:
