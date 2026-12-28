@@ -61,13 +61,14 @@ def release(repo, tag):
 def make_latest(tag):
     """补旧版时不改变组织 Latest。"""
     version = tuple(map(int, tag[1:].split(".")))
-    for record in releases(SOURCE):
-        if record["draft"] or record["prerelease"]:
-            continue
-        existing = record["tag_name"]
-        if not re.fullmatch("v" + VERSION_PATTERN, existing):
+    stable = {r["tag_name"] for r in releases(SOURCE) if not r["draft"] and not r["prerelease"]}
+    if stable:
+        # 历史标签可以不规范，但不能覆盖版本未知或刚刚变化的 Latest。
+        latest = api(SOURCE, "/releases/latest").get("tag_name")
+        if latest not in stable or not re.fullmatch("v" + VERSION_PATTERN, latest):
             return "false"
-        if tuple(map(int, existing[1:].split("."))) > version:
+    for existing in stable:
+        if re.fullmatch("v" + VERSION_PATTERN, existing) and tuple(map(int, existing[1:].split("."))) > version:
             return "false"
     return "true"
 
@@ -154,6 +155,31 @@ def metadata(record):
     return {key: record[key] for key in ("name", "body", "prerelease")}
 
 
+def read_draft(tag, release_id, details):
+    current = release(SOURCE, tag)
+    require(current and current["id"] == release_id and current["draft"] and metadata(current) == details,
+            "草稿已发布、被替换或说明发生变化")
+    return current
+
+
+def upload_missing(tag, record, details, files, present, directory):
+    # 以前回读过的附件必须保持原样。新附件逐个验证，防止下一次写入使用过期状态。
+    expected = asset_snapshot(record)
+    for name in sorted(files.keys() - present.keys()):
+        current = read_draft(tag, record["id"], details)
+        require(asset_snapshot(current) == expected and all(a["name"] != name for a in current["assets"]),
+                "上传前草稿附件发生变化")
+        gh(SOURCE, "release", "upload", tag, str(directory / name), "--repo", SOURCE)
+        updated = read_draft(tag, record["id"], details)
+        added = dict(updated, assets=[a for a in updated["assets"] if a["name"] == name])
+        expected = sorted(expected + asset_snapshot(added))
+        require(asset_snapshot(updated) == expected and fetch(SOURCE, added, tag) == {name: files[name]},
+                "上传后草稿附件发生变化或校验失败")
+    fresh = read_draft(tag, record["id"], details)
+    require(asset_snapshot(fresh) == expected, "核验期间草稿附件发生变化")
+    return fresh
+
+
 def resume_draft(record, tag, revision, details, files):
     """仅清除 GitHub 上传失败后留下的空占位。绝不替换已上传文件。"""
     repo = SOURCE
@@ -211,16 +237,12 @@ def publish(tag, revision, directory):
     present = fetch(repo, record, tag)
     require(all(files[n] == data for n, data in present.items()), f"{repo} 已有附件内容不符")
     if record["draft"]:
-        for name in sorted(files.keys() - present.keys()):
-            gh(repo, "release", "upload", tag, str(directory / name), "--repo", repo)
-        fresh = release(repo, tag)
-        require(fresh and fresh["id"] == record["id"] and fresh["draft"] and metadata(fresh) == details
-                and fetch(repo, fresh, tag) == files, "草稿或附件校验失败")
+        fresh = upload_missing(tag, record, details, files, present, directory)
+        require(fetch(repo, fresh, tag) == files, "草稿或附件校验失败")
         latest = make_latest(tag)
         verify_main(revision)
-        current = release(repo, tag)
-        require(current and current["id"] == fresh["id"] and current["draft"] and metadata(current) == details
-                and asset_snapshot(current) == asset_snapshot(fresh), "核验期间草稿或附件发生变化")
+        current = read_draft(tag, record["id"], details)
+        require(asset_snapshot(current) == asset_snapshot(fresh), "核验期间草稿或附件发生变化")
         require(tag_object(repo, tag, revision) == oid, "发布前标签发生变化")
         check_target_tag(tag, revision, oid)
         api(repo, f"/releases/{record['id']}", "PATCH", draft=False, make_latest=latest)

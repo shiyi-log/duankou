@@ -92,7 +92,7 @@ class ReleaseTests(unittest.TestCase):
             return None
         else:
             self.fail((method, path))
-        return self.records.get(repo)
+        return deepcopy(self.records.get(repo))
 
     def gh(self, repo, *args):
         assets = self.records[repo]["assets"]
@@ -186,6 +186,42 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(len(self.files[SOURCE]), 5)
         self.assertEqual(self.writes.count((SOURCE, "DELETE", "/releases/assets/100")), 1)
         self.assertEqual(self.writes.count((SOURCE, "upload", "manifest.json")), 1)
+
+    def test_early_publication_after_first_upload_stops_all_writes(self):
+        def publish_early(repo, *args):
+            result = self.gh(repo, *args)
+            if args[0] == "release":
+                self.records[repo].update(draft=False, published_at="2026-12-29")
+            return result
+
+        with patch.object(release, "gh", side_effect=publish_early), self.assertRaisesRegex(RuntimeError, "已发布"):
+            release.run("publish", TAG, SHA, self.dist)
+        self.assertEqual([action for _, action, _ in self.writes], ["POST", "POST", "upload"])
+
+    def test_recheck_draft_before_upload_after_reading_existing_assets(self):
+        with patch.object(release, "gh", side_effect=release.Retry), self.assertRaises(release.Retry):
+            release.run("publish", TAG, SHA, self.dist)
+        self.gh(SOURCE, "release", "upload", TAG, str(self.dist / "manifest.json"))
+        self.writes.clear()
+        draft = deepcopy(self.records[SOURCE])
+        existing = draft["assets"][0]
+        changes = (
+            dict(draft=False), dict(id=2), dict(body="新说明"), dict(prerelease=True),
+            dict(assets=[dict(existing, id=2)]), dict(assets=[dict(existing, state="starter")]),
+            dict(assets=[existing, dict(existing, id=2, name="SHA256SUMS")]),
+        )
+        for change in changes:
+            self.records[SOURCE] = deepcopy(draft)
+
+            def change_while_reading(repo, *args):
+                data = self.gh(repo, *args)
+                self.records[repo].update(change)
+                return data
+
+            with self.subTest(change=change), patch.object(release, "gh", side_effect=change_while_reading), \
+                    self.assertRaisesRegex(RuntimeError, "草稿"):
+                release.run("publish", TAG, SHA, self.dist)
+            self.assertFalse(self.writes)
 
     def test_target_tag_conflict_after_gate_stops_before_first_write(self):
         release.run("gate", TAG, SHA, self.dist)
@@ -287,6 +323,7 @@ class ReleaseTests(unittest.TestCase):
     def test_older_backfill_does_not_move_latest_on_either_side(self):
         for repo in (SOURCE, TARGET):
             self.latest[repo] = "v1.4.0"
+            self.other_releases[repo].append(dict(tag_name="1.0.0", draft=False, prerelease=False))
             self.other_releases[repo].append(dict(tag_name="v1.4.0", draft=False, prerelease=False))
         release.run("publish", TAG, SHA, self.dist)
         self.controller_finished()
@@ -299,6 +336,22 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.latest, {SOURCE: "v1.4.0", TARGET: "v1.4.0"})
         self.assertFalse(self.records[TARGET]["draft"])
         self.assertFalse(self.writes)
+
+    def test_nonstandard_history_allows_advancing_standard_latest(self):
+        self.other_releases[SOURCE] = [
+            dict(tag_name=tag, draft=False, prerelease=False) for tag in ("1.0.0", "v1.3.0")
+        ]
+        self.latest[SOURCE] = "v1.3.0"
+        release.run("publish", TAG, SHA, self.dist)
+        self.assertEqual(self.latest[SOURCE], TAG)
+
+    def test_unknown_latest_is_preserved(self):
+        self.other_releases[SOURCE] = [
+            dict(tag_name=tag, draft=False, prerelease=False) for tag in ("1.0.0", "v1.3.0")
+        ]
+        self.latest[SOURCE] = "1.0.0"
+        release.run("publish", TAG, SHA, self.dist)
+        self.assertEqual(self.latest[SOURCE], "1.0.0")
 
     def test_latest_changes_between_reads_require_retry(self):
         release.run("publish", TAG, SHA, self.dist)
