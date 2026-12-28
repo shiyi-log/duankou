@@ -1,0 +1,28 @@
+name: Sync main
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: duankou-sync-main-${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'shiyi-work/duankou' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 等待组织镜像控制器快进个人 main 并核对两端提交
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/sync_main.py

@@ -4,7 +4,7 @@
 
 当前代码版本见 [VERSION](VERSION)，已发布的安装包和校验值见 [GitHub Releases](https://github.com/shiyi-log/duankou/releases)。
 
-[![CI](https://github.com/shiyi-log/duankou/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/shiyi-log/duankou/actions/workflows/ci.yml)
+[![CI](https://github.com/shiyi-work/duankou/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/shiyi-work/duankou/actions/workflows/ci.yml)
 
 ## 功能
 
@@ -130,7 +130,25 @@ node --test web/tests/*.test.mjs
 
 ## 发布
 
-提交到 `main` 和 Pull Request 会自动运行 Python 3.9 与最新稳定版 Python 测试，以及前端测试。正式版本的标签由 `VERSION` 派生。发布工作流重新运行全量测试，校验标签提交后创建 GitHub Release，附上源码 ZIP 及校验文件和 Fuwu 所需的 `manifest.json`、`SHA256SUMS`、`duankou-python-X.Y.Z.tar.gz`。版本记录见 [CHANGELOG.md](CHANGELOG.md)。
+[组织仓库](https://github.com/shiyi-work/duankou) 的 `main` 是发布基线。开发分支从 `shiyi-log/duankou` 提交 PR 到组织仓库。两端的 GitHub Fork 关系与发布方向相反。PR、主分支和发布前检查使用 Ubuntu 24.04，运行 Python 3.9 和最新稳定版 Python 测试、前端测试和试打包。
+
+Linux 会跳过依赖 macOS FSEvents 和文件系统路径查询的测试。合并前在本地 Mac 对实际合并候选运行完整检查，发布前对锁定的组织提交复验。分别将 `PYTHON` 指向 Python 3.9 和最新稳定版解释器，例如 `PYTHON=python3.9 bash scripts/check_ci.sh`，确认没有跳过平台专属测试。
+
+单人维护时，合并前必须更新到组织最新主线并解决所有审查讨论。PR Agent 和 Ubuntu CI 由各自的 GitHub App 报告。另由未参与实现的 Codex 审查最新提交及其合并候选，检查正确性、回归和测试覆盖。复审通过后由维护者在该 PR 的源提交上记录 `Independent Codex Review` 状态，关联 PR 与候选提交。新增提交后重新审查。此状态是复审结论的记录，GitHub 不验证记录者和审查者是否为不同身份。
+
+### 主分支同步
+
+组织公共镜像控制器持有两端的 GitHub App 凭据，按单仓范围串行快进个人 `main`。控制器定时核对，也可由维护者手动触发。组织 `main` 更新时，`sync-main.yml` 等待并独立核验两端公开提交，项目无需保存跨仓库私钥。
+
+个人仓库若要求原提交通过 PR Agent，从组织 `main` 向个人 `main` 发起或复用核验 PR。确认检查通过后让控制器快进，不要在个人端点击合并。遇到分叉应先核对历史，禁止强推。若等待超时，检查控制器运行记录，补跑该项目的同步后再从组织 `main` 运行 **Sync main** 核验。
+
+### 发布稳定版
+
+1. 在 PR 中更新 `VERSION` 和 [CHANGELOG.md](CHANGELOG.md)。合并和主分支验证通过后，在组织仓库的 **Release** 工作流选择 `main` 和 `publish`，填写版本标签（例如 `v1.3.1`）及已验证的 40 位提交 SHA。推送标签不会触发发布。
+2. 工作流锁定版本与提交，重跑 Ubuntu 检查，保存一套正式附件。组织标签和草稿创建后，逐项回读源码 ZIP、对应校验文件、`manifest.json`、`SHA256SUMS` 和 `duankou-python-X.Y.Z.tar.gz`，核验通过再发布。建议两端在仓库设置中启用不可变发行。
+3. 组织发布成功后，控制器复制原标签对象、说明、发布状态和原始附件到个人仓库。发布工作流显式调用主分支核验，等待个人发行并逐文件比较 SHA256。Fuwu 继续使用个人仓库的发行清单。
+
+正式构建的 Actions 制品保存 30 天。组织上传中断时，在原运行中只重跑失败作业。组织已发布而镜像失败时，先在控制器补跑项目同步，再在 **Release** 选择 `mirror` 并填写原标签和原 SHA 重新核验。遇到残留草稿、同名不同对象、说明或附件差异时停止核查，保留源端正式发行。已发布版本的修复通过新 PR 和新版本完成。
 
 在 Fuwu 将项目 `duankou` 绑定到 `shiyi-log/duankou`。用发行管理的「立即检查并同步」导入首个带 Fuwu 制品的正式版，后续由 Fuwu 发现新发行。首版需手工导入，因为旧 GitHub Release 的源码资产没有 Fuwu 发行清单。
 

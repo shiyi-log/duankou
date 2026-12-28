@@ -17,46 +17,45 @@ concurrency:
 
 jobs:
   test:
-    name: 测试（Python ${{ matrix.python-version }}）
-    runs-on: macos-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version:
-          - "3.9"
-          - "3.x"
+    name: Ubuntu 测试（Python 3.9 和 3.x）
+    # macOS 专属的 FSEvents 和文件系统测试另在本地 Mac 核验。
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
     steps:
       - name: 检出代码
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: 设置 Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: ${{ matrix.python-version }}
+      - name: 核对本次合并候选或主分支提交
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
       - name: 设置 Node.js
+        id: node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
 
-      - name: 运行 Python 测试
-        run: python -m unittest discover -v
+      - name: 设置 Python 3.9
+        id: legacy
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.9"
 
-      - name: 运行前端测试
-        run: node --test web/tests/*.test.mjs
+      - name: 测试和试打包（Python 3.9）
+        env:
+          PYTHON: ${{ steps.legacy.outputs.python-path }}
+        run: bash scripts/check_ci.sh
 
-      - name: 检查前端语法
-        run: node --check web/app.js
+      - name: 设置最新稳定版 Python
+        if: "!cancelled() && steps.node.outcome == 'success'"
+        id: latest
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.x"
 
-      - name: 构建并验证 Fuwu 制品
-        run: |
-          output="$RUNNER_TEMP/duankou-release"
-          asset="$(python scripts/package_release.py --revision "$(git rev-parse HEAD)" --output "$output")"
-          (cd "$output" && shasum -a 256 -c SHA256SUMS)
-          mkdir "$RUNNER_TEMP/duankou-smoke"
-          tar -xzf "$output/$asset" -C "$RUNNER_TEMP/duankou-smoke"
-          python "$RUNNER_TEMP/duankou-smoke/fuwu_update.py" --help
-          (cd "$RUNNER_TEMP/duankou-smoke" && python -c 'import server')
+      - name: 测试和试打包（Python 3.x）
+        if: "!cancelled() && steps.latest.outcome == 'success'"
+        env:
+          PYTHON: ${{ steps.latest.outputs.python-path }}
+        run: bash scripts/check_ci.sh
