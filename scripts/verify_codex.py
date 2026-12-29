@@ -285,7 +285,7 @@ def fresh_code_review(c, evidence, threshold):
         return False
 
 
-def unique_head(c, prior=None):
+def unique_head(c, prior=None, *, check_merge=True):
     found = False
     for pr in pages("/pulls?state=open&base=main"):
         if pr["head"]["sha"] != c.head:
@@ -298,8 +298,10 @@ def unique_head(c, prior=None):
         listed = listed_candidate(pr)
         # 详情中暂时没有候选时，仍与之前的可信记录比较补查列表中的具体 SHA。
         same = listed is None or (listed == c if c.merge else matches(listed, prior))
-        if pr["base"]["sha"] != c.base or not same:
-            raise CandidateChanged("PR 列表中的候选已变")
+        if pr["base"]["sha"] != c.base:
+            raise CandidateChanged("PR 列表中的基线已变")
+        if check_merge and not same:
+            raise UnconfirmedCandidate(pr)
     return found
 
 
@@ -470,11 +472,12 @@ def withdraw(pr, observed=None, *, hint=None, switched=False, shared=False, unco
     merge = current.get("merge_commit_sha")
     old = previous_candidate(head, base, last)
     keep_marker = (unconfirmed and old is not None and old.number == n and old.base == base
-                   and observed in (None, old) and needs_new_review(old, last))
+                   and observed in (None, old)
+                   and any(needs_new_review(old, item) for item in history(key)))
     # 共用期间不能证明候选始终未变。只写一条按源提交绑定的待定，不改写已有失败。
     if not shared:
         try:
-            shared = not unique_head(key, last)
+            shared = not unique_head(key, last, check_merge=not keep_marker)
         except Exception:
             # 无法确认唯一归属时只记录重审要求，包括首次核验和已有待定。
             shared = True
@@ -486,16 +489,15 @@ def withdraw(pr, observed=None, *, hint=None, switched=False, shared=False, unco
         c = Candidate(n, base, head, merge)
         # 首次扫描比较两次观测。已有记录时也不能忽略异常期间发生的切换。
         same = observed == c if not last else matches(c, last) and seen in (None, c)
-        same = same and not switched
-        if last and last["state"] == "pending":
-            # 同一候选已有重审标记时，未确认的矛盾提示不能反复推迟门槛。
-            # 已确认的其他候选仍必须建立新的重审门槛。
-            if same or (keep_marker and old == c):
-                return
+        same = (same and not switched) or (keep_marker and old == c)
+        if last and last["state"] == "pending" and same:
+            return
         status = c.status("pending", renew=not same)
     elif keep_marker:
-        # 暂不可合并的另一 SHA 不是已确认的切换。恢复后仍须按实际候选和时间线核验。
-        return
+        # 保留原门槛，但不能让成功继续生效。
+        if last["state"] == "pending":
+            return
+        status = old.status("pending")
     else:
         # 见过不同候选时，即使旧候选稍后恢复，也不能复用切换前的结论。
         changed = switched or any(c and c.merge and not matches(c, last) for c in (seen, key))
@@ -563,7 +565,7 @@ def main():
             require_unique(sum(p["head"]["sha"] == pr["head"]["sha"] for p in pulls) == 1)
             observed = candidate(n)
             if listed is not None and listed != observed:
-                raise UnclearBinding("PR 详情与列表中的候选不一致")
+                raise UnconfirmedCandidate(pr)
             outcome = reconcile(n, pr["head"]["sha"], observed=observed)
             print(f"PR #{n} {outcome}")
         except Exception as error:

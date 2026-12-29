@@ -1020,6 +1020,30 @@ class VerifyCodexTests(unittest.TestCase):
         self.statuses[0]["created_at"] = "2026-12-18T16:00:00Z"
         self.assertEqual(review.reconcile(7, C.head), "unchanged")
 
+    def test_transient_list_only_discrepancy_during_success_preserves_review_time(self):
+        read = review.read
+        for conflict_at in (1, 2, 3):
+            with self.subTest(conflict_at=conflict_at):
+                self.writes.clear()
+                self.statuses[:] = [dict(C.status("pending", renew=True), creator=WRITER,
+                                        created_at="2026-12-18T14:00:00Z")]
+                self.completed()
+                calls = 0
+
+                def inconsistent(path):
+                    nonlocal calls
+                    if path == "/pulls?state=open&base=main&per_page=100":
+                        calls += 1
+                        if calls == conflict_at:
+                            return [dict(self.pr, merge_commit_sha="f" * 40)]
+                    return read(path)
+
+                with patch.object(review, "read", side_effect=inconsistent):
+                    self.assertEqual(review.main(), 1)
+                self.assertEqual(self.statuses[0]["state"], "pending")
+                self.assertNotIn(C.status("pending", renew=True), self.writes)
+                self.assertEqual(review.reconcile(7, C.head), "success")
+
     def test_inconsistent_listing_does_not_keep_moving_review_time(self):
         marker = dict(C.status("pending", renew=True), creator=WRITER, created_at="2026-12-18T14:00:00Z")
         self.statuses.append(marker)
@@ -1063,7 +1087,7 @@ class VerifyCodexTests(unittest.TestCase):
     def test_unchanged_success_detects_deletion_during_ownership_check(self):
         self.statuses.append(dict(C.status("success"), creator=WRITER))
 
-        def delete(c, prior=None):
+        def delete(c, prior=None, **kwargs):
             self.data["/issues/7/comments?per_page=100"] = []
             return True
 
