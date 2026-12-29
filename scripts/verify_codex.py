@@ -34,7 +34,8 @@ def call(route, payload=None):
     args = ["gh", "api", "--hostname", "github.com", route]
     if payload is not None:
         args.extend(["--method", "POST", "--input", "-"])
-    output = subprocess.run(args, input=json.dumps(payload) if payload is not None else None,
+    env = {key: os.environ[key] for key in ("PATH", "HOME", "GH_TOKEN")}
+    output = subprocess.run(args, env=env, input=json.dumps(payload) if payload is not None else None,
                             text=True, capture_output=True, timeout=30, check=True)
     return json.loads(output.stdout)
 
@@ -74,7 +75,7 @@ class Candidate:
 
     def status(self, state):
         return dict(context=CONTEXT, state=state,
-                    description=f"Codex {state} on PR #{self.number}, candidate {self.merge}",
+                    description=f"Codex {state} on PR #{self.number}, base {self.base}, candidate {self.merge}",
                     target_url=f"https://github.com/{ORG}/pull/{self.number}/files")
 
 
@@ -159,7 +160,15 @@ def latest(c):
 
 
 def matches(c, status):
-    return status and all(status.get(k) == v for k, v in c.status(status["state"]).items())
+    if not status:
+        return False
+    expected = c.status(status["state"])
+    if actor(status["creator"], OWNER, "shiyi-log", "User"):
+        # 兼容切换前的 Mac 记录。合并候选的第一个父提交必须是当前基线。
+        legacy = f"Codex {status['state']} on PR #{c.number}, candidate {c.merge}"
+        if status.get("description") == legacy:
+            expected["description"] = legacy
+    return all(status.get(k) == v for k, v in expected.items())
 
 
 def actions(status):

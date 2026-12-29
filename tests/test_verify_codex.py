@@ -21,6 +21,17 @@ def summary(code=CLEAN, security=None):
             f"<!-- codex-review-state:v1 {data} -->\n\n<details>Codex Review Summary</details>")
 
 
+class GitHubTests(unittest.TestCase):
+    def test_cli_receives_only_required_environment(self):
+        with patch.dict(os.environ, GH_TOKEN="offline", OTHER="unrelated"), \
+                patch("subprocess.run") as run:
+            run.return_value.stdout = "{}"
+            self.assertEqual(review.read("/pulls/7"), {})
+            env = run.call_args.kwargs["env"]
+            self.assertEqual(env["GH_TOKEN"], "offline")
+            self.assertEqual(set(env), {"PATH", "HOME", "GH_TOKEN"})
+
+
 class VerifyCodexTests(unittest.TestCase):
     def setUp(self):
         fork = dict(id=1447253309, full_name="shiyi-log/duankou", private=False, owner=OWNER)
@@ -120,6 +131,18 @@ class VerifyCodexTests(unittest.TestCase):
             with patch.dict(obj, change), self.assertRaises(ValueError):
                 review.reconcile(7)
         self.assertFalse(self.writes)
+
+    def test_old_success_does_not_cover_another_candidate(self):
+        self.data["/issues/7/comments?per_page=100"] = []
+        for base, merge in (("d" * 40, C.merge), (C.base, "e" * 40)):
+            old = review.Candidate(C.number, base, C.head, merge)
+            self.statuses[:] = [dict(old.status("success"), creator=WRITER)]
+            self.assertEqual(review.reconcile(7), "pending")
+            self.assertEqual(self.writes[-1], C.status("pending"))
+        legacy = dict(C.status("failure"), creator=OWNER,
+                      description=f"Codex failure on PR #7, candidate {C.merge}")
+        self.assertTrue(review.matches(C, legacy))
+        self.assertFalse(review.matches(C, dict(legacy, creator=WRITER)))
 
     def test_no_write_when_inputs_change(self):
         for name, responses in [("candidate", [C, review.Candidate(7, C.base, C.head, "e" * 40)]),
