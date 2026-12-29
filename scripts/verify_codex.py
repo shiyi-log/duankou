@@ -45,12 +45,6 @@ def read(path):
     return call("repos/" + ORG + path)
 
 
-def page(path):
-    items = read(path + ("&" if "?" in path else "?") + "per_page=100")
-    require(type(items) is list and len(items) < 100, "无法确认列表完整")
-    return items
-
-
 def pages(path):
     path += ("&" if "?" in path else "?") + "per_page=100"
     number = 1
@@ -140,7 +134,12 @@ def verdict(body, head):
         if security is not None:
             if not isinstance(security, dict):
                 return "pending"
-            if security.get("commit_sha") == head and security.get("status") == "completed":
+            if security.get("status") == "completed":
+                sha = security.get("commit_sha")
+                if type(sha) is not str or not re.fullmatch("[0-9a-f]{40}", sha):
+                    return "pending"
+                if sha != head:
+                    return "success"
                 unresolved = security.get("has_unresolved_findings")
                 if type(unresolved) is not bool:
                     return "pending"
@@ -152,7 +151,7 @@ def verdict(body, head):
 
 
 def receipt(c):
-    reports = [item for item in page(f"/issues/{c.number}/comments")
+    reports = [item for item in pages(f"/issues/{c.number}/comments")
                if actor(item["user"], BOT, CONNECTOR + "[bot]")
                and (item.get("body") or "").startswith(HEADER)]
     if len(reports) != 1:
@@ -212,8 +211,13 @@ def fresh_code_review(c, evidence, pending):
         return False
 
 
-def reconcile(n):
+def unique_head(c):
+    return [p["number"] for p in pages("/pulls?state=open&base=main") if p["head"]["sha"] == c.head] == [c.number]
+
+
+def reconcile(n, expected_head):
     c = candidate(n)
+    require(c.head == expected_head, "PR 列表与候选不一致")
     prior = latest(c)
     if prior and prior["state"] == "failure":
         if actor(prior["creator"], OWNER, "shiyi-log", "User"):
@@ -233,11 +237,12 @@ def reconcile(n):
         return "unchanged"
     if state == "pending" and (not prior or (same and prior["state"] == "pending")):
         return "waiting"
-    require(receipt(c) == result and latest(c) == prior and candidate(n) == c, "回写前状态已变")
+    require(receipt(c) == result and latest(c) == prior and unique_head(c)
+            and candidate(n) == c, "回写前状态已变")
     saved = call(f"repos/{ORG}/statuses/{c.head}", c.status(state))
     require(matches(c, saved) and saved["state"] == state and actions(saved)
             and latest(c)["id"] == saved["id"] and candidate(n) == c
-            and (state != "success" or receipt(c) == result), "无法确认回写结果")
+            and (state != "success" or (unique_head(c) and receipt(c) == result)), "无法确认回写结果")
     return state
 
 
@@ -251,9 +256,14 @@ def withdraw(pr):
     if last and last["state"] == "success":
         require(read("/git/ref/heads/main")["object"]["sha"] == os.environ["GITHUB_SHA"]
                 == current["base"]["sha"], "过期任务不可撤销结论")
-        call(f"repos/{ORG}/statuses/{head}", dict(
-            context=CONTEXT, state="pending", description=f"Recheck required on PR #{n}",
-            target_url=f"https://github.com/{ORG}/pull/{n}/files"))
+        merge = current.get("merge_commit_sha")
+        if current.get("mergeable") is True and re.fullmatch("[0-9a-f]{40}", merge or ""):
+            status = Candidate(n, current["base"]["sha"], head, merge).status("pending")
+        else:
+            status = dict(context=CONTEXT, state="pending", description=f"Recheck required on PR #{n}",
+                          target_url=f"https://github.com/{ORG}/pull/{n}/files")
+        require(latest(Candidate(n, "", head, "")) == last, "撤销前状态已变")
+        call(f"repos/{ORG}/statuses/{head}", status)
 
 
 def main():
@@ -276,7 +286,8 @@ def main():
         try:
             require(sum(p["head"]["sha"] == pr["head"]["sha"] for p in pulls) == 1,
                     "多个 PR 共用源 SHA")
-            print(f"PR #{n} {reconcile(n)}")
+            outcome = reconcile(n, pr["head"]["sha"])
+            print(f"PR #{n} {outcome}")
         except Exception as error:
             failed = True
             try:
