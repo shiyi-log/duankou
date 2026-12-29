@@ -133,14 +133,16 @@ def verdict(body, head):
             return "pending"
         if any(flags):
             return "failure"
-        # 未启用的安全审查在官方摘要里是四个字段均为 null 的对象。
         security = data.get("security_review")
-        if security is not None and security != dict.fromkeys(code):
-            if (not isinstance(security, dict) or set(security) != set(code)
-                    or security["status"] != "completed" or security["commit_sha"] != head
-                    or type(security["has_any_findings"]) is not bool
-                    or security["has_unresolved_findings"] is not False):
-                return "pending"
+        if not isinstance(security, dict) or set(security) != set(code):
+            return "pending"
+        # 只接受完整四字段均为 JSON null 的未启用标记。
+        if all(value is None for value in security.values()):
+            return "success"
+        if (security["status"] != "completed" or security["commit_sha"] != head
+                or type(security["has_any_findings"]) is not bool
+                or security["has_unresolved_findings"] is not False):
+            return "pending"
         return "success"
     except (ValueError, KeyError, TypeError, AttributeError):
         return "pending"

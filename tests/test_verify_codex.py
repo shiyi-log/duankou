@@ -13,10 +13,15 @@ C = review.Candidate(7, "a" * 40, "b" * 40, "c" * 40)
 OWNER = dict(id=304774077, login="shiyi-log", type="User")
 WRITER = dict(id=41898282, login="github-actions[bot]", type="Bot")
 CLEAN = dict(commit_sha=C.head, status="completed", has_any_findings=False, has_unresolved_findings=False)
+DISABLED = dict(commit_sha=None, status=None, has_any_findings=None, has_unresolved_findings=None)
+OMITTED = object()
 
 
-def summary(code=CLEAN, security=None):
-    data = json.dumps(dict(code_review=code, security_review=security), separators=(",", ":"))
+def summary(code=CLEAN, security=DISABLED):
+    payload = {"code_review": code}
+    if security is not OMITTED:
+        payload["security_review"] = security
+    data = json.dumps(payload, separators=(",", ":"))
     return ("<!-- codex-pull-request-review-summary -->\n"
             f"<!-- codex-review-state:v1 {data} -->\n\n<details>Codex Review Summary</details>")
 
@@ -238,10 +243,29 @@ class VerifyCodexTests(unittest.TestCase):
         bad = dict(C.status("success"), creator=dict(WRITER, id=5))
         self.assertNotEqual(review.suspended(7, C.head, C.base, bad), C.status("pending"))
 
-    def test_only_explicitly_disabled_security_report_can_omit_status(self):
-        inactive = dict.fromkeys(CLEAN)
-        self.assertEqual(review.verdict(summary(CLEAN, inactive), C.head), "success")
-        for bad in ({}, dict(CLEAN, status=None), dict(inactive, has_unresolved_findings=True),
+    def check_security_status(self, security, expected):
+        body = summary(security=security)
+        self.report["body"] = self.node["body"] = body
+        self.assertEqual(review.verdict(body, C.head), expected)
+        self.assertEqual(review.reconcile(7, C.head), expected)
+        self.assertEqual(self.writes, [C.status(expected)])
+
+    def test_security_review_omitted(self):
+        self.check_security_status(OMITTED, "pending")
+
+    def test_security_review_null_revokes_previous_success(self):
+        self.statuses.append(dict(C.status("success"), creator=WRITER))
+        self.check_security_status(None, "pending")
+
+    def test_security_review_explicitly_disabled(self):
+        self.check_security_status(DISABLED, "success")
+
+    def test_security_review_completed_on_current_commit(self):
+        self.check_security_status(CLEAN, "success")
+
+    def test_malformed_or_unfinished_security_review_stays_pending(self):
+        for bad in ({}, dict(DISABLED, extra=None), {"status": None}, [], False,
+                    dict(CLEAN, status=None), dict(DISABLED, has_unresolved_findings=True),
                     dict(CLEAN, status=""), dict(CLEAN, status=1), dict(CLEAN, status="running")):
             self.assertEqual(review.verdict(summary(CLEAN, bad), C.head), "pending")
 
