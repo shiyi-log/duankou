@@ -468,6 +468,9 @@ def withdraw(pr, observed=None, *, hint=None, switched=False, shared=False, unco
     if last and last["state"] not in ("success", "pending"):
         return
     merge = current.get("merge_commit_sha")
+    old = previous_candidate(head, base, last)
+    keep_marker = (unconfirmed and old is not None and old.number == n and old.base == base
+                   and observed in (None, old) and needs_new_review(old, last))
     # 共用期间不能证明候选始终未变。只写一条按源提交绑定的待定，不改写已有失败。
     if not shared:
         try:
@@ -487,9 +490,12 @@ def withdraw(pr, observed=None, *, hint=None, switched=False, shared=False, unco
         if last and last["state"] == "pending":
             # 同一候选已有重审标记时，未确认的矛盾提示不能反复推迟门槛。
             # 已确认的其他候选仍必须建立新的重审门槛。
-            if same or (unconfirmed and observed in (None, c) and needs_new_review(c, last)):
+            if same or (keep_marker and old == c):
                 return
         status = c.status("pending", renew=not same)
+    elif keep_marker:
+        # 暂不可合并的另一 SHA 不是已确认的切换。恢复后仍须按实际候选和时间线核验。
+        return
     else:
         # 见过不同候选时，即使旧候选稍后恢复，也不能复用切换前的结论。
         changed = switched or any(c and c.merge and not matches(c, last) for c in (seen, key))
@@ -565,13 +571,15 @@ def main():
             try:
                 seen = observed or listed
                 switched = isinstance(error, CandidateChanged)
+                unconfirmed = False
                 if isinstance(error, UnconfirmedCandidate):
                     switched = error.head != pr["head"]["sha"] or error.base != pr["base"]["sha"]
+                    unconfirmed = not switched
                     if error.observed:
                         switched = switched or (seen is not None and seen != error.observed)
                         seen = seen or error.observed
                 withdraw(pr, observed, hint=seen, switched=switched, shared=isinstance(error, UnclearBinding),
-                         unconfirmed=isinstance(error, UnconfirmedCandidate))
+                         unconfirmed=unconfirmed)
             except Exception:
                 print(f"PR #{n} 请人工复核现有状态", file=sys.stderr)
             print(f"PR #{n} 无法核验 ({type(error).__name__})", file=sys.stderr)

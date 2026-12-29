@@ -995,6 +995,20 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertEqual(self.writes, [])
         self.assertEqual(review.reconcile(7, C.head), "success")
 
+    def test_unconfirmed_alternate_across_runs_does_not_supersede_prior_renewal(self):
+        marker = dict(C.status("pending", renew=True), creator=WRITER, created_at="2026-12-18T14:00:00Z")
+        self.statuses.append(marker)
+        self.completed()
+        with patch.dict(self.pr, mergeable=None, merge_commit_sha="f" * 40):
+            self.assertEqual(review.main(), 1)
+            self.assertEqual(review.main(), 1)
+        self.assertFalse(self.writes)
+        self.assertEqual(review.reconcile(7, C.head), "success")
+        self.statuses[:] = [marker]
+        new = self.switch_candidate()
+        self.assertEqual(review.reconcile(7, C.head), "pending")
+        self.assertEqual(self.writes[-1], new.status("pending", renew=True))
+
     def test_confirmed_round_trip_still_invalidates_an_older_renewal(self):
         self.statuses.append(dict(C.status("pending", renew=True), creator=WRITER,
                                   created_at="2026-12-18T14:00:00Z"))
