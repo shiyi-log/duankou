@@ -47,14 +47,16 @@ def read(path):
 
 def pages(path):
     path += ("&" if "?" in path else "?") + "per_page=100"
-    number = 1
-    while True:
+    previous = None
+    for number in range(1, 1001):
         items = read(path if number == 1 else f"{path}&page={number}")
         require(type(items) is list and len(items) <= 100, "列表格式异常")
+        require(items != previous, "分页没有前进")
         yield from items
         if len(items) < 100:
             return
-        number += 1
+        previous = items
+    raise ValueError("分页超出核验范围")
 
 
 def actor(obj, uid, name, kind="Bot"):
@@ -80,9 +82,10 @@ class Candidate:
     head: str
     merge: str
 
-    def status(self, state):
+    def status(self, state, renew=False):
+        label = "new review required" if renew else state
         return dict(context=CONTEXT, state=state,
-                    description=f"Codex {state} on PR #{self.number}, base {self.base}, candidate {self.merge}",
+                    description=f"Codex {label} on PR #{self.number}, base {self.base}, candidate {self.merge}",
                     target_url=f"https://github.com/{ORG}/pull/{self.number}/files")
 
 
@@ -139,12 +142,12 @@ def verdict(body, head):
                 if type(sha) is not str or not re.fullmatch("[0-9a-f]{40}", sha):
                     return "pending"
                 if sha != head:
-                    return "success"
+                    return "pending"
                 unresolved = security.get("has_unresolved_findings")
                 if type(unresolved) is not bool:
                     return "pending"
                 if unresolved:
-                    return "failure"
+                    return "pending"
         return "success"
     except (ValueError, KeyError, TypeError, AttributeError):
         return "pending"
@@ -180,6 +183,8 @@ def latest(c):
 def matches(c, status):
     if not status:
         return False
+    if status["state"] == "pending" and needs_new_review(c, status):
+        return True
     expected = c.status(status["state"])
     if actor(status["creator"], OWNER, "shiyi-log", "User"):
         # 兼容切换前的 Mac 记录。合并候选的第一个父提交必须是当前基线。
@@ -191,6 +196,10 @@ def matches(c, status):
 
 def actions(status):
     return actor(status["creator"], ACTIONS, "github-actions[bot]")
+
+
+def needs_new_review(c, status):
+    return actions(status) and all(status.get(k) == v for k, v in c.status("pending", renew=True).items())
 
 
 def fresh_code_review(c, evidence, pending):
@@ -219,28 +228,29 @@ def reconcile(n, expected_head):
     c = candidate(n)
     require(c.head == expected_head, "PR 列表与候选不一致")
     prior = latest(c)
+    same = matches(c, prior)
     if prior and prior["state"] == "failure":
         if actor(prior["creator"], OWNER, "shiyi-log", "User"):
             return "local"
-        if actions(prior):
+        if same and actions(prior):
             return "blocked"
     verify_tree(c)
     result = receipt(c)
     state, evidence = result
-    same = matches(c, prior)
-    if state == "success" and prior:
-        # GitHub 状态按 head 复用。切换 PR 或候选后，先撤回旧结论，再等更新的官方摘要。
-        if not same or (prior["state"] == "pending"
-                        and not fresh_code_review(c, evidence, prior)):
+    # 已变更的 PR 或候选需要新的代码审查。相同候选的瞬时读取失败只需重新核验。
+    renew = bool(prior and (not same or needs_new_review(c, prior)))
+    if state == "success" and renew:
+        if not same or not fresh_code_review(c, evidence, prior):
             state = "pending"
-    if same and actions(prior) and prior["state"] == state:
-        return "unchanged"
-    if state == "pending" and (not prior or (same and prior["state"] == "pending")):
+    if state == "pending" and not prior:
         return "waiting"
+    desired = c.status(state, renew=renew and state == "pending")
+    if prior and actions(prior) and all(prior.get(k) == v for k, v in desired.items()):
+        return "unchanged"
     require(receipt(c) == result and latest(c) == prior and unique_head(c)
             and candidate(n) == c, "回写前状态已变")
-    saved = call(f"repos/{ORG}/statuses/{c.head}", c.status(state))
-    require(matches(c, saved) and saved["state"] == state and actions(saved)
+    saved = call(f"repos/{ORG}/statuses/{c.head}", desired)
+    require(all(saved.get(k) == v for k, v in desired.items()) and actions(saved)
             and latest(c)["id"] == saved["id"] and candidate(n) == c
             and (state != "success" or (unique_head(c) and receipt(c) == result)), "无法确认回写结果")
     return state
@@ -258,7 +268,8 @@ def withdraw(pr):
                 == current["base"]["sha"], "过期任务不可撤销结论")
         merge = current.get("merge_commit_sha")
         if current.get("mergeable") is True and re.fullmatch("[0-9a-f]{40}", merge or ""):
-            status = Candidate(n, current["base"]["sha"], head, merge).status("pending")
+            c = Candidate(n, current["base"]["sha"], head, merge)
+            status = c.status("pending", renew=not matches(c, last))
         else:
             status = dict(context=CONTEXT, state="pending", description=f"Recheck required on PR #{n}",
                           target_url=f"https://github.com/{ORG}/pull/{n}/files")

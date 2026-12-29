@@ -112,7 +112,7 @@ class VerifyCodexTests(unittest.TestCase):
                      summary(dict(CLEAN, status="in_progress")), summary(dict(CLEAN, has_any_findings=0))):
             self.assertEqual(review.verdict(body, C.head), "pending")
         self.assertEqual(review.verdict(summary(dict(CLEAN, has_any_findings=True)), C.head), "failure")
-        self.assertEqual(review.verdict(summary(CLEAN, dict(CLEAN, has_unresolved_findings=True)), C.head), "failure")
+        self.assertEqual(review.verdict(summary(CLEAN, dict(CLEAN, has_unresolved_findings=True)), C.head), "pending")
 
     def test_local_failure_preserved_and_official_blocker_wins(self):
         self.statuses.append(dict(C.status("failure"), creator=OWNER))
@@ -138,7 +138,7 @@ class VerifyCodexTests(unittest.TestCase):
             old = review.Candidate(C.number, base, C.head, merge)
             self.statuses[:] = [dict(old.status("success"), creator=WRITER)]
             self.assertEqual(review.reconcile(7, C.head), "pending")
-            self.assertEqual(self.writes[-1], C.status("pending"))
+            self.assertEqual(self.writes[-1], C.status("pending", renew=True))
         legacy = dict(C.status("failure"), creator=OWNER,
                       description=f"Codex failure on PR #7, candidate {C.merge}")
         self.assertTrue(review.matches(C, legacy))
@@ -175,12 +175,41 @@ class VerifyCodexTests(unittest.TestCase):
 
     def test_trusted_failures_cannot_be_overwritten(self):
         for writer in (WRITER, OWNER):
-            for candidate in (C, review.Candidate(8, C.base, C.head, "a" * 40)):
+            candidates = [C]
+            if writer == OWNER:
+                candidates.append(review.Candidate(8, C.base, C.head, "a" * 40))
+            for candidate in candidates:
                 self.statuses[:] = [dict(candidate.status("failure"), creator=writer)]
                 for count in (0, 1):
                     self.data["/issues/7/comments?per_page=100"] = [self.report] * count
                     self.assertIn(review.reconcile(7, C.head), ("blocked", "local"))
         self.assertFalse(self.writes)
+
+    def test_old_actions_failure_requires_fresh_review_not_permanent_block(self):
+        old = review.Candidate(8, C.base, C.head, "a" * 40)
+        self.statuses[:] = [dict(old.status("failure"), creator=WRITER)]
+        self.assertEqual(review.reconcile(7, C.head), "pending")
+        self.assertEqual(self.writes[-1], C.status("pending", renew=True))
+
+    def test_temporary_error_can_recover_without_buying_another_review(self):
+        self.statuses.append(dict(C.status("success"), creator=WRITER))
+        with patch.dict(self.data, {"/issues/7/comments?per_page=100": None}):
+            self.assertEqual(review.main(), 1)
+        self.assertEqual(self.statuses[0]["state"], "pending")
+        self.assertEqual(review.reconcile(7, C.head), "success")
+
+    def test_any_missing_or_incomplete_summary_withdraws_same_candidate_success(self):
+        for body in ("", summary(dict(CLEAN, status="running")), summary({})):
+            self.report["body"] = self.node["body"] = body
+            self.statuses[:] = [dict(C.status("success"), creator=WRITER)]
+            self.assertEqual(review.reconcile(7, C.head), "pending")
+            self.assertEqual(self.writes[-1], C.status("pending"))
+
+    def test_repeated_full_page_stops(self):
+        with patch.object(review, "read", return_value=[self.report] * 100) as read:
+            with self.assertRaises(ValueError):
+                list(review.pages("/test"))
+            self.assertEqual(read.call_count, 2)
 
     def test_security_flag_must_be_boolean(self):
         for flag in (0, "true", None):
@@ -233,7 +262,7 @@ class VerifyCodexTests(unittest.TestCase):
             self.assertEqual(review.verdict(summary(CLEAN, bad), C.head), "pending")
         del bad["commit_sha"]
         self.assertEqual(review.verdict(summary(CLEAN, bad), C.head), "pending")
-        self.assertEqual(review.verdict(summary(CLEAN, dict(bad, commit_sha=C.base)), C.head), "success")
+        self.assertEqual(review.verdict(summary(CLEAN, dict(bad, commit_sha=C.base)), C.head), "pending")
 
     def test_single_new_receipt_restores_withdrawn_candidate(self):
         self.statuses[:] = [dict(C.status("success"), creator=WRITER)]
