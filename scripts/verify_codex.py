@@ -100,17 +100,20 @@ def listed_candidate(pr):
 class UnconfirmedCandidate(ValueError):
     """详情已有 SHA，但 GitHub 尚未确认能否合并。"""
 
-    def __init__(self, observed):
+    def __init__(self, pr):
         super().__init__("合并候选未确认")
-        self.observed = observed
+        self.observed = listed_candidate(pr)
+        self.head, self.base = pr["head"]["sha"], pr["base"]["sha"]
 
 
 def candidate(n):
     require(type(n) is int and n > 0, "PR 编号无效")
     pr = read(f"/pulls/{n}")
     c = listed_candidate(pr)
-    if pr["number"] != n or not eligible(pr) or pr.get("mergeable") is not True:
-        raise UnconfirmedCandidate(c)
+    if pr["number"] != n or not eligible(pr):
+        raise CandidateChanged("PR 归属已变")
+    if pr.get("mergeable") is not True:
+        raise UnconfirmedCandidate(pr)
     require(c and all(re.fullmatch("[a-f0-9]{40}", sha or "") for sha in (c.base, c.head)), "提交格式异常")
     return c
 
@@ -249,8 +252,10 @@ def unique_head(c, prior=None):
     found = False
     for pr in pages("/pulls?state=open&base=main"):
         if pr["head"]["sha"] != c.head:
+            if pr["number"] == c.number:
+                return False
             continue
-        if pr["number"] != c.number or found:
+        if pr["number"] != c.number or found or not eligible(pr):
             return False
         found = True
         listed = listed_candidate(pr)
@@ -258,8 +263,7 @@ def unique_head(c, prior=None):
         same = listed is None or (listed == c if c.merge else matches(listed, prior))
         if pr["base"]["sha"] != c.base or not same:
             raise CandidateChanged("PR 列表中的候选已变")
-    require(found, "PR 已变")
-    return True
+    return found
 
 
 class SharedHead(ValueError):
@@ -359,16 +363,17 @@ def retire(pr, *, moved=False):
     key = Candidate(n, base, head, "")
     last = latest(key)
     old = previous_candidate(head, base, last)
-    if not old or (moved and old.number != n):
-        return
+    if not old:
+        return True
     current = read(f"/pulls/{n}")
-    if not moved and (current["head"]["sha"] != head or eligible(current)):
-        return
+    if (moved or current["head"]["sha"] != head) and old.number != n:
+        return False
     require(current["number"] == n and current["base"]["repo"]["id"] == SOURCE
             and current["base"]["ref"] == "main" and current["base"]["sha"] == base, "PR 基线已变")
     verify_base(key)
     require(latest(key) == last, "撤销前状态已变")
     call(f"repos/{ORG}/statuses/{head}", shared_pending(head))
+    return True
 
 
 def withdraw(pr, observed=None, *, switched=False, shared=False):
@@ -383,7 +388,7 @@ def withdraw(pr, observed=None, *, switched=False, shared=False):
         shared = True
     require(current["number"] == n, "PR 已变")
     if current["head"]["sha"] != head or not eligible(current):
-        retire(pr, moved=True)
+        retire(pr, moved=current["head"]["sha"] != head)
         return
     base = current["base"]["sha"]
     key = listed_candidate(current) or Candidate(n, base, head, "")
@@ -439,9 +444,9 @@ def main():
         if not eligible(pr):
             head = pr["head"]["sha"]
             if head not in checked:
-                checked.add(head)
                 try:
-                    retire(pr)
+                    if retire(pr):
+                        checked.add(head)
                 except Exception as error:
                     failed = True
                     print(f"PR #{n} 无法核对旧绑定 ({type(error).__name__})", file=sys.stderr)
@@ -460,9 +465,11 @@ def main():
             try:
                 seen = observed or listed
                 switched = isinstance(error, CandidateChanged)
-                if isinstance(error, UnconfirmedCandidate) and error.observed:
-                    switched = seen is not None and seen != error.observed
-                    seen = error.observed
+                if isinstance(error, UnconfirmedCandidate):
+                    switched = error.head != pr["head"]["sha"] or error.base != pr["base"]["sha"]
+                    if error.observed:
+                        switched = switched or (seen is not None and seen != error.observed)
+                        seen = error.observed
                 withdraw(pr, seen, switched=switched, shared=isinstance(error, SharedHead))
             except Exception:
                 print(f"PR #{n} 请人工复核现有状态", file=sys.stderr)

@@ -757,6 +757,49 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertEqual(review.reconcile(7, C.head), "pending")
         self.assertEqual(self.writes[-1], C.status("pending", renew=True))
 
+    def test_transient_ownership_changes_in_uniqueness_check_force_renewal(self):
+        read = review.read
+        for changed in ([], [dict(self.pr, draft=True)],
+                        [dict(self.pr, head=dict(self.pr["head"], sha="e" * 40))]):
+            with self.subTest(change=changed):
+                self.writes.clear()
+                self.statuses[:] = [dict(C.status("success"), creator=WRITER)]
+                lists = 0
+
+                def transient(path):
+                    nonlocal lists
+                    if path == "/pulls?state=open&base=main&per_page=100":
+                        lists += 1
+                        if lists == 2:
+                            return changed
+                    return read(path)
+
+                with patch.object(review, "read", side_effect=transient):
+                    self.assertEqual(review.main(), 1)
+                self.assertEqual(self.writes, [review.shared_pending(C.head)])
+                self.assertEqual(review.reconcile(7, C.head), "pending")
+                self.assertEqual(self.writes[-1], C.status("pending", renew=True))
+
+    def test_draft_transition_never_inherits_another_pr_success(self):
+        for draft in (False, True):
+            with self.subTest(listed_draft=draft):
+                self.writes.clear()
+                self.statuses[:] = [dict(C.status("success"), creator=WRITER)]
+                listed = dict(self.pr, number=8, draft=draft)
+                current = dict(listed, draft=not draft)
+                with patch.dict(self.data, {"/pulls/8": current, "/pulls?state=open&base=main&per_page=100": [listed]}):
+                    self.assertEqual(review.main(), 0 if draft else 1)
+                self.assertEqual(self.writes, [review.shared_pending(C.head)])
+
+    def test_moved_draft_does_not_hide_other_pr_using_same_head(self):
+        self.statuses.append(dict(C.status("success"), creator=WRITER))
+        first, other = (dict(self.pr, draft=True, number=n) for n in (8, 9))
+        moved = dict(first, head=dict(first["head"], sha="e" * 40))
+        with patch.dict(self.data, {"/pulls/8": moved, "/pulls/9": other,
+                                    "/pulls?state=open&base=main&per_page=100": [first, other]}):
+            self.assertEqual(review.main(), 0)
+        self.assertEqual(self.writes, [review.shared_pending(C.head)])
+
     def test_source_moved_since_listing(self):
         self.data["/pulls?state=open&base=main&per_page=100"] = [
             dict(self.pr, head=dict(self.pr["head"], sha="e" * 40))]
