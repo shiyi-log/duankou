@@ -70,10 +70,13 @@ class VerifyCodexTests(unittest.TestCase):
 
     def github(self, route, payload=None):
         if route == "graphql":
-            self.assertEqual(payload["variables"], {"id": "summary", "number": 7})
+            report = "id" in payload["variables"]
+            self.assertEqual(payload["variables"], {"id": "summary", "number": 7} if report else {"number": 7})
+            self.assertIn("lastForce:", payload["query"])
+            self.assertEqual("node(id:$id)" in payload["query"], report)
             pr = dict(potentialMergeCommit=dict(oid=self.pr.get("merge_commit_sha")))
             pr.update(copy.deepcopy(self.timeline))
-            return {"data": {"node": copy.deepcopy(self.node), "repository": {"pullRequest": pr}}}
+            return {"data": {"node": copy.deepcopy(self.node) if report else None, "repository": {"pullRequest": pr}}}
         path = route.removeprefix("repos/shiyi-work/duankou")
         if payload is None:
             return copy.deepcopy(self.data[path])
@@ -619,6 +622,21 @@ class VerifyCodexTests(unittest.TestCase):
                 list(review.pages("/test"))
             self.assertEqual(read.call_count, 2)
 
+    def test_invalid_security_cannot_permanently_block_code_findings(self):
+        dirty = dict(CLEAN, has_any_findings=True)
+        for security in (OMITTED, None, {}, dict(status=None), dict(CLEAN, status=None),
+                         dict(CLEAN, has_any_findings=0), dict(CLEAN, commit_sha=C.base)):
+            with self.subTest(security=security):
+                self.writes.clear()
+                self.statuses.clear()
+                self.report["body"] = self.node["body"] = summary(dirty, security)
+                self.assertEqual(review.reconcile(7, C.head), "pending")
+                self.report["body"] = self.node["body"] = summary()
+                self.assertEqual(review.reconcile(7, C.head), "success")
+                self.assertEqual(self.writes, [C.status("pending"), C.status("success")])
+        for security in (DISABLED, CLEAN):
+            self.assertEqual(review.verdict(summary(dirty, security), C.head), "failure")
+
     def test_security_flag_must_be_boolean(self):
         for flag in (0, "true", None):
             self.assertEqual(review.verdict(summary(CLEAN, dict(CLEAN, has_unresolved_findings=flag)),
@@ -728,6 +746,51 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertEqual(self.writes, [review.shared_pending(C.head)])
         self.assertEqual(review.reconcile(7, C.head), "pending")
         self.assertEqual(self.writes[-1], C.status("pending", renew=True))
+
+    def test_draft_detail_timeout_rechecks_list_and_only_retires_old_success(self):
+        draft = dict(self.pr, number=8, draft=True)
+        read = review.read
+        route = "/pulls?state=open&base=main&per_page=100"
+        for state in ("success", "failure", None):
+            with self.subTest(state=state):
+                self.writes.clear()
+                self.statuses[:] = [dict(C.status(state), creator=WRITER)] if state else []
+                lists = 0
+
+                def timeout(path):
+                    nonlocal lists
+                    if path == "/pulls/8":
+                        raise TimeoutError
+                    if path == route:
+                        lists += 1
+                        return [draft]
+                    return read(path)
+
+                with patch.object(review, "read", side_effect=timeout):
+                    review.main()
+                    review.main()
+                self.assertGreaterEqual(lists, 4)
+                self.assertEqual(self.writes, [review.shared_pending(C.head)] if state == "success" else [])
+
+    def test_draft_fallback_must_confirm_same_pr_source_and_base(self):
+        draft = dict(self.pr, draft=True)
+        read = review.read
+        self.statuses[:] = [dict(C.status("success"), creator=WRITER)]
+        for change in (dict(number=8), dict(head=dict(draft["head"], sha="f" * 40)),
+                       dict(base=dict(draft["base"], sha="e" * 40))):
+            with self.subTest(change=change):
+                lists = iter([[draft], [dict(draft, **change)]])
+
+                def timeout(path):
+                    if path == "/pulls/7":
+                        raise TimeoutError
+                    if path == "/pulls?state=open&base=main&per_page=100":
+                        return next(lists)
+                    return read(path)
+
+                with patch.object(review, "read", side_effect=timeout):
+                    self.assertEqual(review.main(), 1)
+                self.assertFalse(self.writes)
 
     def test_ineligible_pr_only_retires_verified_project_records(self):
         self.pr["draft"] = True
@@ -953,6 +1016,22 @@ class VerifyCodexTests(unittest.TestCase):
                         self.completed()
                         self.assertEqual(review.reconcile(7, C.head), "success")
                         self.assertEqual(review.reconcile(7, C.head), "unchanged")
+
+    def test_return_marker_precedes_first_available_summary(self):
+        self.timeline["lastForce"]["nodes"] = [dict(createdAt="2026-12-18T14:00:00Z", afterCommit=dict(oid=C.base))]
+        self.timeline["timelineItems"]["nodes"] = [dict(createdAt="2026-12-18T14:00:00Z")]
+        for reports in ([], [self.report] * 2, [dict(self.report, performed_via_github_app=None)]):
+            with self.subTest(count=len(reports)):
+                self.statuses.clear()
+                self.writes.clear()
+                with patch.dict(self.data, {"/issues/7/comments?per_page=100": reports}):
+                    self.assertEqual(review.reconcile(7, C.head), "pending")
+                    self.assertEqual(self.writes, [C.status("pending", renew=True)])
+                    self.statuses[0]["created_at"] = "2026-12-18T14:10:00Z"
+                    self.assertEqual(review.reconcile(7, C.head), "unchanged")
+                self.completed(when="2026-12-18T14:15:00Z")
+                self.assertEqual(review.reconcile(7, C.head), "success")
+                self.assertEqual(len(self.writes), 2)
 
     def test_force_to_current_head_has_known_return_time(self):
         self.timeline["lastForce"]["nodes"] = [

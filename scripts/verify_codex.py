@@ -15,14 +15,7 @@ BOT, APP, ACTIONS = 199175422, 1144995, 41898282
 CONNECTOR = "chatgpt-codex-connector"
 CONTEXT = "Independent Codex Review"
 HEADER = "<!-- codex-pull-request-review-summary -->"
-QUERY = """query($id:ID!, $number:Int!) {
-  node(id:$id) {
-    ... on IssueComment {
-      body isMinimized lastEditedAt
-      author { ... on Bot { databaseId } }
-      editor { ... on Bot { databaseId } }
-    }
-  }
+PR_FIELDS = """
   repository(owner:"shiyi-work", name:"duankou") {
     pullRequest(number:$number) {
       headRefOid baseRefOid isDraft state potentialMergeCommit { oid }
@@ -48,6 +41,16 @@ QUERY = """query($id:ID!, $number:Int!) {
     }
   }
 }"""
+TIMELINE_QUERY = "query($number:Int!) {" + PR_FIELDS
+QUERY = """query($id:ID!, $number:Int!) {
+  node(id:$id) {
+    ... on IssueComment {
+      body isMinimized lastEditedAt
+      author { ... on Bot { databaseId } }
+      editor { ... on Bot { databaseId } }
+    }
+  }
+""" + PR_FIELDS
 
 
 def require(ok, message):
@@ -179,19 +182,16 @@ def verdict(body, head):
         flags = (code["has_any_findings"], code["has_unresolved_findings"])
         if not all(type(value) is bool for value in flags):
             return "pending"
-        if any(flags):
-            return "failure"
         security = data.get("security_review")
         if not isinstance(security, dict) or set(security) != set(code):
             return "pending"
         # 只接受完整四字段均为 JSON null 的未启用标记。
-        if all(value is None for value in security.values()):
-            return "success"
-        if (security["status"] != "completed" or security["commit_sha"] != head
-                or type(security["has_any_findings"]) is not bool
-                or security["has_unresolved_findings"] is not False):
+        disabled = all(value is None for value in security.values())
+        if not disabled and (security["status"] != "completed" or security["commit_sha"] != head
+                             or type(security["has_any_findings"]) is not bool
+                             or security["has_unresolved_findings"] is not False):
             return "pending"
-        return "success"
+        return "failure" if any(flags) else "success"
     except (ValueError, KeyError, TypeError, AttributeError):
         return "pending"
 
@@ -209,14 +209,16 @@ def receipt(c):
     reports = [item for item in pages(f"/issues/{c.number}/comments")
                if actor(item["user"], BOT, CONNECTOR + "[bot]")
                and (item.get("body") or "").startswith(HEADER)]
-    if len(reports) != 1:
-        return "pending", None
-    report = reports[0]
-    app = report.get("performed_via_github_app") or {}
-    if app.get("id") != APP or app.get("slug") != CONNECTOR:
-        return "pending", None
-    # REST 保留原作者。再从 GraphQL 核对最后编辑者和正文，防止采信他人改写的摘要。
-    result = call("graphql", {"query": QUERY, "variables": {"id": report["node_id"], "number": c.number}})
+    report = reports[0] if len(reports) == 1 else None
+    app = (report or {}).get("performed_via_github_app") or {}
+    # 未取得可信摘要时也要查询时间线，不能等到审查完成后才记录返回时间。
+    variables = {"number": c.number}
+    if app.get("id") == APP and app.get("slug") == CONNECTOR:
+        variables["id"] = report["node_id"]
+    else:
+        report = None
+    query = QUERY if report else TIMELINE_QUERY
+    result = call("graphql", {"query": query, "variables": variables})
     require(not result.get("errors"), "无法核对摘要")
     pr = result["data"]["repository"]["pullRequest"]
     if ((pr["headRefOid"], pr["baseRefOid"]) != (c.head, c.base)
@@ -232,13 +234,15 @@ def receipt(c):
     events = pr["timelineItems"]["nodes"]
     forces = pr["lastForce"]["nodes"]
     require(all(type(items) is list and len(items) <= 1 for items in (events, forces)), "PR 时间线不完整")
-    node = result["data"]["node"]
-    if not node or node["isMinimized"] is not False or node["body"] != report["body"]:
-        return "pending", None
+    # REST 保留原作者。GraphQL 还需确认最后编辑者和正文。
+    pending = ("pending", Evidence(0, "", "", events, forces))
+    node = result["data"].get("node")
+    if not report or not node or node["isMinimized"] is not False or node["body"] != report["body"]:
+        return pending
     edited = node["lastEditedAt"] is not None or node["editor"] is not None
     if ((node["author"] or {}).get("databaseId") != BOT
             or (edited and (node["editor"] or {}).get("databaseId") != BOT)):
-        return "pending", None
+        return pending
     evidence = Evidence(report["id"], report["updated_at"], report["body"], events, forces)
     if any(not fresh_code_review(c, evidence, event["createdAt"]) for event in events + forces):
         return "pending", evidence
@@ -462,6 +466,18 @@ def suspended(n, head, base, last):
                 target_url=f"https://github.com/{ORG}/pull/{n}/files")
 
 
+def revocation_view(pr):
+    # 详情暂时不可用时，另读一次列表，仅允许撤销同一条 PR 同一提交的放行。
+    n, head = pr["number"], pr["head"]["sha"]
+    try:
+        return read(f"/pulls/{n}"), False
+    except Exception:
+        current = next(p for p in pages("/pulls?state=open&base=main")
+                       if p["number"] == n and p["head"]["sha"] == head)
+        require(current["base"]["sha"] == pr["base"]["sha"], "补查基线已变")
+        return current, True
+
+
 def revoke(key, current, last, desired):
     require(current["number"] == key.number and current["base"]["repo"]["id"] == SOURCE
             and current["base"]["ref"] == "main" and current["base"]["sha"] == key.base, "PR 基线已变")
@@ -485,11 +501,11 @@ def retire_replacement(pr, observations):
     old = previous_candidate(head, base, last)
     if not old and (last is not None or not eligible(pr)):
         return
-    current = read(f"/pulls/{n}")
+    current, from_list = revocation_view(pr)
     require(current["number"] == n and current["head"]["sha"] == head, "新提交再次变化")
     desired = shared_pending(head)
     switched = any(c and c.head == head and c != old for c in observations)
-    if (old and not switched and eligible(current) and old.number == n
+    if (old and not from_list and not switched and eligible(current) and old.number == n
             and old.base == base == current["base"]["sha"] and listed_candidate(current) in (None, old)):
         # 匹配的时间门槛仍有效，但源提交变化后不能直接沿用成功，须重新核对摘要。
         if last["state"] == "pending":
@@ -508,7 +524,7 @@ def retire(pr, observed=None, *, replacement=None, confirmed=()):
         try:
             last = latest(key)
         finally:
-            current = read(f"/pulls/{n}")
+            current, _ = revocation_view(pr)
             require(current["number"] == n, "PR 编号不符")
             replacement = current if current["head"]["sha"] != head else None
         old = previous_candidate(head, base, last)
@@ -525,12 +541,8 @@ def withdraw(pr, observed=None, *, hint=None, switched=False, shared=False, unco
     # 核验异常也要记录首次候选，不能将网络故障写成代码缺陷。
     n, head = pr["number"], pr["head"]["sha"]
     require(type(n) is int and n > 0 and re.fullmatch("[0-9a-f]{40}", head), "无效提交")
-    try:
-        current = read(f"/pulls/{n}")
-    except Exception:
-        # 详情接口不可用时只允许用重新列出的同一 PR 撤销放行，不能据此绑定候选。
-        current = next(p for p in pages("/pulls?state=open&base=main") if p["number"] == n)
-        shared = True
+    current, from_list = revocation_view(pr)
+    shared = shared or from_list
     require(current["number"] == n, "PR 已变")
     # 列表及尚不可合并的详情只能提示变化，不能替代首次确认的候选。
     seen = observed or hint
