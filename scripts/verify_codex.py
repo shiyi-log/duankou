@@ -6,7 +6,7 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
 
 ORG, PERSONAL = "shiyi-work/duankou", "shiyi-log/duankou"
@@ -49,6 +49,18 @@ def page(path):
     items = read(path + ("&" if "?" in path else "?") + "per_page=100")
     require(type(items) is list and len(items) < 100, "无法确认列表完整")
     return items
+
+
+def pages(path):
+    path += ("&" if "?" in path else "?") + "per_page=100"
+    number = 1
+    while True:
+        items = read(path if number == 1 else f"{path}&page={number}")
+        require(type(items) is list and len(items) <= 100, "列表格式异常")
+        yield from items
+        if len(items) < 100:
+            return
+        number += 1
 
 
 def actor(obj, uid, name, kind="Bot"):
@@ -124,10 +136,16 @@ def verdict(body, head):
             return "pending"
         if any(flags):
             return "failure"
-        security = data.get("security_review") or {}
-        if (security.get("commit_sha") == head and security.get("status") == "completed"
-                and security.get("has_unresolved_findings") is True):
-            return "failure"
+        security = data.get("security_review")
+        if security is not None:
+            if not isinstance(security, dict):
+                return "pending"
+            if security.get("commit_sha") == head and security.get("status") == "completed":
+                unresolved = security.get("has_unresolved_findings")
+                if type(unresolved) is not bool:
+                    return "pending"
+                if unresolved:
+                    return "failure"
         return "success"
     except (ValueError, KeyError, TypeError, AttributeError):
         return "pending"
@@ -157,7 +175,7 @@ def receipt(c):
 
 
 def latest(c):
-    return next((s for s in page(f"/commits/{c.head}/statuses") if s["context"] == CONTEXT), None)
+    return next((s for s in pages(f"/commits/{c.head}/statuses") if s["context"] == CONTEXT), None)
 
 
 def matches(c, status):
@@ -176,23 +194,40 @@ def actions(status):
     return actor(status["creator"], ACTIONS, "github-actions[bot]")
 
 
-def timestamp(value):
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+def fresh_code_review(c, evidence, pending):
+    # 整条评论的 updated_at 也会因安全审查更新，只认 Code Review 行自己的完成时间。
+    rows = [line for line in evidence[2].splitlines() if line.startswith("| 📝 **Code Review** |")]
+    if len(rows) != 1:
+        return False
+    match = re.fullmatch(
+        r'\| 📝 \*\*Code Review\*\* \| ✅ \*\*Completed\*\* <relative-time datetime="([^"]+)">'
+        r'\1</relative-time> \| `([0-9a-f]{7,40})` \| [^|]+ \|', rows[0])
+    if not match or not c.head.startswith(match[2]):
+        return False
+    try:
+        finished = datetime.fromisoformat(match[1].replace("Z", "+00:00"))
+        since = datetime.fromisoformat(pending["created_at"].replace("Z", "+00:00"))
+        return finished >= since + timedelta(seconds=1)
+    except (TypeError, KeyError, ValueError):
+        return False
 
 
 def reconcile(n):
     c = candidate(n)
+    prior = latest(c)
+    if prior and prior["state"] == "failure":
+        if actor(prior["creator"], OWNER, "shiyi-log", "User"):
+            return "local"
+        if actions(prior):
+            return "blocked"
     verify_tree(c)
     result = receipt(c)
     state, evidence = result
-    prior = latest(c)
     same = matches(c, prior)
-    if same and prior["state"] == "failure" and actor(prior["creator"], OWNER, "shiyi-log", "User"):
-        return "local"
     if state == "success" and prior:
         # GitHub 状态按 head 复用。切换 PR 或候选后，先撤回旧结论，再等更新的官方摘要。
         if not same or (prior["state"] == "pending"
-                        and timestamp(evidence[1]) <= timestamp(prior["created_at"])):
+                        and not fresh_code_review(c, evidence, prior)):
             state = "pending"
     if same and actions(prior) and prior["state"] == state:
         return "unchanged"
@@ -201,7 +236,8 @@ def reconcile(n):
     require(receipt(c) == result and latest(c) == prior and candidate(n) == c, "回写前状态已变")
     saved = call(f"repos/{ORG}/statuses/{c.head}", c.status(state))
     require(matches(c, saved) and saved["state"] == state and actions(saved)
-            and latest(c)["id"] == saved["id"] and candidate(n) == c, "无法确认回写结果")
+            and latest(c)["id"] == saved["id"] and candidate(n) == c
+            and (state != "success" or receipt(c) == result), "无法确认回写结果")
     return state
 
 
@@ -211,9 +247,10 @@ def withdraw(pr):
     require(type(n) is int and n > 0 and re.fullmatch("[0-9a-f]{40}", head), "无效提交")
     current = read(f"/pulls/{n}")
     require(eligible(current) and current["head"]["sha"] == head, "PR 已变")
-    items = read(f"/commits/{head}/statuses?per_page=100")
-    last = next((s for s in items if s["context"] == CONTEXT), None)
+    last = latest(Candidate(n, "", head, ""))
     if last and last["state"] == "success":
+        require(read("/git/ref/heads/main")["object"]["sha"] == os.environ["GITHUB_SHA"]
+                == current["base"]["sha"], "过期任务不可撤销结论")
         call(f"repos/{ORG}/statuses/{head}", dict(
             context=CONTEXT, state="pending", description=f"Recheck required on PR #{n}",
             target_url=f"https://github.com/{ORG}/pull/{n}/files"))
@@ -231,7 +268,7 @@ def main():
             and repo["parent"]["id"] == FORK and repo["parent"]["full_name"] == PERSONAL,
             "仓库关系已变化")
     failed = False
-    pulls = page("/pulls?state=open&base=main")
+    pulls = list(pages("/pulls?state=open&base=main"))
     for pr in pulls:
         if not eligible(pr):
             continue

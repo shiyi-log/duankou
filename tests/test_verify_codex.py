@@ -156,6 +156,13 @@ class VerifyCodexTests(unittest.TestCase):
         self.statuses[0]["created_at"] = self.report["updated_at"]
         self.assertEqual(review.reconcile(7), "unchanged")
         self.report["updated_at"] = "2026-12-18T15:00:00Z"
+        self.assertEqual(review.reconcile(7), "unchanged")
+        self.report["body"] = self.node["body"] = summary(CLEAN, CLEAN)
+        self.assertEqual(review.reconcile(7), "unchanged")
+        when = "2026-12-18T14:59:50.133700Z"
+        row = (f'| 📝 **Code Review** | ✅ **Completed** <relative-time datetime="{when}">{when}'
+               f'</relative-time> | `{C.head[:7]}` | Manual request |')
+        self.report["body"] = self.node["body"] = summary() + "\n" + row
         self.assertEqual(review.reconcile(7), "success")
 
     def test_error_or_shared_head_withdraws_old_success(self):
@@ -165,6 +172,46 @@ class VerifyCodexTests(unittest.TestCase):
             with patch.dict(self.data, {path: data}):
                 self.assertEqual(review.main(), 1)
                 self.assertEqual(self.statuses[0]["state"], "pending")
+
+    def test_trusted_failures_cannot_be_overwritten(self):
+        for writer in (WRITER, OWNER):
+            for candidate in (C, review.Candidate(8, C.base, C.head, "a" * 40)):
+                self.statuses[:] = [dict(candidate.status("failure"), creator=writer)]
+                for count in (0, 1):
+                    self.data["/issues/7/comments?per_page=100"] = [self.report] * count
+                    self.assertIn(review.reconcile(7), ("blocked", "local"))
+        self.assertFalse(self.writes)
+
+    def test_security_flag_must_be_boolean(self):
+        for flag in (0, "true", None):
+            self.assertEqual(review.verdict(summary(CLEAN, dict(CLEAN, has_unresolved_findings=flag)),
+                                            C.head), "pending")
+        malformed = dict(CLEAN)
+        del malformed["has_unresolved_findings"]
+        self.assertEqual(review.verdict(summary(CLEAN, malformed), C.head), "pending")
+        self.assertEqual(review.verdict(summary(CLEAN, CLEAN), C.head), "success")
+
+    def test_stale_run_never_withdraws_new_success(self):
+        self.statuses.append(dict(C.status("success"), creator=WRITER))
+        with patch.dict(os.environ, GITHUB_SHA="e" * 40):
+            self.assertEqual(review.main(), 1)
+        self.assertFalse(self.writes)
+
+    def test_paginate_open_prs_and_statuses_before_withdrawal(self):
+        route = "/pulls?state=open&base=main&per_page=100"
+        self.data[route] = [dict(self.pr, draft=True, head=dict(self.pr["head"], sha="f" * 40))] * 100
+        self.data[route + "&page=2"] = [self.pr]
+        self.statuses[:] = [dict(context="other")] * 100
+        self.data[f"/commits/{C.head}/statuses?per_page=100&page=2"] = [dict(C.status("success"), creator=WRITER)]
+        self.data["/issues/7/comments?per_page=100"] = [self.report] * 100
+        self.assertEqual(review.main(), 1)
+        self.assertEqual(self.writes[-1]["state"], "pending")
+
+    def test_evidence_changed_after_write(self):
+        valid = ("success", (1, "date", "summary"))
+        with patch.object(review, "receipt", side_effect=[valid, valid, ("failure", None)]):
+            self.assertEqual(review.main(), 1)
+        self.assertEqual([s["state"] for s in self.writes], ["success", "pending"])
 
     def test_no_write_when_inputs_change(self):
         for name, responses in [("candidate", [C, review.Candidate(7, C.base, C.head, "e" * 40)]),
