@@ -435,18 +435,18 @@ def revoke(key, current, last, desired):
 
 
 def retire_replacement(pr):
-    # 新提交只撤回确认不匹配的旧记录，保留并发写入的匹配结论和已有失败。
+    # 新提交没有记录时也须记住首次观测。归属未确认前只写中立待审。
     n, head, base = pr["number"], pr["head"]["sha"], pr["base"]["sha"]
     require(re.fullmatch("[0-9a-f]{40}", head), "无效提交")
     key = Candidate(n, base, head, "")
     last = latest(key)
     old = previous_candidate(head, base, last)
-    if not old:
+    if not old and (last is not None or not eligible(pr)):
         return
     current = read(f"/pulls/{n}")
     require(current["number"] == n and current["head"]["sha"] == head, "新提交再次变化")
     desired = shared_pending(head)
-    if eligible(current) and old.number == n and old.base == base == current["base"]["sha"]:
+    if old and eligible(current) and old.number == n and old.base == base == current["base"]["sha"]:
         confirmed = listed_candidate(current)
         if old == confirmed and current.get("mergeable") is True:
             return

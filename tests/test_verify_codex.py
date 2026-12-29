@@ -1179,10 +1179,42 @@ class VerifyCodexTests(unittest.TestCase):
                 self.check_move(path, "success", new, "pending", [], missing=True)
                 self.check_move(path, "success", new, "success", [new.status("pending")], missing=True)
 
-    def test_source_moved_since_listing(self):
-        self.data["/pulls?state=open&base=main&per_page=100"] = [
-            dict(self.pr, head=dict(self.pr["head"], sha="e" * 40))]
-        self.assertEqual(review.main(), 1)
+    def test_first_replacement_rejects_late_summary_after_candidate_switch(self):
+        for draft in (False, True):
+            for findings in (False, True):
+                with self.subTest(draft=draft, findings=findings):
+                    self.pr["merge_commit_sha"] = C.merge
+                    self.statuses.clear()
+                    self.writes.clear()
+                    stale = dict(self.pr, draft=draft, head=dict(self.pr["head"], sha="e" * 40))
+                    with patch.dict(self.data, {"/pulls?state=open&base=main&per_page=100": [stale],
+                                                f"/commits/{'e' * 40}/statuses?per_page=100": []}):
+                        self.assertEqual(review.main(), int(not draft))
+                        self.assertEqual(review.main(), int(not draft))
+                    new = self.switch_candidate()
+                    self.completed(dict(CLEAN, has_any_findings=findings), when="2026-12-18T13:00:00Z")
+                    self.assertEqual(review.main(), 0)
+                    self.assertEqual(self.writes, [review.shared_pending(C.head), new.status("pending", renew=True)])
+                    self.statuses[0]["created_at"] = "2026-12-18T14:00:00Z"
+                    self.assertEqual(review.reconcile(7, C.head), "unchanged")
+                    self.completed()
+                    self.assertEqual(review.reconcile(7, C.head), "success")
+
+    def test_replacement_keeps_first_observation_if_old_status_unavailable(self):
+        stale = dict(self.pr, head=dict(self.pr["head"], sha="e" * 40))
+        with patch.dict(self.data, {"/pulls?state=open&base=main&per_page=100": [stale]}):
+            self.assertEqual(review.main(), 1)
+        self.assertEqual(self.writes, [review.shared_pending(C.head)])
+        self.assertEqual(review.reconcile(7, C.head), "pending")
+        self.assertEqual(self.writes[-1], C.status("pending", renew=True))
+
+    def test_first_replacement_does_not_register_an_ineligible_source(self):
+        stale = dict(self.pr, draft=True, head=dict(self.pr["head"], sha="e" * 40))
+        with patch.dict(self.data, {"/pulls?state=open&base=main&per_page=100": [stale],
+                                    f"/commits/{'e' * 40}/statuses?per_page=100": []}):
+            for change in (dict(draft=True), dict(user=dict(OWNER, id=4))):
+                with patch.dict(self.pr, change):
+                    self.assertEqual(review.main(), 0)
         self.assertFalse(self.writes)
 
     def test_complete_security_review_requires_full_commit(self):
