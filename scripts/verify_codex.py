@@ -15,6 +15,19 @@ BOT, APP, ACTIONS = 199175422, 1144995, 41898282
 CONNECTOR = "chatgpt-codex-connector"
 CONTEXT = "Independent Codex Review"
 HEADER = "<!-- codex-pull-request-review-summary -->"
+PRIOR = """query($number:Int!, $commits:String, $pushes:String){
+ repository(owner:"shiyi-work",name:"duankou"){
+  pullRequest(number:$number){
+   headRefOid baseRefOid
+   commits(first:100,after:$commits){pageInfo{hasNextPage endCursor}
+    nodes{commit{... prior}}}
+   pushes:timelineItems(first:100,after:$pushes,itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]){
+    pageInfo{hasNextPage endCursor}
+    nodes{... on HeadRefForcePushedEvent{beforeCommit{... prior}}}}
+  }
+ }
+}
+fragment prior on Commit {oid status{contexts{context state}}}"""
 PR_FIELDS = """
   repository(owner:"shiyi-work", name:"duankou") {
     pullRequest(number:$number) {
@@ -250,7 +263,9 @@ def receipt(c):
 
 
 def history(c):
-    return (s for s in pages(f"/commits/{c.head}/statuses") if s["context"] == CONTEXT)
+    for s in pages(f"/commits/{c.head}/statuses"):
+        if s["context"].lower() == CONTEXT.lower():
+            yield dict(s, context=CONTEXT)
 
 
 def latest(c):
@@ -596,6 +611,48 @@ def withdraw(pr, observed=None, *, hint=None, switched=False, shared=False, unco
     write_status(key, status, last)
 
 
+def retire_previous(pr):
+    # 两轮之间的快进和强制更新。GraphQL 仅筛选线索，撤销前重读可信的完整绑定。
+    n, base = pr["number"], pr["base"]["sha"]
+    cursors = {"commits": None, "pushes": None}
+    checked = set()
+    for _ in range(1000):
+        data = call("graphql", {"query": PRIOR, "variables": dict(cursors, number=n)})
+        require(not data.get("errors"), "无法查询旧提交")
+        snapshot = data["data"]["repository"]["pullRequest"]
+        require(snapshot["baseRefOid"] == base, "主线已变")
+        for field, cursor in list(cursors.items()):
+            page = snapshot[field]
+            for node in page["nodes"]:
+                commit = node["commit" if field == "commits" else "beforeCommit"]
+                if not commit or not commit["status"]:
+                    continue
+                head = commit["oid"]
+                if head == snapshot["headRefOid"] or head in checked:
+                    continue
+                checked.add(head)
+                if not any(s["context"].lower() == CONTEXT.lower() and s["state"] == "SUCCESS"
+                           for s in commit["status"]["contexts"]):
+                    continue
+                require(re.fullmatch("[a-f0-9]{40}", head), "无效历史提交")
+                key = Candidate(n, base, head, "")
+                last = latest(key)
+                old = previous_candidate(head, base, last)
+                if old and old.number == n and last["state"] == "success":
+                    current, _ = revocation_view(pr)
+                    require(current["head"]["sha"] == snapshot["headRefOid"], "撤销期间源提交已变")
+                    revoke(key, current, last, shared_pending(head))
+            info = page["pageInfo"]
+            if info["hasNextPage"]:
+                require(info["endCursor"] and info["endCursor"] != cursor, "旧提交分页异常")
+                cursors[field] = info["endCursor"]
+            else:
+                del cursors[field]
+        if not cursors:
+            return
+    raise ValueError("旧提交过多")
+
+
 def withdraw_after_list_error():
     # Issues 接口也列出开放 PR。此路径仅撤销放行，绝不核发成功。
     for item in pages("/issues?state=open"):
@@ -635,6 +692,16 @@ def main():
         return 1
     for pr in pulls:
         n = pr["number"]
+        try:
+            retire_previous(pr)
+        except Exception as error:
+            failed = True
+            print(f"PR #{n} 无法确认旧提交 ({type(error).__name__})", file=sys.stderr)
+            try:
+                withdraw(pr, shared=True)
+            except Exception:
+                print(f"PR #{n} 请人工复核现有状态", file=sys.stderr)
+            continue
         if not eligible(pr):
             try:
                 retire(pr)

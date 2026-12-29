@@ -52,6 +52,8 @@ class VerifyCodexTests(unittest.TestCase):
         self.timeline = dict(headRefOid=C.head, baseRefOid=C.base, isDraft=False, state="OPEN",
                              timelineItems=dict(nodes=[]), lastForce=dict(nodes=[]))
         self.writes, self.statuses = [], []
+        empty = dict(pageInfo=dict(hasNextPage=False), nodes=[])
+        self.past = dict(baseRefOid=C.base, headRefOid=C.head, commits=empty, pushes=empty)
         self.delta = dict(status="ahead", merge_base_commit=dict(sha=C.base))
         self.merge = dict(sha=C.merge, parents=[dict(sha=C.base), dict(sha=C.head)], tree=dict(sha="d" * 40))
         self.data = {
@@ -70,6 +72,8 @@ class VerifyCodexTests(unittest.TestCase):
 
     def github(self, route, payload=None):
         if route == "graphql":
+            if "beforeCommit" in payload["query"]:
+                return {"data": {"repository": {"pullRequest": self.past}}}
             report = "id" in payload["variables"]
             self.assertEqual(payload["variables"], {"id": "summary", "number": 7} if report else {"number": 7})
             self.assertIn("lastForce:", payload["query"])
@@ -527,6 +531,46 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertEqual(self.writes, [review.shared_pending(C.head)])
         self.assertEqual(review.reconcile(7, C.head), "pending")
         self.assertEqual(self.writes[-1], C.status("pending", renew=True))
+
+    def test_context_case_cannot_hide_failures_or_renewals(self):
+        for creator in (WRITER, OWNER):
+            self.statuses[:] = [dict(C.status("failure"), creator=creator, context=review.CONTEXT.lower())]
+            self.assertIn(review.reconcile(7, C.head), ("blocked", "local"))
+        self.statuses[:] = [dict(C.status("pending", renew=True), creator=WRITER,
+                                 context=review.CONTEXT.upper(), created_at="2026-12-18T16:00:00Z")]
+        self.completed()
+        self.assertEqual(review.reconcile(7, C.head), "unchanged")
+        self.assertFalse(self.writes)
+
+    def test_prior_head_between_scans_is_retired_only_for_its_own_pr(self):
+        former = "e" * 40
+        old = dict(oid=former, status=dict(contexts=[dict(context=review.CONTEXT.lower(), state="SUCCESS")]))
+        for field, node in (("commits", dict(commit=old)), ("pushes", dict(beforeCommit=old))):
+            for number, state in ((7, "success"), (8, "success"), (7, "failure")):
+                with self.subTest(field=field, number=number, state=state):
+                    binding = review.Candidate(number, C.base, former, "f" * 40)
+                    records = [dict(binding.status(state), creator=WRITER)]
+                    writes = []
+
+                    def api(route, payload=None):
+                        if route == "graphql" and "beforeCommit" in payload["query"]:
+                            cursor = payload["variables"].get(field)
+                            if not cursor:
+                                page = dict(nodes=[], pageInfo=dict(hasNextPage=True, endCursor="more"))
+                                return {"data": {"repository": {"pullRequest": {**self.past, field: page}}}}
+                            self.assertEqual(cursor, "more")
+                        if route.endswith("/statuses/" + former):
+                            writes.append(payload)
+                            records.insert(0, dict(payload, id=88, creator=WRITER))
+                            return records[0]
+                        return self.github(route, payload)
+
+                    with patch.dict(self.past, {field: dict(nodes=[node], pageInfo=dict(hasNextPage=False))}), patch.dict(
+                            self.data, {f"/commits/{former}/statuses?per_page=100": records}), patch.object(
+                            review, "call", side_effect=api):
+                        self.assertEqual(review.main(), 0)
+                        self.assertEqual(review.main(), 0)
+                    self.assertEqual(writes, [review.shared_pending(former)] if number == 7 and state == "success" else [])
 
     def test_shared_head_does_not_overwrite_failure(self):
         self.share_head()
