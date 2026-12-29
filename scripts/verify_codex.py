@@ -25,7 +25,7 @@ QUERY = """query($id:ID!, $number:Int!) {
   }
   repository(owner:"shiyi-work", name:"duankou") {
     pullRequest(number:$number) {
-      headRefOid baseRefOid
+      headRefOid baseRefOid isDraft state potentialMergeCommit { oid }
       timelineItems(last:1, itemTypes:[
         HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_DELETED_EVENT, HEAD_REF_RESTORED_EVENT,
         BASE_REF_FORCE_PUSHED_EVENT, BASE_REF_CHANGED_EVENT, REOPENED_EVENT,
@@ -207,7 +207,9 @@ def receipt(c):
     result = call("graphql", {"query": QUERY, "variables": {"id": report["node_id"], "number": c.number}})
     require(not result.get("errors"), "无法核对摘要")
     pr = result["data"]["repository"]["pullRequest"]
-    if (pr["headRefOid"], pr["baseRefOid"]) != (c.head, c.base):
+    if ((pr["headRefOid"], pr["baseRefOid"]) != (c.head, c.base)
+            or pr["isDraft"] is not False or pr["state"] != "OPEN"
+            or (pr["potentialMergeCommit"] or {}).get("oid") != c.merge):
         raise CandidateChanged("摘要对应的 PR 已变")
     # 源分支退回同一提交时，其状态历史看不到中间提交。用 PR 时间线补足时效证据。
     events = pr["timelineItems"]["nodes"]
@@ -380,9 +382,10 @@ def reconcile(n, expected_head, *, observed=None):
     unchanged = prior and actions(prior) and all(prior.get(k) == v for k, v in desired.items())
     # 沿用成功和写入成功都能放行 PR，必须执行相同的二次核验。
     if not unchanged or state == "success":
-        require(receipt(c) == result and list(history(c)) == records, "复核时状态已变")
         require_unique(unique_head(c))
         confirm_candidate(c)
+        # 先完成所有权和主线查询，最后再读取状态历史与摘要，缩短使用旧结论的窗口。
+        require(list(history(c)) == records and receipt(c) == result, "复核时状态已变")
     if unchanged:
         return "unchanged"
     write_status(c, desired, prior, records)
@@ -502,7 +505,7 @@ def withdraw_after_list_error():
             require(pr["number"] == n, "PR 编号不符")
             if pr["state"] == "open" and pr["base"]["ref"] == "main":
                 if eligible(pr):
-                    withdraw(pr, shared=True)
+                    withdraw(pr, hint=listed_candidate(pr), shared=True)
                 else:
                     retire(pr)
         except Exception as error:

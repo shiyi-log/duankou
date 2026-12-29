@@ -49,7 +49,8 @@ class VerifyCodexTests(unittest.TestCase):
                            performed_via_github_app=dict(id=1144995, slug="chatgpt-codex-connector"))
         self.node = dict(body=self.report["body"], isMinimized=False, lastEditedAt=self.report["updated_at"],
                          author=dict(databaseId=199175422), editor=dict(databaseId=199175422))
-        self.timeline = dict(headRefOid=C.head, baseRefOid=C.base, timelineItems=dict(nodes=[]))
+        self.timeline = dict(headRefOid=C.head, baseRefOid=C.base, isDraft=False, state="OPEN",
+                             timelineItems=dict(nodes=[]))
         self.writes, self.statuses = [], []
         self.delta = dict(status="ahead", merge_base_commit=dict(sha=C.base))
         self.merge = dict(sha=C.merge, parents=[dict(sha=C.base), dict(sha=C.head)], tree=dict(sha="d" * 40))
@@ -70,8 +71,9 @@ class VerifyCodexTests(unittest.TestCase):
     def github(self, route, payload=None):
         if route == "graphql":
             self.assertEqual(payload["variables"], {"id": "summary", "number": 7})
-            return {"data": {"node": copy.deepcopy(self.node),
-                             "repository": {"pullRequest": copy.deepcopy(self.timeline)}}}
+            pr = dict(potentialMergeCommit=dict(oid=self.pr.get("merge_commit_sha")))
+            pr.update(copy.deepcopy(self.timeline))
+            return {"data": {"node": copy.deepcopy(self.node), "repository": {"pullRequest": pr}}}
         path = route.removeprefix("repos/shiyi-work/duankou")
         if payload is None:
             return copy.deepcopy(self.data[path])
@@ -940,6 +942,8 @@ class VerifyCodexTests(unittest.TestCase):
 
     def test_timeline_must_be_complete_and_bound_to_current_pr(self):
         for change in (dict(headRefOid="f" * 40), dict(baseRefOid="f" * 40), dict(timelineItems=None),
+                       dict(isDraft=True), dict(state="CLOSED"), dict(potentialMergeCommit=None),
+                       dict(potentialMergeCommit=dict(oid="f" * 40)),
                        dict(timelineItems=dict(nodes=None)), dict(timelineItems=dict(nodes=[None])),
                        dict(timelineItems=dict(nodes=[dict(createdAt="bad")]))):
             with self.subTest(change=change), patch.dict(self.timeline, change):
@@ -986,6 +990,40 @@ class VerifyCodexTests(unittest.TestCase):
                     self.assertEqual(review.main(), 1)
                     self.assertEqual(review.main(), 1)
                 self.assertEqual(self.writes, [] if prior == "failure" else [review.shared_pending(C.head)])
+
+    def test_unchanged_success_detects_deletion_during_ownership_check(self):
+        self.statuses.append(dict(C.status("success"), creator=WRITER))
+
+        def delete(c, prior=None):
+            self.data["/issues/7/comments?per_page=100"] = []
+            return True
+
+        with patch.object(review, "unique_head", side_effect=delete):
+            self.assertEqual(review.main(), 1)
+        self.assertEqual(self.writes, [C.status("pending")])
+
+    def test_issue_fallback_keeps_first_observation_if_source_moves(self):
+        read = review.read
+        moved = dict(self.pr, head=dict(self.pr["head"], sha="e" * 40))
+        details = 0
+
+        def timeout(path):
+            nonlocal details
+            if path == "/pulls?state=open&base=main&per_page=100":
+                raise TimeoutError
+            if path == "/issues?state=open&per_page=100":
+                return [dict(number=7, pull_request=dict(url="unused"))]
+            if path == "/pulls/7":
+                details += 1
+                return self.pr if details == 1 else moved
+            return read(path)
+
+        with patch.object(review, "read", side_effect=timeout):
+            self.assertEqual(review.main(), 1)
+        self.assertEqual(self.writes, [review.shared_pending(C.head)])
+        self.switch_candidate()
+        self.assertEqual(review.reconcile(7, C.head), "pending")
+        self.assertEqual(self.writes[-1], review.candidate(7).status("pending", renew=True))
 
     def test_source_moved_since_listing(self):
         self.data["/pulls?state=open&base=main&per_page=100"] = [
