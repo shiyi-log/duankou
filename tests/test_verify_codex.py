@@ -192,23 +192,137 @@ class VerifyCodexTests(unittest.TestCase):
                     self.assertIn(review.reconcile(7, C.head), ("blocked", "local"))
         self.assertFalse(self.writes)
 
-    def completed(self, code=CLEAN):
-        when = "2026-12-18T15:11:04.122000Z"
+    def completed(self, code=CLEAN, when="2026-12-18T15:11:04.122000Z"):
         self.report["body"] = self.node["body"] = summary(code) + (
             f'\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime="{when}">{when}'
             f'</relative-time> | `{C.head[:7]}` | PR opened |')
+
+    def switch_candidate(self):
+        new = review.Candidate(7, C.base, C.head, "f" * 40)
+        self.pr["merge_commit_sha"] = new.merge
+        self.data[f"/git/commits/{new.merge}"] = dict(self.merge, sha=new.merge)
+        return new
 
     def test_first_wait_records_candidate_before_a_late_summary(self):
         with patch.dict(self.data, {"/issues/7/comments?per_page=100": []}):
             self.assertEqual(review.reconcile(7, C.head), "pending")
             self.assertEqual(self.writes, [C.status("pending")])
-        new = review.Candidate(7, C.base, C.head, "f" * 40)
-        with patch.object(review, "candidate", return_value=new), patch.object(review, "verify_tree"):
-            self.assertEqual(review.reconcile(7, C.head), "pending")
-            self.assertEqual(self.writes[-1], new.status("pending", renew=True))
-            self.statuses[0]["created_at"] = "2026-12-18T15:12:00Z"
-            self.completed()
+        new = self.switch_candidate()
+        self.assertEqual(review.reconcile(7, C.head), "pending")
+        self.assertEqual(self.writes[-1], new.status("pending", renew=True))
+        self.statuses[0]["created_at"] = "2026-12-18T15:12:00Z"
+        self.completed()
+        self.assertEqual(review.reconcile(7, C.head), "unchanged")
+
+    def test_renewal_survives_success_withdrawal_and_replayed_findings(self):
+        self.statuses.append(dict(C.status("success"), creator=WRITER))
+        new = self.switch_candidate()
+        self.completed(when="2026-12-18T13:00:00Z")
+        self.assertEqual(review.reconcile(7, C.head), "pending")
+        self.statuses[0]["created_at"] = "2026-12-18T14:00:00Z"
+        self.completed()
+        self.assertEqual(review.reconcile(7, C.head), "success")
+        self.completed(when="2026-12-18T13:00:00Z")
+        self.assertEqual(review.reconcile(7, C.head), "pending")
+        self.assertEqual(self.writes[-1], new.status("pending"))
+        self.statuses[0]["created_at"] = "2026-12-18T16:00:00Z"
+        self.assertEqual(review.reconcile(7, C.head), "unchanged")
+        self.completed(dict(CLEAN, has_any_findings=True), when="2026-12-18T13:00:00Z")
+        self.assertEqual(review.reconcile(7, C.head), "unchanged")
+        self.completed()
+        self.assertEqual(review.reconcile(7, C.head), "success")
+        with patch.object(review, "receipt", side_effect=TimeoutError):
+            self.assertEqual(review.main(), 1)
+        self.assertEqual(self.writes[-1], new.status("pending"))
+        self.completed(when="2026-12-18T13:00:00Z")
+        self.assertEqual(review.reconcile(7, C.head), "unchanged")
+        self.completed(dict(CLEAN, has_any_findings=True))
+        self.assertEqual(review.reconcile(7, C.head), "failure")
+        self.assertEqual(review.reconcile(7, C.head), "blocked")
+
+    def test_latest_trusted_renewal_across_pages(self):
+        other = review.Candidate(8, C.base, C.head, C.merge)
+        marker = dict(C.status("pending", renew=True), creator=WRITER, created_at="2026-12-18T14:00:00Z")
+        self.statuses[:] = [dict(C.status("pending"), creator=WRITER),
+                            dict(marker, creator=OWNER, created_at="2026-12-18T17:00:00Z"),
+                            dict(marker, **other.status("pending", renew=True), created_at="2026-12-18T17:00:00Z")]
+        self.statuses.extend([dict(context="other")] * 97)
+        self.data[f"/commits/{C.head}/statuses?per_page=100&page=2"] = [
+            marker, dict(marker, created_at="2026-12-18T11:00:00Z")]
+        for when in ("bad", "2026-12-18T13:00:00Z", "2026-12-18T14:00:00.999000Z"):
+            self.completed(when=when)
             self.assertEqual(review.reconcile(7, C.head), "unchanged")
+        self.completed()
+        with patch.dict(marker, created_at=None):
+            self.assertEqual(review.reconcile(7, C.head), "unchanged")
+        self.assertEqual(review.reconcile(7, C.head), "success")
+
+    def test_first_error_records_candidate_and_rejects_late_summary_after_switch(self):
+        with patch.dict(self.data, {"/issues/7/comments?per_page=100": None}):
+            self.assertEqual(review.main(), 1)
+            self.assertEqual(review.main(), 1)
+        self.assertEqual(self.writes, [C.status("pending")])
+        new = self.switch_candidate()
+        self.completed(when="2026-12-18T13:00:00Z")
+        self.assertEqual(review.main(), 0)
+        self.assertEqual(self.writes[-1], new.status("pending", renew=True))
+        self.statuses[0]["created_at"] = "2026-12-18T14:00:00Z"
+        self.assertEqual(review.reconcile(7, C.head), "unchanged")
+        self.completed()
+        self.assertEqual(review.reconcile(7, C.head), "success")
+
+    def test_first_tree_timeout_recovers_on_same_candidate(self):
+        with patch.object(review, "verify_tree", side_effect=TimeoutError):
+            self.assertEqual(review.main(), 1)
+        self.assertEqual(self.writes, [C.status("pending")])
+        self.assertEqual(review.reconcile(7, C.head), "success")
+
+    def test_candidate_changes_during_first_error(self):
+        def timeout(c):
+            self.switch_candidate()
+            raise TimeoutError
+
+        with patch.object(review, "receipt", side_effect=timeout):
+            self.assertEqual(review.main(), 1)
+        self.assertEqual(self.writes, [review.candidate(7).status("pending", renew=True)])
+        self.statuses[0]["created_at"] = "2026-12-18T16:00:00Z"
+        self.completed()
+        self.assertEqual(review.reconcile(7, C.head), "unchanged")
+
+    def test_first_unknown_candidate_requires_review_after_recovery(self):
+        with patch.dict(self.pr, mergeable=None, merge_commit_sha=None):
+            self.assertEqual(review.main(), 1)
+        self.assertEqual([s["state"] for s in self.writes], ["pending"])
+        self.assertEqual(review.reconcile(7, C.head), "pending")
+        self.assertEqual(self.writes[-1], C.status("pending", renew=True))
+
+    def test_candidate_lost_during_error_cannot_revive_earlier_success(self):
+        self.statuses.append(dict(C.status("success"), creator=WRITER))
+        self.switch_candidate()
+
+        def timeout(c):
+            self.pr.update(mergeable=None, merge_commit_sha=None)
+            raise TimeoutError
+
+        with patch.object(review, "verify_tree", side_effect=timeout):
+            self.assertEqual(review.main(), 1)
+        self.pr.update(mergeable=True, merge_commit_sha=C.merge)
+        self.assertEqual(review.reconcile(7, C.head), "pending")
+        self.assertEqual(self.writes[-1], C.status("pending", renew=True))
+
+    def test_first_error_on_shared_head_does_not_bind_either_pr(self):
+        self.data["/pulls?state=open&base=main&per_page=100"].append(dict(self.pr, number=8))
+        self.data["/pulls/8"] = dict(self.pr, number=8)
+        self.assertEqual(review.main(), 1)
+        self.assertFalse(self.writes)
+
+    def test_first_error_never_overwrites_concurrent_status_or_stale_run(self):
+        with patch.dict(os.environ, GITHUB_SHA="e" * 40):
+            self.assertEqual(review.main(), 1)
+        with patch.object(review, "verify_tree", side_effect=TimeoutError), patch.object(
+                review, "latest", side_effect=[None, dict(C.status("failure"), creator=OWNER)]):
+            self.assertEqual(review.main(), 1)
+        self.assertFalse(self.writes)
 
     def test_old_actions_failure_requires_fresh_review_not_permanent_block(self):
         old = review.Candidate(8, C.base, C.head, "a" * 40)

@@ -218,8 +218,9 @@ def fresh_code_review(c, evidence, pending):
     try:
         finished = datetime.fromisoformat(match[1].replace("Z", "+00:00"))
         since = datetime.fromisoformat(pending["created_at"].replace("Z", "+00:00"))
-        return finished >= since + timedelta(seconds=1)
-    except (TypeError, KeyError, ValueError):
+        return (finished.tzinfo is not None and since.tzinfo is not None
+                and finished >= since + timedelta(seconds=1))
+    except (TypeError, KeyError, ValueError, AttributeError, OverflowError):
         return False
 
 
@@ -227,9 +228,9 @@ def unique_head(c):
     return [p["number"] for p in pages("/pulls?state=open&base=main") if p["head"]["sha"] == c.head] == [c.number]
 
 
-def reconcile(n, expected_head):
-    c = candidate(n)
-    require(c.head == expected_head, "PR 列表与候选不一致")
+def reconcile(n, expected_head, *, observed=None):
+    c = observed if observed is not None else candidate(n)
+    require(c.number == n and c.head == expected_head, "PR 列表与候选不一致")
     # 同一 head 可回到早先的候选，最新一条状态不能代表其阻断历史。
     records = list(history(c))
     prior = records[0] if records else None
@@ -239,17 +240,17 @@ def reconcile(n, expected_head):
     if blocked and prior["state"] == "failure":
         return "local" if local else "blocked"
     verify_tree(c)
-    same = matches(c, prior)
-    renew = bool(prior and (not same or needs_new_review(c, prior)))
+    # 状态按新到旧排列。成功或普通待定不能抹去上次切换候选时的重审门槛。
+    marker = next((s for s in records if needs_new_review(c, s)), None)
+    changed = prior is not None and not matches(c, prior)
     result = receipt(c)
     state, evidence = result
     if blocked:
         state = "failure"
-    elif renew and state in ("success", "failure"):
-        # 切换候选时先标记待重审，旧的通过和失败都不能作为新候选的结论。
-        if not same or not fresh_code_review(c, evidence, prior):
-            state = "pending"
-    # 首次等待也要记录候选，避免摘要到达前基线变化却无法识别。
+    elif changed or (marker and state in ("success", "failure") and not fresh_code_review(c, evidence, marker)):
+        state = "pending"
+    # 轮询期间沿用已有标记，撤销成功时只写普通待定，避免重置时间。
+    renew = changed or (marker is not None and marker is prior)
     desired = c.status(state, renew=renew and state == "pending")
     if prior and actions(prior) and all(prior.get(k) == v for k, v in desired.items()):
         return "unchanged"
@@ -275,24 +276,36 @@ def suspended(n, head, base, last):
                 target_url=f"https://github.com/{ORG}/pull/{n}/files")
 
 
-def withdraw(pr):
-    # 不能确认完整性时只撤销成功，不把网络故障记录为代码缺陷。
+def withdraw(pr, observed=None):
+    # 核验异常也要记录首次候选，不能将网络故障写成代码缺陷。
     n, head = pr["number"], pr["head"]["sha"]
     require(type(n) is int and n > 0 and re.fullmatch("[0-9a-f]{40}", head), "无效提交")
     current = read(f"/pulls/{n}")
-    require(eligible(current) and current["head"]["sha"] == head, "PR 已变")
-    last = latest(Candidate(n, "", head, ""))
-    if last and last["state"] == "success":
-        require(read("/git/ref/heads/main")["object"]["sha"] == os.environ["GITHUB_SHA"]
-                == current["base"]["sha"], "过期任务不可撤销结论")
-        merge = current.get("merge_commit_sha")
-        if current.get("mergeable") is True and re.fullmatch("[0-9a-f]{40}", merge or ""):
-            c = Candidate(n, current["base"]["sha"], head, merge)
-            status = c.status("pending", renew=not matches(c, last))
-        else:
-            status = suspended(n, head, current["base"]["sha"], last)
-        require(latest(Candidate(n, "", head, "")) == last, "撤销前状态已变")
-        call(f"repos/{ORG}/statuses/{head}", status)
+    require(current["number"] == n and eligible(current) and current["head"]["sha"] == head, "PR 已变")
+    base = current["base"]["sha"]
+    key = Candidate(n, base, head, "")
+    last = latest(key)
+    if last and last["state"] not in ("success", "pending"):
+        return
+    if last is None:
+        require(unique_head(key), "无法确认首次候选归属")
+    merge = current.get("merge_commit_sha")
+    if current.get("mergeable") is True and re.fullmatch("[0-9a-f]{40}", merge or ""):
+        c = Candidate(n, base, head, merge)
+        # 首次扫描比较两次观测。已有记录时也不能忽略异常期间发生的切换。
+        same = (observed == c if not last else matches(c, last) and observed in (None, c))
+        if last and last["state"] == "pending" and (same or observed is None):
+            return
+        status = c.status("pending", renew=not same)
+    else:
+        # 见过不同候选时，即使旧候选稍后恢复，也不能复用切换前的结论。
+        changed = observed is not None and not matches(observed, last)
+        if last and last["state"] == "pending" and not changed:
+            return
+        status = suspended(n, head, base, {} if changed or not last else last)
+    require(read("/git/ref/heads/main")["object"]["sha"] == os.environ["GITHUB_SHA"] == base
+            and latest(key) == last, "回写前基线或状态已变")
+    call(f"repos/{ORG}/statuses/{head}", status)
 
 
 def main():
@@ -312,15 +325,17 @@ def main():
         if not eligible(pr):
             continue
         n = pr["number"]
+        observed = None
         try:
             require(sum(p["head"]["sha"] == pr["head"]["sha"] for p in pulls) == 1,
                     "多个 PR 共用源 SHA")
-            outcome = reconcile(n, pr["head"]["sha"])
+            observed = candidate(n)
+            outcome = reconcile(n, pr["head"]["sha"], observed=observed)
             print(f"PR #{n} {outcome}")
         except Exception as error:
             failed = True
             try:
-                withdraw(pr)
+                withdraw(pr, observed)
             except Exception:
                 print(f"PR #{n} 请人工复核现有状态", file=sys.stderr)
             print(f"PR #{n} 无法核验 ({type(error).__name__})", file=sys.stderr)
