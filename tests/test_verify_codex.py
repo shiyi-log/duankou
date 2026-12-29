@@ -849,6 +849,26 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertEqual(self.writes[-1], C.status("pending", renew=True))
         self.assertEqual(review.reconcile(7, C.head), "unchanged")
 
+    def test_first_error_then_source_moves_retains_unbound_review_requirement(self):
+        def timeout(c):
+            self.pr["head"]["sha"] = "e" * 40
+            raise TimeoutError
+
+        with patch.object(review, "receipt", side_effect=timeout):
+            self.assertEqual(review.main(), 1)
+        self.assertEqual(self.writes, [review.shared_pending(C.head)])
+        self.pr["head"]["sha"] = C.head
+        new = self.switch_candidate()
+        self.completed(when="2026-12-18T13:00:00Z")
+        self.assertEqual(review.reconcile(7, C.head), "pending")
+        self.assertEqual(self.writes[-1], new.status("pending", renew=True))
+        self.statuses[0]["created_at"] = "2026-12-18T14:00:00Z"
+        for findings in (False, True):
+            self.completed(dict(CLEAN, has_any_findings=findings), when="2026-12-18T13:00:00Z")
+            self.assertEqual(review.reconcile(7, C.head), "unchanged")
+        self.completed()
+        self.assertEqual(review.reconcile(7, C.head), "success")
+
     def test_source_moved_since_listing(self):
         self.data["/pulls?state=open&base=main&per_page=100"] = [
             dict(self.pr, head=dict(self.pr["head"], sha="e" * 40))]

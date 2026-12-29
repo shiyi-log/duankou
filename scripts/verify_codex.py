@@ -386,17 +386,19 @@ def suspended(n, head, base, last):
                 target_url=f"https://github.com/{ORG}/pull/{n}/files")
 
 
-def retire(pr):
-    # GitHub 状态跟随源 SHA。只撤回旧绑定，绝不给不符合条件的 PR 创建新结论。
+def retire(pr, observed=None):
+    # 只撤回可信旧绑定。首次已观察到原候选而无历史时，仅给原 SHA 留下重审要求。
     n, head, base = pr["number"], pr["head"]["sha"], pr["base"]["sha"]
     require(type(n) is int and n > 0 and re.fullmatch("[0-9a-f]{40}", head), "无效提交")
     key = Candidate(n, base, head, "")
     last = latest(key)
     old = previous_candidate(head, base, last)
-    if not old:
+    first = (last is None and observed is not None and observed.number == n
+             and observed.base == base and observed.head == head)
+    if not old and not first:
         return True
     current = read(f"/pulls/{n}")
-    if current["head"]["sha"] != head and old.number != n:
+    if old and current["head"]["sha"] != head and old.number != n:
         return False
     require(current["number"] == n and current["base"]["repo"]["id"] == SOURCE
             and current["base"]["ref"] == "main" and current["base"]["sha"] == base, "PR 基线已变")
@@ -418,7 +420,7 @@ def withdraw(pr, observed=None, *, switched=False, shared=False):
         shared = True
     require(current["number"] == n, "PR 已变")
     if current["head"]["sha"] != head or not eligible(current):
-        retire(pr)
+        retire(pr, observed)
         return
     base = current["base"]["sha"]
     key = listed_candidate(current) or Candidate(n, base, head, "")
