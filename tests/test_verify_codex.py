@@ -50,7 +50,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.node = dict(body=self.report["body"], isMinimized=False, lastEditedAt=self.report["updated_at"],
                          author=dict(databaseId=199175422), editor=dict(databaseId=199175422))
         self.timeline = dict(headRefOid=C.head, baseRefOid=C.base, isDraft=False, state="OPEN",
-                             timelineItems=dict(nodes=[]))
+                             timelineItems=dict(nodes=[]), lastForce=dict(nodes=[]))
         self.writes, self.statuses = [], []
         self.delta = dict(status="ahead", merge_base_commit=dict(sha=C.base))
         self.merge = dict(sha=C.merge, parents=[dict(sha=C.base), dict(sha=C.head)], tree=dict(sha="d" * 40))
@@ -706,7 +706,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertEqual(self.writes[-1], C.status("pending", renew=True))
 
     def test_evidence_changed_after_write(self):
-        valid = ("success", (1, "date", "summary"))
+        valid = review.receipt(C)
         with patch.object(review, "receipt", side_effect=[valid, valid, ("failure", None)]):
             self.assertEqual(review.main(), 1)
         self.assertEqual([s["state"] for s in self.writes], ["success", "pending"])
@@ -932,6 +932,37 @@ class VerifyCodexTests(unittest.TestCase):
         self.completed()
         self.assertEqual(review.reconcile(7, C.head), "success")
 
+    def test_force_away_and_fast_forward_back_needs_review_after_return(self):
+        for target in (None, dict(oid="e" * 40)):
+            for prior in ("success", "pending", None):
+                for finding in (False, True):
+                    with self.subTest(target=target, prior=prior, finding=finding):
+                        self.statuses.clear()
+                        if prior:
+                            self.statuses.append(dict(C.status(prior, renew=prior == "pending"), creator=WRITER,
+                                                      created_at="2026-12-18T13:00:00Z"))
+                        # Rewind at 14:00, old review completes at 14:05, fast-forward back at 14:10.
+                        self.timeline["lastForce"]["nodes"] = [
+                            dict(createdAt="2026-12-18T14:00:00Z", afterCommit=target)]
+                        self.timeline["timelineItems"]["nodes"] = [dict(createdAt="2026-12-18T14:01:00Z")]
+                        self.completed(dict(CLEAN, has_any_findings=finding), when="2026-12-18T14:05:00Z")
+                        self.assertEqual(review.reconcile(7, C.head), "pending")
+                        self.assertEqual(self.writes[-1], C.status("pending", renew=True))
+                        self.statuses[0]["created_at"] = "2026-12-18T14:11:00Z"
+                        self.assertEqual(review.reconcile(7, C.head), "unchanged")
+                        self.completed()
+                        self.assertEqual(review.reconcile(7, C.head), "success")
+                        self.assertEqual(review.reconcile(7, C.head), "unchanged")
+
+    def test_force_to_current_head_has_known_return_time(self):
+        self.timeline["lastForce"]["nodes"] = [
+            dict(createdAt="2026-12-18T14:00:00Z", afterCommit=dict(oid=C.head))]
+        self.completed(when="2026-12-18T13:59:59Z")
+        self.assertEqual(review.reconcile(7, C.head), "pending")
+        self.assertEqual(self.writes[-1], C.status("pending"))
+        self.completed()
+        self.assertEqual(review.reconcile(7, C.head), "success")
+
     def test_timeline_and_candidate_markers_both_apply(self):
         self.statuses.append(dict(C.status("pending", renew=True), creator=WRITER,
                                   created_at="2026-12-18T16:00:00Z"))
@@ -968,6 +999,7 @@ class VerifyCodexTests(unittest.TestCase):
                        dict(isDraft=True), dict(state="CLOSED"), dict(potentialMergeCommit=None),
                        dict(potentialMergeCommit=dict(oid="f" * 40)),
                        dict(timelineItems=dict(nodes=None)), dict(timelineItems=dict(nodes=[None])),
+                       dict(lastForce=dict(nodes=None)), dict(lastForce=dict(nodes=[None])),
                        dict(timelineItems=dict(nodes=[dict(createdAt="bad")]))):
             with self.subTest(change=change), patch.dict(self.timeline, change):
                 self.statuses[:] = [dict(C.status("success"), creator=WRITER)]
@@ -1162,8 +1194,9 @@ class VerifyCodexTests(unittest.TestCase):
             for binding, state, retire_new in ((other, "success", True), (new, "success", False),
                                               (other, "failure", False), (new, "failure", False)):
                 with self.subTest(path=path, pr=binding.number, state=state):
-                    self.check_move(path, "success", binding, state,
-                                    [review.shared_pending(new.head)] if retire_new else [])
+                    expected = [] if state == "failure" else [
+                        review.shared_pending(new.head) if retire_new else new.status("pending")]
+                    self.check_move(path, "success", binding, state, expected)
 
     def test_moved_draft_checks_new_head_without_old_success(self):
         other = review.Candidate(8, C.base, "e" * 40, "f" * 40)
@@ -1178,6 +1211,35 @@ class VerifyCodexTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.check_move(path, "success", new, "pending", [], missing=True)
                 self.check_move(path, "success", new, "success", [new.status("pending")], missing=True)
+
+    def test_returning_source_cannot_hide_an_observed_candidate_switch(self):
+        stale = dict(self.pr, head=dict(self.pr["head"], sha="e" * 40))
+        changed = dict(self.pr, merge_commit_sha="f" * 40)
+        read = review.read
+        for turn in range(1, 5):
+            for prior in ("success", "pending"):
+                with self.subTest(turn=turn, prior=prior):
+                    self.statuses[:] = [dict(C.status(prior, renew=prior == "pending"), creator=WRITER,
+                                           created_at="2026-12-18T12:00:00Z")]
+                    self.writes.clear()
+                    calls = 0
+
+                    def transient(path):
+                        nonlocal calls
+                        if path == "/pulls/7":
+                            calls += 1
+                            if calls == turn:
+                                return changed
+                        return read(path)
+
+                    with patch.dict(self.data, {"/pulls?state=open&base=main&per_page=100": [stale],
+                                                f"/commits/{'e' * 40}/statuses?per_page=100": []}), patch.object(
+                            review, "read", side_effect=transient):
+                        self.assertEqual(review.main(), 1)
+                    self.assertEqual(self.writes, [review.shared_pending(C.head)])
+                    self.completed(when="2026-12-18T13:00:00Z")
+                    self.assertEqual(review.reconcile(7, C.head), "pending")
+                    self.assertEqual(self.writes[-1], C.status("pending", renew=True))
 
     def test_first_replacement_rejects_late_summary_after_candidate_switch(self):
         for draft in (False, True):
@@ -1235,7 +1297,7 @@ class VerifyCodexTests(unittest.TestCase):
 
     def test_no_write_when_inputs_change(self):
         for name, responses in [("candidate", [C, review.Candidate(7, C.base, C.head, "e" * 40)]),
-                                ("receipt", [("success", 1), ("pending", None)]),
+                                ("receipt", [review.receipt(C), ("pending", None)]),
                                 ("history", [[], [dict(C.status("failure"), creator=OWNER)]])]:
             with patch.object(review, name, side_effect=responses), self.assertRaises(ValueError):
                 review.reconcile(7, C.head)

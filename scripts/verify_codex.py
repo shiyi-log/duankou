@@ -26,6 +26,9 @@ QUERY = """query($id:ID!, $number:Int!) {
   repository(owner:"shiyi-work", name:"duankou") {
     pullRequest(number:$number) {
       headRefOid baseRefOid isDraft state potentialMergeCommit { oid }
+      lastForce: timelineItems(last:1, itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]) {
+        nodes { ... on HeadRefForcePushedEvent { createdAt afterCommit { oid } } }
+      }
       timelineItems(last:1, itemTypes:[
         HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_DELETED_EVENT, HEAD_REF_RESTORED_EVENT,
         BASE_REF_FORCE_PUSHED_EVENT, BASE_REF_CHANGED_EVENT, REOPENED_EVENT,
@@ -193,6 +196,15 @@ def verdict(body, head):
         return "pending"
 
 
+@dataclass(frozen=True)
+class Evidence:
+    report_id: int
+    updated_at: str
+    body: str
+    events: list
+    forces: list
+
+
 def receipt(c):
     reports = [item for item in pages(f"/issues/{c.number}/comments")
                if actor(item["user"], BOT, CONNECTOR + "[bot]")
@@ -218,7 +230,8 @@ def receipt(c):
         raise UnclearBinding("摘要与 PR 详情中的候选不一致")
     # 源分支退回同一提交时，其状态历史看不到中间提交。用 PR 时间线补足时效证据。
     events = pr["timelineItems"]["nodes"]
-    require(type(events) is list and len(events) <= 1, "PR 时间线不完整")
+    forces = pr["lastForce"]["nodes"]
+    require(all(type(items) is list and len(items) <= 1 for items in (events, forces)), "PR 时间线不完整")
     node = result["data"]["node"]
     if not node or node["isMinimized"] is not False or node["body"] != report["body"]:
         return "pending", None
@@ -226,8 +239,8 @@ def receipt(c):
     if ((node["author"] or {}).get("databaseId") != BOT
             or (edited and (node["editor"] or {}).get("databaseId") != BOT)):
         return "pending", None
-    evidence = (report["id"], report["updated_at"], report["body"], events)
-    if events and not fresh_code_review(c, evidence, events[0]["createdAt"]):
+    evidence = Evidence(report["id"], report["updated_at"], report["body"], events, forces)
+    if any(not fresh_code_review(c, evidence, event["createdAt"]) for event in events + forces):
         return "pending", evidence
     return verdict(report["body"], c.head), evidence
 
@@ -268,7 +281,7 @@ def needs_new_review(c, status):
 
 def fresh_code_review(c, evidence, threshold):
     # 整条评论的 updated_at 也会因安全审查更新，只认 Code Review 行自己的完成时间。
-    rows = [line for line in evidence[2].splitlines() if line.startswith("| 📝 **Code Review** |")]
+    rows = [line for line in evidence.body.splitlines() if line.startswith("| 📝 **Code Review** |")]
     if len(rows) != 1:
         return False
     match = re.fullmatch(
@@ -276,13 +289,28 @@ def fresh_code_review(c, evidence, threshold):
         r'\1</relative-time> \| `([0-9a-f]{7,40})` \| [^|]+ \|', rows[0])
     if not match or not c.head.startswith(match[2]):
         return False
+    return after_cutoff(match[1], threshold)
+
+
+def after_cutoff(timestamp, threshold):
     try:
-        finished = datetime.fromisoformat(match[1].replace("Z", "+00:00"))
+        finished = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
         since = datetime.fromisoformat(threshold.replace("Z", "+00:00"))
         return (finished.tzinfo is not None and since.tzinfo is not None
                 and finished >= since + timedelta(seconds=1))
     except (TypeError, KeyError, ValueError, AttributeError, OverflowError):
         return False
+
+
+def needs_return_marker(c, evidence, marker):
+    # 强制回退后可普通快进返回，时间线没有这次快进的时间。
+    # 此时用返回后首次确认候选的待审记录为界，拒绝途中完成的审查。
+    if evidence is None or not evidence.forces:
+        return False
+    event = evidence.forces[0]
+    if (event["afterCommit"] or {}).get("oid") == c.head:
+        return False
+    return not marker or not after_cutoff(marker.get("created_at"), event["createdAt"])
 
 
 def unique_head(c, prior=None, *, check_merge=True):
@@ -379,14 +407,17 @@ def reconcile(n, expected_head, *, observed=None):
     changed = prior is not None and not matches(c, prior)
     result = receipt(c)
     state, evidence = result
+    returned = needs_return_marker(c, evidence, marker)
     if blocked:
         state = "failure"
-    elif changed or (marker and state in ("success", "failure") and not fresh_code_review(c, evidence, marker.get("created_at"))):
+    elif changed or returned or (marker and state in ("success", "failure")
+                                 and not fresh_code_review(c, evidence, marker.get("created_at"))):
         state = "pending"
     # 轮询期间沿用已有标记，撤销成功时只写普通待定，避免重置时间。
-    renew = changed or (marker is not None and marker is prior)
+    renew = changed or returned or (marker is not None and marker is prior)
     desired = c.status(state, renew=renew and state == "pending")
-    unchanged = prior and actions(prior) and all(prior.get(k) == v for k, v in desired.items())
+    unchanged = (prior and actions(prior) and all(prior.get(k) == v for k, v in desired.items())
+                 and not (returned and state == "pending"))
     # 沿用成功和写入成功都能放行 PR，必须执行相同的二次核验。
     if not unchanged or state == "success":
         require_unique(unique_head(c))
@@ -434,7 +465,13 @@ def revoke(key, current, last, desired):
     write_status(key, desired, last)
 
 
-def retire_replacement(pr):
+def confirmed_candidate(pr):
+    if pr and pr.get("mergeable") is True and eligible(pr):
+        return listed_candidate(pr)
+    return None
+
+
+def retire_replacement(pr, observations):
     # 新提交没有记录时也须记住首次观测。归属未确认前只写中立待审。
     n, head, base = pr["number"], pr["head"]["sha"], pr["base"]["sha"]
     require(re.fullmatch("[0-9a-f]{40}", head), "无效提交")
@@ -446,23 +483,22 @@ def retire_replacement(pr):
     current = read(f"/pulls/{n}")
     require(current["number"] == n and current["head"]["sha"] == head, "新提交再次变化")
     desired = shared_pending(head)
-    if old and eligible(current) and old.number == n and old.base == base == current["base"]["sha"]:
-        confirmed = listed_candidate(current)
-        if old == confirmed and current.get("mergeable") is True:
+    switched = any(c and c.head == head and c != old for c in observations)
+    if (old and not switched and eligible(current) and old.number == n
+            and old.base == base == current["base"]["sha"] and listed_candidate(current) in (None, old)):
+        # 匹配的时间门槛仍有效，但源提交变化后不能直接沿用成功，须重新核对摘要。
+        if last["state"] == "pending":
             return
-        if confirmed in (None, old):
-            # 合并对象暂缺时，原门槛仍有效，成功则暂时撤回。
-            if last["state"] == "pending":
-                return
-            key, desired = old, old.status("pending")
+        key, desired = old, old.status("pending")
     revoke(key, current, last, desired)
 
 
-def retire(pr, observed=None, *, replacement=None):
+def retire(pr, observed=None, *, replacement=None, confirmed=None):
     # 即使旧提交没有可信记录，也要核对每条 PR 详情中的新提交。
     n, head, base = pr["number"], pr["head"]["sha"], pr["base"]["sha"]
     require(type(n) is int and n > 0 and re.fullmatch("[0-9a-f]{40}", head), "无效提交")
     key = Candidate(n, base, head, "")
+    previous = confirmed_candidate(replacement)
     try:
         try:
             last = latest(key)
@@ -477,7 +513,7 @@ def retire(pr, observed=None, *, replacement=None):
             revoke(key, current, last, shared_pending(head))
     finally:
         if replacement:
-            retire_replacement(replacement)
+            retire_replacement(replacement, (confirmed, previous, confirmed_candidate(replacement)))
 
 
 def withdraw(pr, observed=None, *, hint=None, switched=False, shared=False, unconfirmed=False):
@@ -494,7 +530,7 @@ def withdraw(pr, observed=None, *, hint=None, switched=False, shared=False, unco
     # 列表及尚不可合并的详情只能提示变化，不能替代首次确认的候选。
     seen = observed or hint
     if current["head"]["sha"] != head:
-        retire(pr, seen, replacement=current)
+        retire(pr, seen, replacement=current, confirmed=observed)
         return
     if not eligible(current):
         retire(pr, seen)
