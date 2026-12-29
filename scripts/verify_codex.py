@@ -89,15 +89,27 @@ class Candidate:
                     target_url=f"https://github.com/{ORG}/pull/{self.number}/files")
 
 
+def listed_candidate(pr):
+    # 列表中的合并 SHA 仅用于发现变化，不能据此放行。
+    merge = pr.get("merge_commit_sha")
+    if isinstance(merge, str) and re.fullmatch("[a-f0-9]{40}", merge):
+        return Candidate(pr["number"], pr["base"]["sha"], pr["head"]["sha"], merge)
+    return None
+
+
 def candidate(n):
     require(type(n) is int and n > 0, "PR 编号无效")
     pr = read(f"/pulls/{n}")
     require(pr["number"] == n and eligible(pr) and pr["mergeable"] is True, "PR 已变化或不可合并")
-    c = Candidate(n, pr["base"]["sha"], pr["head"]["sha"], pr["merge_commit_sha"])
-    require(all(re.fullmatch("[a-f0-9]{40}", sha or "") for sha in (c.base, c.head, c.merge))
-            and read("/git/ref/heads/main")["object"]["sha"] == c.base == os.environ["GITHUB_SHA"],
-            "请在最新组织 main 上重新核验")
+    c = listed_candidate(pr)
+    require(c and all(re.fullmatch("[a-f0-9]{40}", sha or "") for sha in (c.base, c.head)), "提交格式异常")
     return c
+
+
+def verify_base(c):
+    # 单独读取主线。请求异常时，调用方仍知道刚才读到的候选。
+    require(read("/git/ref/heads/main")["object"]["sha"] == c.base == os.environ["GITHUB_SHA"],
+            "请在最新组织 main 上重新核验")
 
 
 def verify_tree(c):
@@ -225,9 +237,13 @@ def fresh_code_review(c, evidence, pending):
 
 
 def unique_head(c):
-    numbers = [p["number"] for p in pages("/pulls?state=open&base=main") if p["head"]["sha"] == c.head]
-    require(c.number in numbers, "PR 已变")
-    return len(numbers) == 1
+    pulls = [p for p in pages("/pulls?state=open&base=main") if p["head"]["sha"] == c.head]
+    require(any(p["number"] == c.number for p in pulls), "PR 已变")
+    if len(pulls) != 1:
+        return False
+    if pulls[0]["base"]["sha"] != c.base or (c.merge and listed_candidate(pulls[0]) not in (None, c)):
+        raise CandidateChanged("PR 列表中的候选已变")
+    return True
 
 
 class SharedHead(ValueError):
@@ -240,7 +256,7 @@ def require_unique(ok):
 
 
 def shared_pending(head):
-    return dict(context=CONTEXT, state="pending", description="New review required for shared PR head",
+    return dict(context=CONTEXT, state="pending", description="New review required for unconfirmed PR candidate",
                 target_url=f"https://github.com/{ORG}/commit/{head}")
 
 
@@ -251,11 +267,13 @@ class CandidateChanged(ValueError):
 def confirm_candidate(c):
     if candidate(c.number) != c:
         raise CandidateChanged("复核时合并候选已变")
+    verify_base(c)
 
 
 def reconcile(n, expected_head, *, observed=None):
     c = observed if observed is not None else candidate(n)
     require(c.number == n and c.head == expected_head, "PR 列表与候选不一致")
+    verify_base(c)
     # 同一 head 可回到早先的候选，最新一条状态不能代表其阻断历史。
     records = list(history(c))
     prior = records[0] if records else None
@@ -313,10 +331,15 @@ def withdraw(pr, observed=None, *, switched=False, shared=False):
     # 核验异常也要记录首次候选，不能将网络故障写成代码缺陷。
     n, head = pr["number"], pr["head"]["sha"]
     require(type(n) is int and n > 0 and re.fullmatch("[0-9a-f]{40}", head), "无效提交")
-    current = read(f"/pulls/{n}")
+    try:
+        current = read(f"/pulls/{n}")
+    except Exception:
+        # 详情接口不可用时只允许用重新列出的同一 PR 撤销放行，不能据此绑定候选。
+        current = next(p for p in pages("/pulls?state=open&base=main") if p["number"] == n)
+        shared = True
     require(current["number"] == n and eligible(current) and current["head"]["sha"] == head, "PR 已变")
     base = current["base"]["sha"]
-    key = Candidate(n, base, head, "")
+    key = listed_candidate(current) or Candidate(n, base, head, "")
     last = latest(key)
     if last and last["state"] not in ("success", "pending"):
         return
@@ -326,9 +349,7 @@ def withdraw(pr, observed=None, *, switched=False, shared=False):
         try:
             shared = not unique_head(key)
         except Exception:
-            if not last or last["state"] != "success":
-                raise
-            # 暂时无法重新列出 PR 时也要撤销原成功，不为它推断归属。
+            # 无法确认唯一归属时只记录重审要求，包括首次核验和已有待定。
             shared = True
     if shared:
         status = shared_pending(head)
@@ -343,7 +364,7 @@ def withdraw(pr, observed=None, *, switched=False, shared=False):
         status = c.status("pending", renew=not same)
     else:
         # 见过不同候选时，即使旧候选稍后恢复，也不能复用切换前的结论。
-        changed = switched or (observed is not None and not matches(observed, last))
+        changed = switched or any(c and c.merge and not matches(c, last) for c in (observed, key))
         status = suspended(n, head, base, {} if changed or not last else last)
         if last and actions(last) and all(last.get(k) == v for k, v in status.items()):
             return
@@ -369,16 +390,19 @@ def main():
         if not eligible(pr):
             continue
         n = pr["number"]
+        listed = listed_candidate(pr)
         observed = None
         try:
             require_unique(sum(p["head"]["sha"] == pr["head"]["sha"] for p in pulls) == 1)
             observed = candidate(n)
+            if listed is not None and listed != observed:
+                raise CandidateChanged("PR 详情与列表中的候选不一致")
             outcome = reconcile(n, pr["head"]["sha"], observed=observed)
             print(f"PR #{n} {outcome}")
         except Exception as error:
             failed = True
             try:
-                withdraw(pr, observed, switched=isinstance(error, CandidateChanged),
+                withdraw(pr, observed or listed, switched=isinstance(error, CandidateChanged),
                          shared=isinstance(error, SharedHead))
             except Exception:
                 print(f"PR #{n} 请人工复核现有状态", file=sys.stderr)

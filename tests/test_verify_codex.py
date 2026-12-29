@@ -402,6 +402,65 @@ class VerifyCodexTests(unittest.TestCase):
         self.completed()
         self.assertEqual(review.reconcile(7, C.head), "success")
 
+    def test_first_or_pending_candidate_survives_unavailable_ownership_check(self):
+        for prior in (None, "pending"):
+            with self.subTest(prior=prior):
+                self.writes.clear()
+                self.statuses[:] = [dict(C.status(prior), creator=WRITER)] if prior else []
+                self.switch_candidate()
+                with patch.object(review, "unique_head", side_effect=TimeoutError):
+                    self.assertEqual(review.main(), 1)
+                self.assertEqual(self.writes, [review.shared_pending(C.head)])
+                self.pr["merge_commit_sha"] = C.merge
+                self.assertEqual(review.reconcile(7, C.head), "pending")
+                self.assertEqual(self.writes[-1], C.status("pending", renew=True))
+
+    def test_switch_seen_before_main_read_timeout_is_retained(self):
+        for prior in ("pending", "success", None):
+            with self.subTest(prior=prior):
+                self.writes.clear()
+                self.statuses[:] = [dict(C.status(prior), creator=WRITER)] if prior else []
+                self.switch_candidate()
+                read = review.read
+
+                def timeout(path):
+                    if path == "/git/ref/heads/main" and self.pr["merge_commit_sha"] != C.merge:
+                        self.pr["merge_commit_sha"] = C.merge
+                        raise TimeoutError
+                    return read(path)
+
+                with patch.object(review, "read", side_effect=timeout):
+                    self.assertEqual(review.main(), 1)
+                self.assertEqual(self.writes, [C.status("pending", renew=True)])
+                self.statuses[0]["created_at"] = "2026-12-18T16:00:00Z"
+                self.completed()
+                self.assertEqual(review.reconcile(7, C.head), "unchanged")
+
+    def test_unavailable_pr_details_require_fresh_list_and_neutral_marker(self):
+        self.statuses.append(dict(C.status("success"), creator=WRITER))
+        read = review.read
+
+        def timeout(path):
+            if path == "/pulls/7":
+                raise TimeoutError
+            return read(path)
+
+        with patch.object(review, "read", side_effect=timeout):
+            self.assertEqual(review.main(), 1)
+        self.assertEqual(self.writes, [review.shared_pending(C.head)])
+        self.assertEqual(review.reconcile(7, C.head), "pending")
+        self.assertEqual(self.writes[-1], C.status("pending", renew=True))
+
+    def test_switch_only_visible_in_pr_list_requires_review(self):
+        self.statuses[:] = [dict(C.status("success"), creator=WRITER)]
+        listed = dict(self.pr, merge_commit_sha="f" * 40)
+        with patch.dict(self.data, {"/pulls?state=open&base=main&per_page=100": [listed]}):
+            self.assertEqual(review.main(), 1)
+        self.assertEqual(self.writes[-1]["state"], "pending")
+        self.assertNotEqual(self.writes[-1], C.status("pending"))
+        self.assertIn(review.reconcile(7, C.head), ("pending", "unchanged"))
+        self.assertEqual(self.writes[-1], C.status("pending", renew=True))
+
     def test_withdrawal_does_not_assume_ownership_after_list_error(self):
         self.statuses.append(dict(C.status("success"), creator=WRITER))
         with patch.object(review, "receipt", side_effect=TimeoutError), patch.object(
