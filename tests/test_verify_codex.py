@@ -1291,6 +1291,58 @@ class VerifyCodexTests(unittest.TestCase):
                 self.check_move(path, "success", new, "pending", [], missing=True)
                 self.check_move(path, "success", new, "success", [new.status("pending")], missing=True)
 
+    def test_replacement_follows_further_moves_even_when_intermediate_status_is_unavailable(self):
+        middle, final = "e" * 40, "f" * 40
+        other = review.Candidate(8, C.base, final, C.merge)
+        for prior in (None, "failure", "timeout"):
+            for state in ("success", "failure"):
+                with self.subTest(prior=prior, state=state):
+                    self.statuses.clear()
+                    self.writes.clear()
+                    records = {middle: [dict(C.status("failure"), creator=OWNER)] if prior == "failure" else [],
+                               final: [dict(other.status(state), creator=WRITER)]}
+                    calls, posts = [], []
+
+                    def api(url, payload=None):
+                        if url.endswith("/pulls/7"):
+                            head = middle if len(calls) < 3 else final
+                            calls.append(head)
+                            return dict(self.pr, head=dict(self.pr["head"], sha=head))
+                        for head, items in records.items():
+                            if url.endswith(f"/commits/{head}/statuses?per_page=100"):
+                                if head == middle and prior == "timeout":
+                                    raise TimeoutError
+                                return copy.deepcopy(items)
+                            if url.endswith(f"/statuses/{head}"):
+                                posts.append((head, payload))
+                                items.insert(0, dict(payload, creator=WRITER, id=len(posts)))
+                                return items[0]
+                        return self.github(url, payload)
+
+                    with patch.object(review, "call", side_effect=api):
+                        self.assertEqual(review.main(), 1)
+                    self.assertEqual([v for sha, v in posts if sha == final],
+                                     [review.shared_pending(final)] if state == "success" else [])
+                    if prior:
+                        self.assertFalse(any(sha == middle for sha, _ in posts))
+
+    def test_unstable_source_stops_after_bounded_rechecks(self):
+        calls = []
+
+        def moving(path):
+            if path == "/pulls/7":
+                calls.append(path)
+                self.assertLess(len(calls), 12)
+                return dict(self.pr, head=dict(self.pr["head"], sha=f"{len(calls):040x}"))
+            if path.startswith("/commits/"):
+                return [dict(C.status("failure"), creator=OWNER)]
+            raise AssertionError(path)
+
+        with patch.object(review, "read", side_effect=moving), self.assertRaises(ValueError):
+            review.retire(self.pr)
+        self.assertTrue(3 <= len(calls) < 12)
+        self.assertFalse(self.writes)
+
     def test_confirmation_observations_follow_the_replacement_source(self):
         new = review.Candidate(7, C.base, "e" * 40, "f" * 40)
         moved = dict(self.pr, head=dict(self.pr["head"], sha=new.head), merge_commit_sha=new.merge)

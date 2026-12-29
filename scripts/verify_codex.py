@@ -492,21 +492,14 @@ def confirmed_candidate(pr):
     return None
 
 
-def retire_replacement(pr, observations):
-    # 新提交没有记录时也须记住首次观测。归属未确认前只写中立待审。
-    n, head, base = pr["number"], pr["head"]["sha"], pr["base"]["sha"]
-    require(re.fullmatch("[0-9a-f]{40}", head), "无效提交")
-    key = Candidate(n, base, head, "")
-    last = latest(key)
-    old = previous_candidate(head, base, last)
-    if not old and (last is not None or not eligible(pr)):
+def retire_replacement(key, current, from_list, last, old, observations):
+    # 新提交没有记录时也须记住首次观测，非本项目的记录和既有失败不得覆盖。
+    if not old and (last is not None or not eligible(current)):
         return
-    current, from_list = revocation_view(pr)
-    require(current["number"] == n and current["head"]["sha"] == head, "新提交再次变化")
-    desired = shared_pending(head)
-    switched = any(c and c.head == head and c != old for c in observations)
-    if (old and not from_list and not switched and eligible(current) and old.number == n
-            and old.base == base == current["base"]["sha"] and listed_candidate(current) in (None, old)):
+    desired = shared_pending(key.head)
+    switched = any(c and c.head == key.head and c != old for c in observations)
+    if (old and not from_list and not switched and eligible(current) and old.number == key.number
+            and old.base == key.base == current["base"]["sha"] and listed_candidate(current) in (None, old)):
         # 匹配的时间门槛仍有效，但源提交变化后不能直接沿用成功，须重新核对摘要。
         if last["state"] == "pending":
             return
@@ -514,7 +507,7 @@ def retire_replacement(pr, observations):
     revoke(key, current, last, desired)
 
 
-def retire(pr, observed=None, *, replacement=None, confirmed=()):
+def retire(pr, observed=None, *, replacement=None, confirmed=(), moves=0):
     # 即使旧提交没有可信记录，也要核对每条 PR 详情中的新提交。
     n, head, base = pr["number"], pr["head"]["sha"], pr["base"]["sha"]
     require(type(n) is int and n > 0 and re.fullmatch("[0-9a-f]{40}", head), "无效提交")
@@ -524,17 +517,23 @@ def retire(pr, observed=None, *, replacement=None, confirmed=()):
         try:
             last = latest(key)
         finally:
-            current, _ = revocation_view(pr)
+            current, from_list = revocation_view(pr)
             require(current["number"] == n, "PR 编号不符")
             replacement = current if current["head"]["sha"] != head else None
         old = previous_candidate(head, base, last)
+        if moves and not replacement:
+            retire_replacement(key, current, from_list, last, old, confirmed)
+            return
         first = (last is None and observed is not None and observed.number == n
                  and observed.base == base and observed.head == head)
         if first or (old and (not replacement or old.number == n)):
             revoke(key, current, last, shared_pending(head))
     finally:
+        # 查询中途仍可能再次换源。前一提交查不到状态也要继续核对最后看见的提交。
         if replacement:
-            retire_replacement(replacement, (*confirmed, previous, confirmed_candidate(replacement)))
+            require(moves < 4, "源提交持续变化，请重新核验")
+            seen = confirmed_candidate(replacement)
+            retire(replacement, seen, confirmed=(*confirmed, previous, seen), moves=moves + 1)
 
 
 def withdraw(pr, observed=None, *, hint=None, switched=False, shared=False, unconfirmed=False, rechecked=None):
