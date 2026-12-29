@@ -446,7 +446,7 @@ def retire(pr, observed=None):
     return True
 
 
-def withdraw(pr, observed=None, *, hint=None, switched=False, shared=False):
+def withdraw(pr, observed=None, *, hint=None, switched=False, shared=False, unconfirmed=False):
     # 核验异常也要记录首次候选，不能将网络故障写成代码缺陷。
     n, head = pr["number"], pr["head"]["sha"]
     require(type(n) is int and n > 0 and re.fullmatch("[0-9a-f]{40}", head), "无效提交")
@@ -484,8 +484,11 @@ def withdraw(pr, observed=None, *, hint=None, switched=False, shared=False):
         # 首次扫描比较两次观测。已有记录时也不能忽略异常期间发生的切换。
         same = observed == c if not last else matches(c, last) and seen in (None, c)
         same = same and not switched
-        if last and last["state"] == "pending" and same:
-            return
+        if last and last["state"] == "pending":
+            # 同一候选已有重审标记时，未确认的矛盾提示不能反复推迟门槛。
+            # 已确认的其他候选仍必须建立新的重审门槛。
+            if same or (unconfirmed and observed in (None, c) and needs_new_review(c, last)):
+                return
         status = c.status("pending", renew=not same)
     else:
         # 见过不同候选时，即使旧候选稍后恢复，也不能复用切换前的结论。
@@ -567,7 +570,8 @@ def main():
                     if error.observed:
                         switched = switched or (seen is not None and seen != error.observed)
                         seen = seen or error.observed
-                withdraw(pr, observed, hint=seen, switched=switched, shared=isinstance(error, UnclearBinding))
+                withdraw(pr, observed, hint=seen, switched=switched, shared=isinstance(error, UnclearBinding),
+                         unconfirmed=isinstance(error, UnconfirmedCandidate))
             except Exception:
                 print(f"PR #{n} 请人工复核现有状态", file=sys.stderr)
             print(f"PR #{n} 无法核验 ({type(error).__name__})", file=sys.stderr)

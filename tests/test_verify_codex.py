@@ -973,6 +973,39 @@ class VerifyCodexTests(unittest.TestCase):
                 review.main()
                 self.assertEqual(self.statuses[0]["state"], "pending")
 
+    def test_repeated_unconfirmed_detail_does_not_move_existing_renewal(self):
+        read = review.read
+        marker = dict(C.status("pending", renew=True), creator=WRITER, created_at="2026-12-18T14:00:00Z")
+        self.statuses.append(marker)
+        self.completed()
+        details = 0
+
+        def uncertain(path):
+            nonlocal details
+            if path == "/pulls/7":
+                details += 1
+                if details == 1:
+                    return dict(self.pr, mergeable=None, merge_commit_sha="f" * 40)
+            return read(path)
+
+        for _ in range(2):
+            details = 0
+            with patch.object(review, "read", side_effect=uncertain):
+                self.assertEqual(review.main(), 1)
+        self.assertEqual(self.writes, [])
+        self.assertEqual(review.reconcile(7, C.head), "success")
+
+    def test_confirmed_round_trip_still_invalidates_an_older_renewal(self):
+        self.statuses.append(dict(C.status("pending", renew=True), creator=WRITER,
+                                  created_at="2026-12-18T14:00:00Z"))
+        self.completed()
+        other = review.Candidate(7, C.base, C.head, "f" * 40)
+        with patch.object(review, "candidate", side_effect=[C, other]):
+            self.assertEqual(review.main(), 1)
+        self.assertEqual(self.writes, [C.status("pending", renew=True)])
+        self.statuses[0]["created_at"] = "2026-12-18T16:00:00Z"
+        self.assertEqual(review.reconcile(7, C.head), "unchanged")
+
     def test_inconsistent_listing_does_not_keep_moving_review_time(self):
         marker = dict(C.status("pending", renew=True), creator=WRITER, created_at="2026-12-18T14:00:00Z")
         self.statuses.append(marker)
