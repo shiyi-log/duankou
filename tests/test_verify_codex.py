@@ -947,6 +947,46 @@ class VerifyCodexTests(unittest.TestCase):
                 review.main()
                 self.assertEqual(self.statuses[0]["state"], "pending")
 
+    def test_inconsistent_listing_does_not_keep_moving_review_time(self):
+        marker = dict(C.status("pending", renew=True), creator=WRITER, created_at="2026-12-18T14:00:00Z")
+        self.statuses.append(marker)
+        read = review.read
+        count = 0
+
+        def inconsistent(path):
+            nonlocal count
+            if path == "/pulls?state=open&base=main&per_page=100":
+                count += 1
+                if count % 2:
+                    return [dict(self.pr, merge_commit_sha="f" * 40)]
+            return read(path)
+
+        with patch.object(review, "read", side_effect=inconsistent):
+            for _ in range(3):
+                count = 0
+                self.assertEqual(review.main(), 1)
+        self.assertLessEqual(len(self.writes), 1)
+        self.assertNotIn(C.status("pending", renew=True), self.writes)
+
+    def test_initial_list_timeout_uses_open_issues_only_to_withdraw(self):
+        read = review.read
+
+        def timeout(path):
+            if path == "/pulls?state=open&base=main&per_page=100":
+                raise TimeoutError
+            if path == "/issues?state=open&per_page=100":
+                return [dict(number=3), dict(number=7, pull_request=dict(url="unused"))]
+            return read(path)
+
+        for prior in ("success", "failure", None):
+            with self.subTest(prior=prior):
+                self.writes.clear()
+                self.statuses[:] = [dict(C.status(prior), creator=WRITER)] if prior else []
+                with patch.object(review, "read", side_effect=timeout):
+                    self.assertEqual(review.main(), 1)
+                    self.assertEqual(review.main(), 1)
+                self.assertEqual(self.writes, [] if prior == "failure" else [review.shared_pending(C.head)])
+
     def test_source_moved_since_listing(self):
         self.data["/pulls?state=open&base=main&per_page=100"] = [
             dict(self.pr, head=dict(self.pr["head"], sha="e" * 40))]

@@ -296,13 +296,13 @@ def unique_head(c, prior=None):
     return found
 
 
-class SharedHead(ValueError):
-    """同一源提交有多个 PR，不能将待定状态归给其中之一。"""
+class UnclearBinding(ValueError):
+    """源提交不能唯一归属于已确认的 PR 和候选。"""
 
 
 def require_unique(ok):
     if not ok:
-        raise SharedHead("多个 PR 共用源 SHA")
+        raise UnclearBinding("多个 PR 共用源 SHA")
 
 
 def shared_pending(head):
@@ -490,6 +490,25 @@ def withdraw(pr, observed=None, *, hint=None, switched=False, shared=False):
     write_status(key, status, last)
 
 
+def withdraw_after_list_error():
+    # Issues 接口也列出开放 PR。此路径仅撤销放行，绝不核发成功。
+    for item in pages("/issues?state=open"):
+        if not item.get("pull_request"):
+            continue
+        try:
+            n = item["number"]
+            require(type(n) is int and n > 0, "无效 PR 编号")
+            pr = read(f"/pulls/{n}")
+            require(pr["number"] == n, "PR 编号不符")
+            if pr["state"] == "open" and pr["base"]["ref"] == "main":
+                if eligible(pr):
+                    withdraw(pr, shared=True)
+                else:
+                    retire(pr)
+        except Exception as error:
+            print(f"无法撤销旧记录 ({type(error).__name__})", file=sys.stderr)
+
+
 def main():
     require(os.environ.get("GITHUB_REPOSITORY") == ORG
             and os.environ.get("GITHUB_REPOSITORY_ID") == str(SOURCE)
@@ -502,7 +521,12 @@ def main():
             and repo["parent"]["id"] == FORK and repo["parent"]["full_name"] == PERSONAL,
             "仓库关系已变化")
     failed = False
-    pulls = list(pages("/pulls?state=open&base=main"))
+    try:
+        pulls = list(pages("/pulls?state=open&base=main"))
+    except Exception as error:
+        print(f"无法列出 PR ({type(error).__name__})", file=sys.stderr)
+        withdraw_after_list_error()
+        return 1
     checked = set()
     for pr in pulls:
         n = pr["number"]
@@ -522,7 +546,7 @@ def main():
             require_unique(sum(p["head"]["sha"] == pr["head"]["sha"] for p in pulls) == 1)
             observed = candidate(n)
             if listed is not None and listed != observed:
-                raise CandidateChanged("PR 详情与列表中的候选不一致")
+                raise UnclearBinding("PR 详情与列表中的候选不一致")
             outcome = reconcile(n, pr["head"]["sha"], observed=observed)
             print(f"PR #{n} {outcome}")
         except Exception as error:
@@ -535,7 +559,7 @@ def main():
                     if error.observed:
                         switched = switched or (seen is not None and seen != error.observed)
                         seen = seen or error.observed
-                withdraw(pr, observed, hint=seen, switched=switched, shared=isinstance(error, SharedHead))
+                withdraw(pr, observed, hint=seen, switched=switched, shared=isinstance(error, UnclearBinding))
             except Exception:
                 print(f"PR #{n} 请人工复核现有状态", file=sys.stderr)
             print(f"PR #{n} 无法核验 ({type(error).__name__})", file=sys.stderr)
