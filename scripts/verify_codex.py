@@ -133,21 +133,14 @@ def verdict(body, head):
             return "pending"
         if any(flags):
             return "failure"
+        # 未启用的安全审查在官方摘要里是四个字段均为 null 的对象。
         security = data.get("security_review")
-        if security is not None:
-            if not isinstance(security, dict):
+        if security is not None and security != dict.fromkeys(code):
+            if (not isinstance(security, dict) or set(security) != set(code)
+                    or security["status"] != "completed" or security["commit_sha"] != head
+                    or type(security["has_any_findings"]) is not bool
+                    or security["has_unresolved_findings"] is not False):
                 return "pending"
-            if security.get("status") == "completed":
-                sha = security.get("commit_sha")
-                if type(sha) is not str or not re.fullmatch("[0-9a-f]{40}", sha):
-                    return "pending"
-                if sha != head:
-                    return "pending"
-                unresolved = security.get("has_unresolved_findings")
-                if type(unresolved) is not bool:
-                    return "pending"
-                if unresolved:
-                    return "pending"
         return "success"
     except (ValueError, KeyError, TypeError, AttributeError):
         return "pending"
@@ -176,17 +169,25 @@ def receipt(c):
     return verdict(report["body"], c.head), (report["id"], report["updated_at"], report["body"])
 
 
+def history(c):
+    return (s for s in pages(f"/commits/{c.head}/statuses") if s["context"] == CONTEXT)
+
+
 def latest(c):
-    return next((s for s in pages(f"/commits/{c.head}/statuses") if s["context"] == CONTEXT), None)
+    return next(history(c), None)
+
+
+def owner(status):
+    return actor(status["creator"], OWNER, "shiyi-log", "User")
 
 
 def matches(c, status):
-    if not status:
+    if not status or not (actions(status) or owner(status)):
         return False
     if status["state"] == "pending" and needs_new_review(c, status):
         return True
     expected = c.status(status["state"])
-    if actor(status["creator"], OWNER, "shiyi-log", "User"):
+    if owner(status):
         # 兼容切换前的 Mac 记录。合并候选的第一个父提交必须是当前基线。
         legacy = f"Codex {status['state']} on PR #{c.number}, candidate {c.merge}"
         if status.get("description") == legacy:
@@ -227,33 +228,49 @@ def unique_head(c):
 def reconcile(n, expected_head):
     c = candidate(n)
     require(c.head == expected_head, "PR 列表与候选不一致")
-    prior = latest(c)
-    same = matches(c, prior)
-    if prior and prior["state"] == "failure":
-        if actor(prior["creator"], OWNER, "shiyi-log", "User"):
-            return "local"
-        if same and actions(prior):
-            return "blocked"
+    # 同一 head 可回到早先的候选，最新一条状态不能代表其阻断历史。
+    records = list(history(c))
+    prior = records[0] if records else None
+    failures = [s for s in records if s["state"] == "failure"]
+    local = any(owner(s) for s in failures)
+    blocked = local or any(actions(s) and matches(c, s) for s in failures)
+    if blocked and prior["state"] == "failure":
+        return "local" if local else "blocked"
     verify_tree(c)
+    same = matches(c, prior)
+    renew = bool(prior and (not same or needs_new_review(c, prior)))
     result = receipt(c)
     state, evidence = result
-    # 已变更的 PR 或候选需要新的代码审查。相同候选的瞬时读取失败只需重新核验。
-    renew = bool(prior and (not same or needs_new_review(c, prior)))
-    if state == "success" and renew:
+    if blocked:
+        state = "failure"
+    elif renew and state in ("success", "failure"):
+        # 切换候选时先标记待重审，旧的通过和失败都不能作为新候选的结论。
         if not same or not fresh_code_review(c, evidence, prior):
             state = "pending"
-    if state == "pending" and not prior:
-        return "waiting"
+    # 首次等待也要记录候选，避免摘要到达前基线变化却无法识别。
     desired = c.status(state, renew=renew and state == "pending")
     if prior and actions(prior) and all(prior.get(k) == v for k, v in desired.items()):
         return "unchanged"
-    require(receipt(c) == result and latest(c) == prior and unique_head(c)
+    require(receipt(c) == result and list(history(c)) == records and unique_head(c)
             and candidate(n) == c, "回写前状态已变")
     saved = call(f"repos/{ORG}/statuses/{c.head}", desired)
     require(all(saved.get(k) == v for k, v in desired.items()) and actions(saved)
             and latest(c)["id"] == saved["id"] and candidate(n) == c
             and (state != "success" or (unique_head(c) and receipt(c) == result)), "无法确认回写结果")
     return state
+
+
+def suspended(n, head, base, last):
+    # GitHub 暂时无法给出合并候选。只从可信的原成功记录还原候选。
+    match = re.fullmatch(
+        rf"Codex success on PR #{n}, (?:base ([0-9a-f]{{40}}), )?candidate ([0-9a-f]{{40}})",
+        last.get("description") or "")
+    if match:
+        old = Candidate(n, match[1] or base, head, match[2])
+        if matches(old, last):
+            return old.status("pending")
+    return dict(context=CONTEXT, state="pending", description=f"Recheck required on PR #{n}",
+                target_url=f"https://github.com/{ORG}/pull/{n}/files")
 
 
 def withdraw(pr):
@@ -271,8 +288,7 @@ def withdraw(pr):
             c = Candidate(n, current["base"]["sha"], head, merge)
             status = c.status("pending", renew=not matches(c, last))
         else:
-            status = dict(context=CONTEXT, state="pending", description=f"Recheck required on PR #{n}",
-                          target_url=f"https://github.com/{ORG}/pull/{n}/files")
+            status = suspended(n, head, current["base"]["sha"], last)
         require(latest(Candidate(n, "", head, "")) == last, "撤销前状态已变")
         call(f"repos/{ORG}/statuses/{head}", status)
 
