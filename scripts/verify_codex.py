@@ -264,14 +264,15 @@ def reconcile(n, expected_head, *, observed=None):
 
 
 def suspended(n, head, base, last):
-    # GitHub 暂时无法给出合并候选。只从可信的原成功记录还原候选。
+    # 无合并 SHA 时仍可确认 PR 和基线。只保留同一归属的可信记录及重审标记。
     match = re.fullmatch(
-        rf"Codex success on PR #{n}, (?:base ([0-9a-f]{{40}}), )?candidate ([0-9a-f]{{40}})",
+        rf"Codex (?:success|pending|new review required) on PR #{n}, "
+        rf"(?:base ([0-9a-f]{{40}}), )?candidate ([0-9a-f]{{40}})",
         last.get("description") or "")
-    if match:
-        old = Candidate(n, match[1] or base, head, match[2])
+    if match and match[1] in (None, base):
+        old = Candidate(n, base, head, match[2])
         if matches(old, last):
-            return old.status("pending")
+            return old.status("pending", renew=needs_new_review(old, last))
     return dict(context=CONTEXT, state="pending", description=f"Recheck required on PR #{n}",
                 target_url=f"https://github.com/{ORG}/pull/{n}/files")
 
@@ -298,8 +299,6 @@ def withdraw(pr, observed=None):
     else:
         # 见过不同候选时，即使旧候选稍后恢复，也不能复用切换前的结论。
         changed = observed is not None and not matches(observed, last)
-        if last and last["state"] == "pending" and not changed:
-            return
         status = suspended(n, head, base, {} if changed or not last else last)
         if last and actions(last) and all(last.get(k) == v for k, v in status.items()):
             return

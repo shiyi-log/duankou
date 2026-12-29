@@ -332,6 +332,42 @@ class VerifyCodexTests(unittest.TestCase):
     def test_candidate_seen_only_on_retry_rejects_old_failure_on_return(self):
         self.check_candidate_seen_only_on_retry(True)
 
+    def test_unavailable_merge_on_different_pr_does_not_revive_prior_receipt(self):
+        other = dict(self.pr, number=8, mergeable=None, merge_commit_sha=None)
+        for findings in (False, True):
+            with self.subTest(findings=findings):
+                self.writes.clear()
+                self.statuses[:] = [dict(C.status("pending"), creator=WRITER)]
+                self.completed(dict(CLEAN, has_any_findings=findings), when="2026-12-18T13:00:00Z")
+                with patch.dict(self.data, {"/pulls/8": other, "/pulls?state=open&base=main&per_page=100": [other]}):
+                    self.assertEqual(review.main(), 1)
+                    self.assertEqual(review.main(), 1)
+                self.assertEqual(self.writes, [review.suspended(8, C.head, C.base, {})])
+                self.assertEqual(review.reconcile(7, C.head), "pending")
+                self.assertEqual(self.writes[-1], C.status("pending", renew=True))
+                self.statuses[0]["created_at"] = "2026-12-18T14:00:00Z"
+                self.assertEqual(review.reconcile(7, C.head), "unchanged")
+                self.completed()
+                self.assertEqual(review.reconcile(7, C.head), "success")
+
+    def test_temporary_unknown_merge_preserves_same_pr_pending_and_renewal(self):
+        for renew in (False, True):
+            self.statuses[:] = [dict(C.status("pending", renew=renew), creator=WRITER,
+                                    created_at="2026-12-18T14:00:00Z")]
+            with patch.dict(self.pr, mergeable=None, merge_commit_sha=None):
+                self.assertEqual(review.main(), 1)
+            self.assertFalse(self.writes)
+            self.completed(when="2026-12-18T13:00:00Z")
+            self.assertEqual(review.reconcile(7, C.head), "unchanged" if renew else "success")
+            self.writes.clear()
+
+    def test_unknown_merge_does_not_restore_pending_from_another_base(self):
+        old = review.Candidate(C.number, "e" * 40, C.head, C.merge)
+        self.statuses[:] = [dict(old.status("pending"), creator=WRITER)]
+        with patch.dict(self.pr, mergeable=None, merge_commit_sha=None):
+            self.assertEqual(review.main(), 1)
+        self.assertEqual(self.writes, [review.suspended(7, C.head, C.base, {})])
+
     def test_shared_head_does_not_rebind_existing_pending(self):
         self.statuses.append(dict(C.status("pending"), creator=WRITER))
         self.switch_candidate()
