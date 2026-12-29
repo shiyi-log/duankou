@@ -208,9 +208,14 @@ def receipt(c):
     require(not result.get("errors"), "无法核对摘要")
     pr = result["data"]["repository"]["pullRequest"]
     if ((pr["headRefOid"], pr["baseRefOid"]) != (c.head, c.base)
-            or pr["isDraft"] is not False or pr["state"] != "OPEN"
-            or (pr["potentialMergeCommit"] or {}).get("oid") != c.merge):
-        raise CandidateChanged("摘要对应的 PR 已变")
+            or pr["isDraft"] is not False or pr["state"] != "OPEN"):
+        raise UnclearBinding("摘要对应的 PR 已变")
+    merge = pr["potentialMergeCommit"]
+    if not merge or not merge.get("oid"):
+        # GitHub 正在重算合并性，暂不放行，也没有证据重置原候选的审查时间。
+        return "pending", None
+    if merge["oid"] != c.merge:
+        raise UnclearBinding("摘要与 PR 详情中的候选不一致")
     # 源分支退回同一提交时，其状态历史看不到中间提交。用 PR 时间线补足时效证据。
     events = pr["timelineItems"]["nodes"]
     require(type(events) is list and len(events) <= 1, "PR 时间线不完整")

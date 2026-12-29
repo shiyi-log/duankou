@@ -940,6 +940,28 @@ class VerifyCodexTests(unittest.TestCase):
         self.completed(when="2026-12-18T16:00:01Z")
         self.assertEqual(review.reconcile(7, C.head), "success")
 
+    def test_graphql_temporary_unknown_does_not_move_renewal_or_require_extra_review(self):
+        for renewed in (False, True):
+            with self.subTest(renewed=renewed):
+                self.writes.clear()
+                previous = C.status("pending", renew=True) if renewed else C.status("success")
+                self.statuses[:] = [dict(previous, creator=WRITER, created_at="2026-12-18T14:00:00Z")]
+                self.completed()
+                with patch.dict(self.timeline, potentialMergeCommit=None):
+                    self.assertEqual(review.main(), 0)
+                    self.assertEqual(review.main(), 0)
+                self.assertEqual(self.writes, [] if renewed else [C.status("pending")])
+                self.assertEqual(review.reconcile(7, C.head), "success")
+
+    def test_conflicting_candidate_apis_do_not_repeat_renewals(self):
+        self.statuses[:] = [dict(C.status("success"), creator=WRITER)]
+        with patch.dict(self.timeline, potentialMergeCommit=dict(oid="f" * 40)):
+            self.assertEqual(review.main(), 1)
+            self.assertEqual(review.main(), 1)
+        self.assertEqual(self.writes, [review.shared_pending(C.head)])
+        self.assertEqual(review.reconcile(7, C.head), "pending")
+        self.assertEqual(self.writes[-1], C.status("pending", renew=True))
+
     def test_timeline_must_be_complete_and_bound_to_current_pr(self):
         for change in (dict(headRefOid="f" * 40), dict(baseRefOid="f" * 40), dict(timelineItems=None),
                        dict(isDraft=True), dict(state="CLOSED"), dict(potentialMergeCommit=None),
