@@ -56,6 +56,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
+      id-token: write
       actions: read
       contents: read
     steps:
@@ -73,10 +74,23 @@ jobs:
             echo "::error::该提交已有正式附件，请重跑原工作流失败的作业。运行编号 $prior"
             exit 1
           fi
+      - name: 拒绝在 S3 重复构建同一版正式附件
+        uses: ./.github/actions/s3-artifact
+        with:
+          operation: check-new
+          bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
+          region: ${{ vars.S3_ARTIFACT_REGION }}
+          role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
+          name: duankou-${{ inputs.tag }}-${{ inputs.revision }}
       - name: 从锁定的提交构建并核对正式附件
         run: python3 -m scripts.release build
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: ./.github/actions/s3-artifact
+        if: ${{ github.repository == 'shiyi-work/duankou' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main') }}
         with:
+          operation: upload
+          bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
+          region: ${{ vars.S3_ARTIFACT_REGION }}
+          role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
           name: duankou-${{ inputs.tag }}-${{ inputs.revision }}
           path: dist/
           if-no-files-found: error
@@ -87,14 +101,20 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
+      id-token: write
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: ./.github/actions/s3-artifact
+        if: ${{ github.repository == 'shiyi-work/duankou' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main') }}
         with:
+          operation: download
+          bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
+          region: ${{ vars.S3_ARTIFACT_REGION }}
+          role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
           name: duankou-${{ inputs.tag }}-${{ inputs.revision }}
           path: dist
       - name: 创建组织标签，在草稿中核验全部附件后发布
