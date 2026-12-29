@@ -252,10 +252,13 @@ def reconcile(n, expected_head, *, observed=None):
     # 轮询期间沿用已有标记，撤销成功时只写普通待定，避免重置时间。
     renew = changed or (marker is not None and marker is prior)
     desired = c.status(state, renew=renew and state == "pending")
-    if prior and actions(prior) and all(prior.get(k) == v for k, v in desired.items()):
+    unchanged = prior and actions(prior) and all(prior.get(k) == v for k, v in desired.items())
+    # 沿用成功和写入成功都能放行 PR，必须执行相同的二次核验。
+    if not unchanged or state == "success":
+        require(receipt(c) == result and list(history(c)) == records and unique_head(c)
+                and candidate(n) == c, "复核时状态已变")
+    if unchanged:
         return "unchanged"
-    require(receipt(c) == result and list(history(c)) == records and unique_head(c)
-            and candidate(n) == c, "回写前状态已变")
     saved = call(f"repos/{ORG}/statuses/{c.head}", desired)
     require(all(saved.get(k) == v for k, v in desired.items()) and actions(saved)
             and latest(c)["id"] == saved["id"] and candidate(n) == c

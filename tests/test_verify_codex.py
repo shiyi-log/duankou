@@ -495,6 +495,37 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertEqual(review.main(), 1)
         self.assertEqual(self.writes[-1]["state"], "pending")
 
+    def test_unchanged_success_rechecks_deleted_receipt(self):
+        self.statuses.append(dict(C.status("success"), creator=WRITER))
+        receipt = review.receipt
+
+        def delete_after_read(c):
+            result = receipt(c)
+            self.data["/issues/7/comments?per_page=100"] = []
+            return result
+
+        with patch.object(review, "receipt", side_effect=delete_after_read):
+            self.assertEqual(review.main(), 1)
+        self.assertEqual(self.writes, [C.status("pending")])
+
+    def test_unchanged_success_rechecks_candidate_and_unique_head(self):
+        self.statuses.append(dict(C.status("success"), creator=WRITER))
+        receipt = review.receipt
+
+        def switch_after_read(c):
+            result = receipt(c)
+            self.switch_candidate()
+            return result
+
+        with patch.object(review, "receipt", side_effect=switch_after_read):
+            self.assertEqual(review.main(), 1)
+        self.assertEqual(self.writes, [review.candidate(7).status("pending", renew=True)])
+        self.pr["merge_commit_sha"] = C.merge
+        self.statuses[:] = [dict(C.status("success"), creator=WRITER)]
+        with patch.object(review, "unique_head", return_value=False):
+            self.assertEqual(review.main(), 1)
+        self.assertEqual(self.writes[-1], C.status("pending"))
+
     def test_evidence_changed_after_write(self):
         valid = ("success", (1, "date", "summary"))
         with patch.object(review, "receipt", side_effect=[valid, valid, ("failure", None)]):
