@@ -49,6 +49,7 @@ class VerifyCodexTests(unittest.TestCase):
                            performed_via_github_app=dict(id=1144995, slug="chatgpt-codex-connector"))
         self.node = dict(body=self.report["body"], isMinimized=False, lastEditedAt=self.report["updated_at"],
                          author=dict(databaseId=199175422), editor=dict(databaseId=199175422))
+        self.timeline = dict(headRefOid=C.head, baseRefOid=C.base, timelineItems=dict(nodes=[]))
         self.writes, self.statuses = [], []
         self.delta = dict(status="ahead", merge_base_commit=dict(sha=C.base))
         self.merge = dict(sha=C.merge, parents=[dict(sha=C.base), dict(sha=C.head)], tree=dict(sha="d" * 40))
@@ -68,8 +69,9 @@ class VerifyCodexTests(unittest.TestCase):
 
     def github(self, route, payload=None):
         if route == "graphql":
-            self.assertEqual(payload["variables"], {"id": "summary"})
-            return {"data": {"node": copy.deepcopy(self.node)}}
+            self.assertEqual(payload["variables"], {"id": "summary", "number": 7})
+            return {"data": {"node": copy.deepcopy(self.node),
+                             "repository": {"pullRequest": copy.deepcopy(self.timeline)}}}
         path = route.removeprefix("repos/shiyi-work/duankou")
         if payload is None:
             return copy.deepcopy(self.data[path])
@@ -915,6 +917,35 @@ class VerifyCodexTests(unittest.TestCase):
             self.assertEqual(review.reconcile(7, C.head), "unchanged")
         self.completed()
         self.assertEqual(review.reconcile(7, C.head), "success")
+
+    def test_return_to_same_commit_between_scans_uses_pr_timeline(self):
+        self.completed(when="2026-12-18T13:00:00Z")
+        self.assertEqual(review.reconcile(7, C.head), "success")
+        # The branch moved away and back while this commit's status history did not change.
+        self.timeline["timelineItems"]["nodes"] = [dict(createdAt="2026-12-18T14:00:00Z")]
+        self.assertEqual(review.reconcile(7, C.head), "pending")
+        self.completed(dict(CLEAN, has_any_findings=True), when="2026-12-18T13:00:00Z")
+        self.assertEqual(review.reconcile(7, C.head), "unchanged")
+        self.completed()
+        self.assertEqual(review.reconcile(7, C.head), "success")
+
+    def test_timeline_and_candidate_markers_both_apply(self):
+        self.statuses.append(dict(C.status("pending", renew=True), creator=WRITER,
+                                  created_at="2026-12-18T16:00:00Z"))
+        self.timeline["timelineItems"]["nodes"] = [dict(createdAt="2026-12-18T14:00:00Z")]
+        self.completed()
+        self.assertEqual(review.reconcile(7, C.head), "unchanged")
+        self.completed(when="2026-12-18T16:00:01Z")
+        self.assertEqual(review.reconcile(7, C.head), "success")
+
+    def test_timeline_must_be_complete_and_bound_to_current_pr(self):
+        for change in (dict(headRefOid="f" * 40), dict(baseRefOid="f" * 40), dict(timelineItems=None),
+                       dict(timelineItems=dict(nodes=None)), dict(timelineItems=dict(nodes=[None])),
+                       dict(timelineItems=dict(nodes=[dict(createdAt="bad")]))):
+            with self.subTest(change=change), patch.dict(self.timeline, change):
+                self.statuses[:] = [dict(C.status("success"), creator=WRITER)]
+                review.main()
+                self.assertEqual(self.statuses[0]["state"], "pending")
 
     def test_source_moved_since_listing(self):
         self.data["/pulls?state=open&base=main&per_page=100"] = [

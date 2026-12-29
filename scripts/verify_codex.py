@@ -15,12 +15,33 @@ BOT, APP, ACTIONS = 199175422, 1144995, 41898282
 CONNECTOR = "chatgpt-codex-connector"
 CONTEXT = "Independent Codex Review"
 HEADER = "<!-- codex-pull-request-review-summary -->"
-QUERY = """query($id:ID!) {
+QUERY = """query($id:ID!, $number:Int!) {
   node(id:$id) {
     ... on IssueComment {
       body isMinimized lastEditedAt
       author { ... on Bot { databaseId } }
       editor { ... on Bot { databaseId } }
+    }
+  }
+  repository(owner:"shiyi-work", name:"duankou") {
+    pullRequest(number:$number) {
+      headRefOid baseRefOid
+      timelineItems(last:1, itemTypes:[
+        HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_DELETED_EVENT, HEAD_REF_RESTORED_EVENT,
+        BASE_REF_FORCE_PUSHED_EVENT, BASE_REF_CHANGED_EVENT, REOPENED_EVENT,
+        CONVERT_TO_DRAFT_EVENT, READY_FOR_REVIEW_EVENT
+      ]) {
+        nodes {
+          ... on HeadRefForcePushedEvent { createdAt }
+          ... on HeadRefDeletedEvent { createdAt }
+          ... on HeadRefRestoredEvent { createdAt }
+          ... on BaseRefForcePushedEvent { createdAt }
+          ... on BaseRefChangedEvent { createdAt }
+          ... on ReopenedEvent { createdAt }
+          ... on ConvertToDraftEvent { createdAt }
+          ... on ReadyForReviewEvent { createdAt }
+        }
+      }
     }
   }
 }"""
@@ -183,8 +204,14 @@ def receipt(c):
     if app.get("id") != APP or app.get("slug") != CONNECTOR:
         return "pending", None
     # REST 保留原作者。再从 GraphQL 核对最后编辑者和正文，防止采信他人改写的摘要。
-    result = call("graphql", {"query": QUERY, "variables": {"id": report["node_id"]}})
+    result = call("graphql", {"query": QUERY, "variables": {"id": report["node_id"], "number": c.number}})
     require(not result.get("errors"), "无法核对摘要")
+    pr = result["data"]["repository"]["pullRequest"]
+    if (pr["headRefOid"], pr["baseRefOid"]) != (c.head, c.base):
+        raise CandidateChanged("摘要对应的 PR 已变")
+    # 源分支退回同一提交时，其状态历史看不到中间提交。用 PR 时间线补足时效证据。
+    events = pr["timelineItems"]["nodes"]
+    require(type(events) is list and len(events) <= 1, "PR 时间线不完整")
     node = result["data"]["node"]
     if not node or node["isMinimized"] is not False or node["body"] != report["body"]:
         return "pending", None
@@ -192,7 +219,10 @@ def receipt(c):
     if ((node["author"] or {}).get("databaseId") != BOT
             or (edited and (node["editor"] or {}).get("databaseId") != BOT)):
         return "pending", None
-    return verdict(report["body"], c.head), (report["id"], report["updated_at"], report["body"])
+    evidence = (report["id"], report["updated_at"], report["body"], events)
+    if events and not fresh_code_review(c, evidence, events[0]["createdAt"]):
+        return "pending", evidence
+    return verdict(report["body"], c.head), evidence
 
 
 def history(c):
@@ -229,7 +259,7 @@ def needs_new_review(c, status):
     return actions(status) and all(status.get(k) == v for k, v in c.status("pending", renew=True).items())
 
 
-def fresh_code_review(c, evidence, pending):
+def fresh_code_review(c, evidence, threshold):
     # 整条评论的 updated_at 也会因安全审查更新，只认 Code Review 行自己的完成时间。
     rows = [line for line in evidence[2].splitlines() if line.startswith("| 📝 **Code Review** |")]
     if len(rows) != 1:
@@ -241,7 +271,7 @@ def fresh_code_review(c, evidence, pending):
         return False
     try:
         finished = datetime.fromisoformat(match[1].replace("Z", "+00:00"))
-        since = datetime.fromisoformat(pending["created_at"].replace("Z", "+00:00"))
+        since = datetime.fromisoformat(threshold.replace("Z", "+00:00"))
         return (finished.tzinfo is not None and since.tzinfo is not None
                 and finished >= since + timedelta(seconds=1))
     except (TypeError, KeyError, ValueError, AttributeError, OverflowError):
@@ -342,7 +372,7 @@ def reconcile(n, expected_head, *, observed=None):
     state, evidence = result
     if blocked:
         state = "failure"
-    elif changed or (marker and state in ("success", "failure") and not fresh_code_review(c, evidence, marker)):
+    elif changed or (marker and state in ("success", "failure") and not fresh_code_review(c, evidence, marker.get("created_at"))):
         state = "pending"
     # 轮询期间沿用已有标记，撤销成功时只写普通待定，避免重置时间。
     renew = changed or (marker is not None and marker is prior)
