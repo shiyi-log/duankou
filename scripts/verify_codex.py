@@ -1,0 +1,218 @@
+"""从组织 main 核验 Codex 官方审查摘要，不读取或运行 PR 代码。"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+
+
+ORG, PERSONAL = "shiyi-work/duankou", "shiyi-log/duankou"
+SOURCE, FORK, OWNER = 1503368162, 1447253309, 304774077
+BOT, APP, ACTIONS = 199175422, 1144995, 41898282
+CONNECTOR = "chatgpt-codex-connector"
+CONTEXT = "Independent Codex Review"
+HEADER = "<!-- codex-pull-request-review-summary -->"
+QUERY = """query($id:ID!) {
+  node(id:$id) {
+    ... on IssueComment {
+      body isMinimized lastEditedAt
+      author { ... on Bot { databaseId } }
+      editor { ... on Bot { databaseId } }
+    }
+  }
+}"""
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def call(route, payload=None):
+    args = ["gh", "api", "--hostname", "github.com", route]
+    if payload is not None:
+        args.extend(["--method", "POST", "--input", "-"])
+    output = subprocess.run(args, input=json.dumps(payload) if payload is not None else None,
+                            text=True, capture_output=True, timeout=30, check=True)
+    return json.loads(output.stdout)
+
+
+def read(path):
+    return call("repos/" + ORG + path)
+
+
+def page(path):
+    items = read(path + ("&" if "?" in path else "?") + "per_page=100")
+    require(type(items) is list and len(items) < 100, "无法确认列表完整")
+    return items
+
+
+def actor(obj, uid, name, kind="Bot"):
+    return (obj.get("id"), obj.get("login"), obj.get("type")) == (uid, name, kind)
+
+
+def eligible(pr):
+    head, base = pr["head"], pr["base"]
+    fork = head.get("repo") or {}
+    return (pr["state"] == "open" and pr["draft"] is False
+            and actor(pr["user"], OWNER, "shiyi-log", "User")
+            and base["ref"] == "main" and base["repo"]["id"] == SOURCE
+            and base["repo"]["full_name"] == ORG and base["repo"]["private"] is False
+            and head["ref"] not in ("main", "HEAD", "") and fork.get("id") == FORK
+            and fork["full_name"] == PERSONAL and fork["private"] is False
+            and actor(fork["owner"], OWNER, "shiyi-log", "User"))
+
+
+@dataclass(frozen=True)
+class Candidate:
+    number: int
+    base: str
+    head: str
+    merge: str
+
+    def status(self, state):
+        return dict(context=CONTEXT, state=state,
+                    description=f"Codex {state} on PR #{self.number}, candidate {self.merge}",
+                    target_url=f"https://github.com/{ORG}/pull/{self.number}/files")
+
+
+def candidate(n):
+    require(type(n) is int and n > 0, "PR 编号无效")
+    pr = read(f"/pulls/{n}")
+    require(pr["number"] == n and eligible(pr) and pr["mergeable"] is True, "PR 已变化或不可合并")
+    c = Candidate(n, pr["base"]["sha"], pr["head"]["sha"], pr["merge_commit_sha"])
+    require(all(re.fullmatch("[a-f0-9]{40}", sha or "") for sha in (c.base, c.head, c.merge))
+            and read("/git/ref/heads/main")["object"]["sha"] == c.base == os.environ["GITHUB_SHA"],
+            "请在最新组织 main 上重新核验")
+    return c
+
+
+def verify_tree(c):
+    delta = read(f"/compare/{c.base}...{c.head}?per_page=1")
+    merge, head = (read("/git/commits/" + sha) for sha in (c.merge, c.head))
+    require(delta["status"] == "ahead" and delta["merge_base_commit"]["sha"] == c.base
+            and merge["sha"] == c.merge and head["sha"] == c.head
+            and [p["sha"] for p in merge["parents"]] == [c.base, c.head]
+            and merge["tree"]["sha"] == head["tree"]["sha"], "请更新分支并复核合并候选")
+
+
+def unique(pairs):
+    require(len(dict(pairs)) == len(pairs), "重复字段")
+    return dict(pairs)
+
+
+def verdict(body, head):
+    # 只接受已知版本的结构化 Code Review，忽略评论正文、点赞和人工批准。
+    lines = body.splitlines()
+    if len(lines) < 2 or lines[0] != HEADER or body.count("<!-- codex-review-state:") != 1:
+        return "pending"
+    match = re.fullmatch(r"<!-- codex-review-state:v1 (\{.*\}) -->", lines[1])
+    if not match:
+        return "pending"
+    try:
+        data = json.loads(match[1], object_pairs_hook=unique)
+        code = data["code_review"]
+        if (code["commit_sha"] != head or code["status"] != "completed"
+                or set(code) != {"commit_sha", "status", "has_any_findings", "has_unresolved_findings"}):
+            return "pending"
+        flags = (code["has_any_findings"], code["has_unresolved_findings"])
+        if not all(type(value) is bool for value in flags):
+            return "pending"
+        if any(flags):
+            return "failure"
+        security = data.get("security_review") or {}
+        if (security.get("commit_sha") == head and security.get("status") == "completed"
+                and security.get("has_unresolved_findings") is True):
+            return "failure"
+        return "success"
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return "pending"
+
+
+def receipt(c):
+    reports = [item for item in page(f"/issues/{c.number}/comments")
+               if actor(item["user"], BOT, CONNECTOR + "[bot]")
+               and (item.get("body") or "").startswith(HEADER)]
+    if len(reports) != 1:
+        return "pending", None
+    report = reports[0]
+    app = report.get("performed_via_github_app") or {}
+    if app.get("id") != APP or app.get("slug") != CONNECTOR:
+        return "pending", None
+    # REST 保留原作者。再从 GraphQL 核对最后编辑者和正文，防止采信他人改写的摘要。
+    result = call("graphql", {"query": QUERY, "variables": {"id": report["node_id"]}})
+    require(not result.get("errors"), "无法核对摘要")
+    node = result["data"]["node"]
+    if not node or node["isMinimized"] is not False or node["body"] != report["body"]:
+        return "pending", None
+    edited = node["lastEditedAt"] is not None or node["editor"] is not None
+    if ((node["author"] or {}).get("databaseId") != BOT
+            or (edited and (node["editor"] or {}).get("databaseId") != BOT)):
+        return "pending", None
+    return verdict(report["body"], c.head), (report["id"], report["updated_at"], report["body"])
+
+
+def latest(c):
+    return next((s for s in page(f"/commits/{c.head}/statuses") if s["context"] == CONTEXT), None)
+
+
+def matches(c, status):
+    return status and all(status.get(k) == v for k, v in c.status(status["state"]).items())
+
+
+def actions(status):
+    return actor(status["creator"], ACTIONS, "github-actions[bot]")
+
+
+def reconcile(n):
+    c = candidate(n)
+    verify_tree(c)
+    result = receipt(c)
+    state = result[0]
+    prior = latest(c)
+    if matches(c, prior):
+        if actions(prior) and prior["state"] == state:
+            return "unchanged"
+        if actor(prior["creator"], OWNER, "shiyi-log", "User"):
+            if prior["state"] == "failure" or (prior["state"] == "success" and state != "failure"):
+                return "local"
+    if state == "pending" and (not prior or (matches(c, prior) and prior["state"] == "pending")):
+        return "waiting"
+    require(receipt(c) == result and latest(c) == prior and candidate(n) == c, "回写前状态已变")
+    saved = call(f"repos/{ORG}/statuses/{c.head}", c.status(state))
+    require(matches(c, saved) and saved["state"] == state and actions(saved)
+            and latest(c)["id"] == saved["id"] and candidate(n) == c, "无法确认回写结果")
+    return state
+
+
+def main():
+    require(os.environ.get("GITHUB_REPOSITORY") == ORG
+            and os.environ.get("GITHUB_REPOSITORY_ID") == str(SOURCE)
+            and os.environ.get("GITHUB_REF") == "refs/heads/main"
+            and os.environ.get("GITHUB_EVENT_NAME") in {"issue_comment", "schedule", "workflow_dispatch"}
+            and os.environ.get("GH_TOKEN"), "只允许在组织 main 执行")
+    repo = read("")
+    require(repo["id"] == SOURCE and repo["full_name"] == ORG and repo["default_branch"] == "main"
+            and repo["private"] is False and repo["fork"] is True
+            and repo["parent"]["id"] == FORK and repo["parent"]["full_name"] == PERSONAL,
+            "仓库关系已变化")
+    failed = False
+    for pr in page("/pulls?state=open&base=main"):
+        if not eligible(pr):
+            continue
+        n = pr["number"]
+        try:
+            print(f"PR #{n} {reconcile(n)}")
+        except Exception as error:
+            failed = True
+            print(f"PR #{n} 无法核验 ({type(error).__name__})", file=sys.stderr)
+    return int(failed)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as error:
+        sys.exit(f"核验中止 ({type(error).__name__})")

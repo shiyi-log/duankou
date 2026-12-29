@@ -1,0 +1,44 @@
+name: Verify Codex review
+
+on:
+  issue_comment:
+    types: [created, edited, deleted]
+  workflow_dispatch:
+  schedule:
+    - cron: '17,47 * * * *'
+
+permissions: {}
+
+concurrency:
+  group: duankou-verify-codex-${{ github.repository_id }}
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  verify:
+    if: >-
+      github.repository == 'shiyi-work/duankou' && github.repository_id == '1503368162' &&
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+        github.event.comment.user.id == 199175422) ||
+       (github.event_name == 'workflow_dispatch' && github.actor_id == '304774077') ||
+       github.event_name == 'schedule')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      statuses: write
+    steps:
+      - name: 只检出组织默认分支的核验脚本
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/verify_codex.py
+          sparse-checkout-cone-mode: false
+      - name: 核对 GitHub App、审查结论和最新合并候选
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B scripts/verify_codex.py

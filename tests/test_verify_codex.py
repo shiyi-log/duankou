@@ -1,0 +1,130 @@
+"""离线模拟官方 Codex 摘要、合并候选与提交状态。"""
+
+import copy
+import json
+import os
+import unittest
+from unittest.mock import patch
+
+from scripts import verify_codex as review
+
+
+C = review.Candidate(7, "a" * 40, "b" * 40, "c" * 40)
+OWNER = dict(id=304774077, login="shiyi-log", type="User")
+WRITER = dict(id=41898282, login="github-actions[bot]", type="Bot")
+CLEAN = dict(commit_sha=C.head, status="completed", has_any_findings=False, has_unresolved_findings=False)
+
+
+def summary(code=CLEAN, security=None):
+    data = json.dumps(dict(code_review=code, security_review=security), separators=(",", ":"))
+    return ("<!-- codex-pull-request-review-summary -->\n"
+            f"<!-- codex-review-state:v1 {data} -->\n\n<details>Codex Review Summary</details>")
+
+
+class VerifyCodexTests(unittest.TestCase):
+    def setUp(self):
+        fork = dict(id=1447253309, full_name="shiyi-log/duankou", private=False, owner=OWNER)
+        repo = dict(id=1503368162, full_name="shiyi-work/duankou", private=False,
+                    fork=True, default_branch="main", parent=fork)
+        self.pr = dict(number=7, state="open", draft=False, user=OWNER, mergeable=True, merge_commit_sha=C.merge,
+                       head=dict(ref="codex/task", repo=fork, sha=C.head), base=dict(ref="main", repo=repo, sha=C.base))
+        self.report = dict(id=5, node_id="summary", updated_at="2026-12-18T14:38:05Z", body=summary(),
+                           user=dict(id=199175422, login="chatgpt-codex-connector[bot]", type="Bot"),
+                           performed_via_github_app=dict(id=1144995, slug="chatgpt-codex-connector"))
+        self.node = dict(body=self.report["body"], isMinimized=False, lastEditedAt=self.report["updated_at"],
+                         author=dict(databaseId=199175422), editor=dict(databaseId=199175422))
+        self.writes, self.statuses = [], []
+        self.delta = dict(status="ahead", merge_base_commit=dict(sha=C.base))
+        self.merge = dict(sha=C.merge, parents=[dict(sha=C.base), dict(sha=C.head)], tree=dict(sha="d" * 40))
+        self.data = {
+            "": repo, "/pulls?state=open&base=main&per_page=100": [self.pr], "/pulls/7": self.pr,
+            "/git/ref/heads/main": dict(object=dict(sha=C.base)),
+            f"/compare/{C.base}...{C.head}?per_page=1": self.delta,
+            f"/git/commits/{C.merge}": self.merge, f"/git/commits/{C.head}": dict(sha=C.head, tree=dict(sha="d" * 40)),
+            "/issues/7/comments?per_page=100": [self.report], f"/commits/{C.head}/statuses?per_page=100": self.statuses,
+        }
+        for stub in (patch.object(review, "call", side_effect=self.github), patch("builtins.print"),
+                     patch.dict(os.environ, GITHUB_REPOSITORY=review.ORG, GITHUB_REF="refs/heads/main",
+                                GITHUB_REPOSITORY_ID="1503368162", GITHUB_SHA=C.base,
+                                GITHUB_EVENT_NAME="issue_comment", GH_TOKEN="offline")):
+            stub.start()
+            self.addCleanup(stub.stop)
+
+    def github(self, route, payload=None):
+        if route == "graphql":
+            self.assertEqual(payload["variables"], {"id": "summary"})
+            return {"data": {"node": copy.deepcopy(self.node)}}
+        path = route.removeprefix("repos/shiyi-work/duankou")
+        if payload is None:
+            return copy.deepcopy(self.data[path])
+        self.assertEqual(route, f"repos/shiyi-work/duankou/statuses/{C.head}")
+        self.writes.append(payload)
+        self.statuses.insert(0, dict(payload, id=len(self.writes), creator=WRITER))
+        return self.statuses[0]
+
+    def test_verified_once_and_revoked_when_hidden(self):
+        self.assertEqual(review.main(), 0)
+        self.assertEqual(review.reconcile(7), "unchanged")
+        self.assertEqual(self.writes, [C.status("success")])
+        self.node["isMinimized"] = True
+        self.assertEqual(review.reconcile(7), "pending")
+        self.assertEqual(self.writes[-1], C.status("pending"))
+
+    def test_wrong_source_or_event(self):
+        for obj, change in [(self.pr, dict(draft=True)), (self.pr, dict(user=dict(OWNER, id=1))),
+                            (self.pr["head"], dict(ref="main")), (self.pr["head"], dict(repo=None)),
+                            (self.pr["base"], dict(ref="other")), (self.pr, dict(state="closed"))]:
+            with patch.dict(obj, change):
+                self.assertFalse(review.eligible(self.pr))
+        for change in [dict(GITHUB_EVENT_NAME="pull_request"), dict(GITHUB_REPOSITORY=review.PERSONAL),
+                       dict(GITHUB_REF="refs/heads/other")]:
+            with patch.dict(os.environ, change), self.assertRaises(ValueError):
+                review.main()
+        self.assertFalse(self.writes)
+
+    def test_tampered_or_missing_report(self):
+        for obj, change in [(self.report["user"], dict(id=1)), (self.report["performed_via_github_app"], dict(id=1)),
+                            (self.node, dict(body="edited")), (self.node, dict(editor=None)),
+                            (self.node, dict(editor=dict(databaseId=1))), (self.node, dict(isMinimized=True)),
+                            (self.node, dict(author=dict(databaseId=1)))]:
+            with patch.dict(obj, change):
+                self.assertEqual(review.reconcile(7), "waiting")
+        for count in (0, 2):
+            self.data["/issues/7/comments?per_page=100"] = [self.report] * count
+            self.assertEqual(review.reconcile(7), "waiting")
+        self.assertFalse(self.writes)
+
+    def test_verdict_requires_current_unambiguous_completion(self):
+        for body in ("👍", summary() * 2, summary().replace("v1 ", "v2 "), summary({}),
+                     summary().replace('"status":', '"status":"failed","status":'),
+                     summary(dict(CLEAN, commit_sha=C.base)), summary(dict(CLEAN, status="failed")),
+                     summary(dict(CLEAN, status="in_progress")), summary(dict(CLEAN, has_any_findings=0))):
+            self.assertEqual(review.verdict(body, C.head), "pending")
+        self.assertEqual(review.verdict(summary(dict(CLEAN, has_any_findings=True)), C.head), "failure")
+        self.assertEqual(review.verdict(summary(CLEAN, dict(CLEAN, has_unresolved_findings=True)), C.head), "failure")
+
+    def test_local_failure_preserved_and_official_blocker_wins(self):
+        self.statuses.append(dict(C.status("failure"), creator=OWNER))
+        self.assertEqual(review.reconcile(7), "local")
+        self.assertFalse(self.writes)
+        self.statuses[:] = [dict(C.status("success"), creator=OWNER)]
+        self.report["body"] = self.node["body"] = summary(dict(CLEAN, has_unresolved_findings=True))
+        self.assertEqual(review.reconcile(7), "failure")
+        self.assertEqual(self.writes, [C.status("failure")])
+
+    def test_candidate_and_list_must_be_complete(self):
+        for obj, change in [(self.delta, dict(status="diverged")), (self.merge, dict(parents=[])),
+                            (self.merge, dict(tree=dict(sha=C.base))), (self.pr, dict(mergeable=None)),
+                            (os.environ, dict(GITHUB_SHA=C.head)),
+                            (self.data, {"/issues/7/comments?per_page=100": [self.report] * 100})]:
+            with patch.dict(obj, change), self.assertRaises(ValueError):
+                review.reconcile(7)
+        self.assertFalse(self.writes)
+
+    def test_no_write_when_inputs_change(self):
+        for name, responses in [("candidate", [C, review.Candidate(7, C.base, C.head, "e" * 40)]),
+                                ("receipt", [("success", 1), ("pending", None)]),
+                                ("latest", [None, dict(C.status("failure"), creator=OWNER)])]:
+            with patch.object(review, name, side_effect=responses), self.assertRaises(ValueError):
+                review.reconcile(7)
+        self.assertFalse(self.writes)
