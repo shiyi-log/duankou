@@ -451,6 +451,57 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertEqual(review.reconcile(7, C.head), "pending")
         self.assertEqual(self.writes[-1], C.status("pending", renew=True))
 
+    def test_merge_sha_seen_while_mergeability_unknown_survives_retry(self):
+        read = review.read
+        for switched_at in (1, 2, 3):
+            with self.subTest(switched_at=switched_at):
+                self.writes.clear()
+                self.statuses[:] = [dict(C.status("success" if switched_at < 3 else "pending"), creator=WRITER)]
+                self.completed(when="2026-12-18T13:00:00Z")
+                reads = 0
+
+                def transient(path):
+                    nonlocal reads
+                    if path == "/pulls/7":
+                        reads += 1
+                        if reads == switched_at:
+                            return dict(self.pr, mergeable=None, merge_commit_sha="f" * 40)
+                    return read(path)
+
+                with patch.object(review, "read", side_effect=transient):
+                    self.assertEqual(review.main(), 1)
+                self.assertEqual(self.writes[-1], C.status("pending", renew=True))
+                self.statuses[0]["created_at"] = "2026-12-18T14:00:00Z"
+                for findings in (False, True):
+                    self.completed(dict(CLEAN, has_any_findings=findings), when="2026-12-18T13:00:00Z")
+                    self.assertEqual(review.reconcile(7, C.head), "unchanged")
+                self.completed()
+                self.assertEqual(review.reconcile(7, C.head), "success")
+
+    def test_unavailable_details_compare_retry_listing_with_trusted_prior(self):
+        read = review.read
+        for merge in (C.merge, "f" * 40):
+            with self.subTest(merge=merge):
+                self.writes.clear()
+                self.statuses[:] = [dict(C.status("pending"), creator=WRITER)]
+                listed = dict(self.pr, merge_commit_sha=merge)
+                lists = 0
+
+                def transient(path):
+                    nonlocal lists
+                    if path == "/pulls?state=open&base=main&per_page=100":
+                        lists += 1
+                        if lists == 2:
+                            return [listed]
+                    return read(path)
+
+                with patch.dict(self.pr, mergeable=None, merge_commit_sha=None), patch.object(
+                        review, "read", side_effect=transient):
+                    self.assertEqual(review.main(), 1)
+                self.assertEqual(lists, 2)
+                self.assertEqual(self.writes, [] if merge == C.merge else [review.shared_pending(C.head)])
+                self.assertEqual(review.reconcile(7, C.head), "success" if merge == C.merge else "pending")
+
     def test_switch_only_visible_in_pr_list_requires_review(self):
         self.statuses[:] = [dict(C.status("success"), creator=WRITER)]
         listed = dict(self.pr, merge_commit_sha="f" * 40)

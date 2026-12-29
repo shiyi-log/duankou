@@ -97,11 +97,20 @@ def listed_candidate(pr):
     return None
 
 
+class UnconfirmedCandidate(ValueError):
+    """详情已有 SHA，但 GitHub 尚未确认能否合并。"""
+
+    def __init__(self, observed):
+        super().__init__("合并候选未确认")
+        self.observed = observed
+
+
 def candidate(n):
     require(type(n) is int and n > 0, "PR 编号无效")
     pr = read(f"/pulls/{n}")
-    require(pr["number"] == n and eligible(pr) and pr["mergeable"] is True, "PR 已变化或不可合并")
     c = listed_candidate(pr)
+    if pr["number"] != n or not eligible(pr) or pr.get("mergeable") is not True:
+        raise UnconfirmedCandidate(c)
     require(c and all(re.fullmatch("[a-f0-9]{40}", sha or "") for sha in (c.base, c.head)), "提交格式异常")
     return c
 
@@ -236,13 +245,20 @@ def fresh_code_review(c, evidence, pending):
         return False
 
 
-def unique_head(c):
-    pulls = [p for p in pages("/pulls?state=open&base=main") if p["head"]["sha"] == c.head]
-    require(any(p["number"] == c.number for p in pulls), "PR 已变")
-    if len(pulls) != 1:
-        return False
-    if pulls[0]["base"]["sha"] != c.base or (c.merge and listed_candidate(pulls[0]) not in (None, c)):
-        raise CandidateChanged("PR 列表中的候选已变")
+def unique_head(c, prior=None):
+    found = False
+    for pr in pages("/pulls?state=open&base=main"):
+        if pr["head"]["sha"] != c.head:
+            continue
+        if pr["number"] != c.number or found:
+            return False
+        found = True
+        listed = listed_candidate(pr)
+        # 详情中暂时没有候选时，仍与之前的可信记录比较补查列表中的具体 SHA。
+        same = listed is None or (listed == c if c.merge else matches(listed, prior))
+        if pr["base"]["sha"] != c.base or not same:
+            raise CandidateChanged("PR 列表中的候选已变")
+    require(found, "PR 已变")
     return True
 
 
@@ -347,7 +363,7 @@ def withdraw(pr, observed=None, *, switched=False, shared=False):
     # 共用期间不能证明候选始终未变。只写一条按源提交绑定的待定，不改写已有失败。
     if not shared:
         try:
-            shared = not unique_head(key)
+            shared = not unique_head(key, last)
         except Exception:
             # 无法确认唯一归属时只记录重审要求，包括首次核验和已有待定。
             shared = True
@@ -402,8 +418,12 @@ def main():
         except Exception as error:
             failed = True
             try:
-                withdraw(pr, observed or listed, switched=isinstance(error, CandidateChanged),
-                         shared=isinstance(error, SharedHead))
+                seen = observed or listed
+                switched = isinstance(error, CandidateChanged)
+                if isinstance(error, UnconfirmedCandidate) and error.observed:
+                    switched = seen is not None and seen != error.observed
+                    seen = error.observed
+                withdraw(pr, seen, switched=switched, shared=isinstance(error, SharedHead))
             except Exception:
                 print(f"PR #{n} 请人工复核现有状态", file=sys.stderr)
             print(f"PR #{n} 无法核验 ({type(error).__name__})", file=sys.stderr)
