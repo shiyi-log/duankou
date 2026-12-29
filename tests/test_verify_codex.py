@@ -310,6 +310,37 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertEqual(review.reconcile(7, C.head), "pending")
         self.assertEqual(self.writes[-1], C.status("pending", renew=True))
 
+    def check_candidate_seen_only_on_retry(self, findings):
+        self.statuses.append(dict(C.status("pending"), creator=WRITER))
+        new = self.switch_candidate()
+        self.completed(dict(CLEAN, has_any_findings=findings), when="2026-12-18T13:00:00Z")
+        with patch.object(review, "candidate", side_effect=TimeoutError):
+            self.assertEqual(review.main(), 1)
+            self.assertEqual(review.main(), 1)
+        self.assertEqual(self.writes, [new.status("pending", renew=True)])
+        self.pr["merge_commit_sha"] = C.merge
+        self.assertEqual(review.reconcile(7, C.head), "pending")
+        self.assertEqual(self.writes[-1], C.status("pending", renew=True))
+        self.statuses[0]["created_at"] = "2026-12-18T14:00:00Z"
+        self.assertEqual(review.reconcile(7, C.head), "unchanged")
+        self.completed()
+        self.assertEqual(review.reconcile(7, C.head), "success")
+
+    def test_candidate_seen_only_on_retry_rejects_old_success_on_return(self):
+        self.check_candidate_seen_only_on_retry(False)
+
+    def test_candidate_seen_only_on_retry_rejects_old_failure_on_return(self):
+        self.check_candidate_seen_only_on_retry(True)
+
+    def test_shared_head_does_not_rebind_existing_pending(self):
+        self.statuses.append(dict(C.status("pending"), creator=WRITER))
+        self.switch_candidate()
+        other = dict(self.pr, number=8)
+        self.data["/pulls?state=open&base=main&per_page=100"].append(other)
+        self.data["/pulls/8"] = other
+        self.assertEqual(review.main(), 1)
+        self.assertFalse(self.writes)
+
     def test_first_error_on_shared_head_does_not_bind_either_pr(self):
         self.data["/pulls?state=open&base=main&per_page=100"].append(dict(self.pr, number=8))
         self.data["/pulls/8"] = dict(self.pr, number=8)

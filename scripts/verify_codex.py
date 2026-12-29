@@ -287,14 +287,12 @@ def withdraw(pr, observed=None):
     last = latest(key)
     if last and last["state"] not in ("success", "pending"):
         return
-    if last is None:
-        require(unique_head(key), "无法确认首次候选归属")
     merge = current.get("merge_commit_sha")
     if current.get("mergeable") is True and re.fullmatch("[0-9a-f]{40}", merge or ""):
         c = Candidate(n, base, head, merge)
         # 首次扫描比较两次观测。已有记录时也不能忽略异常期间发生的切换。
-        same = (observed == c if not last else matches(c, last) and observed in (None, c))
-        if last and last["state"] == "pending" and (same or observed is None):
+        same = observed == c if not last else matches(c, last) and observed in (None, c)
+        if last and last["state"] == "pending" and same:
             return
         status = c.status("pending", renew=not same)
     else:
@@ -303,6 +301,11 @@ def withdraw(pr, observed=None):
         if last and last["state"] == "pending" and not changed:
             return
         status = suspended(n, head, base, {} if changed or not last else last)
+        if last and actions(last) and all(last.get(k) == v for k, v in status.items()):
+            return
+    # 首次记录或改绑待定状态前，补查所见的候选必须唯一。共用源提交时仍要撤销成功。
+    if not last or last["state"] == "pending":
+        require(unique_head(key), "无法确认候选归属")
     require(read("/git/ref/heads/main")["object"]["sha"] == os.environ["GITHUB_SHA"] == base
             and latest(key) == last, "回写前基线或状态已变")
     call(f"repos/{ORG}/statuses/{head}", status)
