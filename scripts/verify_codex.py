@@ -408,7 +408,7 @@ def retire(pr, observed=None):
     return True
 
 
-def withdraw(pr, observed=None, *, switched=False, shared=False):
+def withdraw(pr, observed=None, *, hint=None, switched=False, shared=False):
     # 核验异常也要记录首次候选，不能将网络故障写成代码缺陷。
     n, head = pr["number"], pr["head"]["sha"]
     require(type(n) is int and n > 0 and re.fullmatch("[0-9a-f]{40}", head), "无效提交")
@@ -419,8 +419,10 @@ def withdraw(pr, observed=None, *, switched=False, shared=False):
         current = next(p for p in pages("/pulls?state=open&base=main") if p["number"] == n)
         shared = True
     require(current["number"] == n, "PR 已变")
+    # 列表及尚不可合并的详情只能提示变化，不能替代首次确认的候选。
+    seen = observed or hint
     if current["head"]["sha"] != head or not eligible(current):
-        retire(pr, observed)
+        retire(pr, seen)
         return
     base = current["base"]["sha"]
     key = listed_candidate(current) or Candidate(n, base, head, "")
@@ -442,13 +444,14 @@ def withdraw(pr, observed=None, *, switched=False, shared=False):
     elif current.get("mergeable") is True and re.fullmatch("[0-9a-f]{40}", merge or ""):
         c = Candidate(n, base, head, merge)
         # 首次扫描比较两次观测。已有记录时也不能忽略异常期间发生的切换。
-        same = not switched and (observed == c if not last else matches(c, last) and observed in (None, c))
+        same = observed == c if not last else matches(c, last) and seen in (None, c)
+        same = same and not switched
         if last and last["state"] == "pending" and same:
             return
         status = c.status("pending", renew=not same)
     else:
         # 见过不同候选时，即使旧候选稍后恢复，也不能复用切换前的结论。
-        changed = switched or any(c and c.merge and not matches(c, last) for c in (observed, key))
+        changed = switched or any(c and c.merge and not matches(c, last) for c in (seen, key))
         status = suspended(n, head, base, {} if changed or not last else last)
         if last and actions(last) and all(last.get(k) == v for k, v in status.items()):
             return
@@ -501,8 +504,8 @@ def main():
                     switched = error.head != pr["head"]["sha"] or error.base != pr["base"]["sha"]
                     if error.observed:
                         switched = switched or (seen is not None and seen != error.observed)
-                        seen = error.observed
-                withdraw(pr, seen, switched=switched, shared=isinstance(error, SharedHead))
+                        seen = seen or error.observed
+                withdraw(pr, observed, hint=seen, switched=switched, shared=isinstance(error, SharedHead))
             except Exception:
                 print(f"PR #{n} 请人工复核现有状态", file=sys.stderr)
             print(f"PR #{n} 无法核验 ({type(error).__name__})", file=sys.stderr)

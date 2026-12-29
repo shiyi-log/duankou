@@ -849,6 +849,53 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertEqual(self.writes[-1], C.status("pending", renew=True))
         self.assertEqual(review.reconcile(7, C.head), "unchanged")
 
+    def test_unconfirmed_new_source_cannot_replace_first_confirmed_candidate(self):
+        read = review.read
+        moved = dict(self.pr, head=dict(self.pr["head"], sha="e" * 40),
+                     mergeable=None, merge_commit_sha="f" * 40)
+        details = 0
+
+        def swap(path):
+            nonlocal details
+            if path == "/pulls/7":
+                details += 1
+                if details > 1:
+                    return moved
+            return read(path)
+
+        with patch.object(review, "read", side_effect=swap):
+            self.assertEqual(review.main(), 1)
+        self.assertEqual(self.writes, [review.shared_pending(C.head)])
+        self.switch_candidate()
+        self.assertEqual(review.reconcile(7, C.head), "pending")
+        self.assertEqual(self.writes[-1], review.candidate(7).status("pending", renew=True))
+
+    def test_first_unconfirmed_candidate_recovers_during_withdrawal(self):
+        read = review.read
+        for merge in (None, C.merge):
+            with self.subTest(merge=merge):
+                self.writes.clear()
+                self.statuses.clear()
+                details = 0
+
+                def recover(path):
+                    nonlocal details
+                    if path == "/pulls/7":
+                        details += 1
+                        if details == 1:
+                            return dict(self.pr, mergeable=None, merge_commit_sha=merge)
+                    return read(path)
+
+                with patch.object(review, "read", side_effect=recover):
+                    self.assertEqual(review.main(), 1)
+                self.assertEqual(self.writes, [C.status("pending", renew=True)])
+                self.statuses[0]["created_at"] = "2026-12-18T14:00:00Z"
+                for findings in (False, True):
+                    self.completed(dict(CLEAN, has_any_findings=findings), when="2026-12-18T13:00:00Z")
+                    self.assertEqual(review.reconcile(7, C.head), "unchanged")
+                self.completed()
+                self.assertEqual(review.reconcile(7, C.head), "success")
+
     def test_first_error_then_source_moves_retains_unbound_review_requirement(self):
         def timeout(c):
             self.pr["head"]["sha"] = "e" * 40
