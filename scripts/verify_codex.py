@@ -225,7 +225,23 @@ def fresh_code_review(c, evidence, pending):
 
 
 def unique_head(c):
-    return [p["number"] for p in pages("/pulls?state=open&base=main") if p["head"]["sha"] == c.head] == [c.number]
+    numbers = [p["number"] for p in pages("/pulls?state=open&base=main") if p["head"]["sha"] == c.head]
+    require(c.number in numbers, "PR 已变")
+    return len(numbers) == 1
+
+
+class SharedHead(ValueError):
+    """同一源提交有多个 PR，不能将待定状态归给其中之一。"""
+
+
+def require_unique(ok):
+    if not ok:
+        raise SharedHead("多个 PR 共用源 SHA")
+
+
+def shared_pending(head):
+    return dict(context=CONTEXT, state="pending", description="New review required for shared PR head",
+                target_url=f"https://github.com/{ORG}/commit/{head}")
 
 
 class CandidateChanged(ValueError):
@@ -264,15 +280,18 @@ def reconcile(n, expected_head, *, observed=None):
     unchanged = prior and actions(prior) and all(prior.get(k) == v for k, v in desired.items())
     # 沿用成功和写入成功都能放行 PR，必须执行相同的二次核验。
     if not unchanged or state == "success":
-        require(receipt(c) == result and list(history(c)) == records and unique_head(c), "复核时状态已变")
+        require(receipt(c) == result and list(history(c)) == records, "复核时状态已变")
+        require_unique(unique_head(c))
         confirm_candidate(c)
     if unchanged:
         return "unchanged"
     saved = call(f"repos/{ORG}/statuses/{c.head}", desired)
     confirm_candidate(c)
     require(all(saved.get(k) == v for k, v in desired.items()) and actions(saved)
-            and latest(c)["id"] == saved["id"]
-            and (state != "success" or (unique_head(c) and receipt(c) == result)), "无法确认回写结果")
+            and latest(c)["id"] == saved["id"], "无法确认回写结果")
+    if state == "success":
+        require_unique(unique_head(c))
+        require(receipt(c) == result, "回写后审查摘要已变")
     return state
 
 
@@ -290,7 +309,7 @@ def suspended(n, head, base, last):
                 target_url=f"https://github.com/{ORG}/pull/{n}/files")
 
 
-def withdraw(pr, observed=None, *, switched=False):
+def withdraw(pr, observed=None, *, switched=False, shared=False):
     # 核验异常也要记录首次候选，不能将网络故障写成代码缺陷。
     n, head = pr["number"], pr["head"]["sha"]
     require(type(n) is int and n > 0 and re.fullmatch("[0-9a-f]{40}", head), "无效提交")
@@ -302,7 +321,20 @@ def withdraw(pr, observed=None, *, switched=False):
     if last and last["state"] not in ("success", "pending"):
         return
     merge = current.get("merge_commit_sha")
-    if current.get("mergeable") is True and re.fullmatch("[0-9a-f]{40}", merge or ""):
+    # 共用期间不能证明候选始终未变。只写一条按源提交绑定的待定，不改写已有失败。
+    if not shared:
+        try:
+            shared = not unique_head(key)
+        except Exception:
+            if not last or last["state"] != "success":
+                raise
+            # 暂时无法重新列出 PR 时也要撤销原成功，不为它推断归属。
+            shared = True
+    if shared:
+        status = shared_pending(head)
+        if last and actions(last) and all(last.get(k) == v for k, v in status.items()):
+            return
+    elif current.get("mergeable") is True and re.fullmatch("[0-9a-f]{40}", merge or ""):
         c = Candidate(n, base, head, merge)
         # 首次扫描比较两次观测。已有记录时也不能忽略异常期间发生的切换。
         same = not switched and (observed == c if not last else matches(c, last) and observed in (None, c))
@@ -315,9 +347,6 @@ def withdraw(pr, observed=None, *, switched=False):
         status = suspended(n, head, base, {} if changed or not last else last)
         if last and actions(last) and all(last.get(k) == v for k, v in status.items()):
             return
-    # 首次记录或改绑待定状态前，补查所见的候选必须唯一。共用源提交时仍要撤销成功。
-    if not last or last["state"] == "pending":
-        require(unique_head(key), "无法确认候选归属")
     require(read("/git/ref/heads/main")["object"]["sha"] == os.environ["GITHUB_SHA"] == base
             and latest(key) == last, "回写前基线或状态已变")
     call(f"repos/{ORG}/statuses/{head}", status)
@@ -342,15 +371,15 @@ def main():
         n = pr["number"]
         observed = None
         try:
-            require(sum(p["head"]["sha"] == pr["head"]["sha"] for p in pulls) == 1,
-                    "多个 PR 共用源 SHA")
+            require_unique(sum(p["head"]["sha"] == pr["head"]["sha"] for p in pulls) == 1)
             observed = candidate(n)
             outcome = reconcile(n, pr["head"]["sha"], observed=observed)
             print(f"PR #{n} {outcome}")
         except Exception as error:
             failed = True
             try:
-                withdraw(pr, observed, switched=isinstance(error, CandidateChanged))
+                withdraw(pr, observed, switched=isinstance(error, CandidateChanged),
+                         shared=isinstance(error, SharedHead))
             except Exception:
                 print(f"PR #{n} 请人工复核现有状态", file=sys.stderr)
             print(f"PR #{n} 无法核验 ({type(error).__name__})", file=sys.stderr)

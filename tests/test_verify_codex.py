@@ -368,19 +368,54 @@ class VerifyCodexTests(unittest.TestCase):
             self.assertEqual(review.main(), 1)
         self.assertEqual(self.writes, [review.suspended(7, C.head, C.base, {})])
 
-    def test_shared_head_does_not_rebind_existing_pending(self):
-        self.statuses.append(dict(C.status("pending"), creator=WRITER))
-        self.switch_candidate()
+    def share_head(self):
         other = dict(self.pr, number=8)
         self.data["/pulls?state=open&base=main&per_page=100"].append(other)
         self.data["/pulls/8"] = other
-        self.assertEqual(review.main(), 1)
-        self.assertFalse(self.writes)
 
-    def test_first_error_on_shared_head_does_not_bind_either_pr(self):
-        self.data["/pulls?state=open&base=main&per_page=100"].append(dict(self.pr, number=8))
-        self.data["/pulls/8"] = dict(self.pr, number=8)
+    def test_shared_head_never_binds_either_pr_or_repeats_marker(self):
+        self.share_head()
+        for prior in (None, "pending", "success"):
+            with self.subTest(prior=prior):
+                self.writes.clear()
+                self.statuses[:] = [dict(C.status(prior), creator=WRITER)] if prior else []
+                self.assertEqual(review.main(), 1)
+                self.assertEqual(review.main(), 1)
+                self.assertEqual(self.writes, [review.shared_pending(C.head)])
+                self.assertFalse(review.matches(C, self.statuses[0]))
+
+    def test_shared_head_switch_cannot_revive_previous_receipt(self):
+        self.statuses.append(dict(C.status("success"), creator=WRITER))
+        self.share_head()
         self.assertEqual(review.main(), 1)
+        self.switch_candidate()
+        self.assertEqual(review.main(), 1)
+        self.data["/pulls?state=open&base=main&per_page=100"].pop()
+        self.pr["merge_commit_sha"] = C.merge
+        self.completed(when="2026-12-18T13:00:00Z")
+        self.assertEqual(review.reconcile(7, C.head), "pending")
+        self.assertEqual(self.writes[-1], C.status("pending", renew=True))
+        self.statuses[0]["created_at"] = "2026-12-18T14:00:00Z"
+        self.assertEqual(review.reconcile(7, C.head), "unchanged")
+        self.completed(dict(CLEAN, has_any_findings=True), when="2026-12-18T13:00:00Z")
+        self.assertEqual(review.reconcile(7, C.head), "unchanged")
+        self.completed()
+        self.assertEqual(review.reconcile(7, C.head), "success")
+
+    def test_withdrawal_does_not_assume_ownership_after_list_error(self):
+        self.statuses.append(dict(C.status("success"), creator=WRITER))
+        with patch.object(review, "receipt", side_effect=TimeoutError), patch.object(
+                review, "unique_head", side_effect=TimeoutError):
+            self.assertEqual(review.main(), 1)
+        self.assertEqual(self.writes, [review.shared_pending(C.head)])
+        self.assertEqual(review.reconcile(7, C.head), "pending")
+        self.assertEqual(self.writes[-1], C.status("pending", renew=True))
+
+    def test_shared_head_does_not_overwrite_failure(self):
+        self.share_head()
+        for creator in (WRITER, OWNER):
+            self.statuses[:] = [dict(C.status("failure"), creator=creator)]
+            self.assertEqual(review.main(), 1)
         self.assertFalse(self.writes)
 
     def test_first_error_never_overwrites_concurrent_status_or_stale_run(self):
@@ -524,7 +559,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.statuses[:] = [dict(C.status("success"), creator=WRITER)]
         with patch.object(review, "unique_head", return_value=False):
             self.assertEqual(review.main(), 1)
-        self.assertEqual(self.writes[-1], C.status("pending"))
+        self.assertEqual(self.writes[-1], review.shared_pending(C.head))
 
     def test_recheck_switch_survives_return_before_withdrawal(self):
         other = review.Candidate(7, C.base, C.head, "f" * 40)
