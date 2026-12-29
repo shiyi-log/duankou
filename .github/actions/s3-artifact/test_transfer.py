@@ -104,3 +104,70 @@ class Transfer(unittest.TestCase):
                 z.writestr(name, "fixture")
             with self.assertRaises(ValueError):
                 transfer.extract(archive, self.dest, set())
+
+    def test_glob_roots_and_metadata(self):
+        for name in ("a.txt", "b.txt", "ignore.log"):
+            (self.source / name).write_text("ok")
+        os.environ["ARTIFACT_PATH"] = str(self.source / "*.txt")
+        self.send()
+        record = next(iter(self.store.objects.values()))[1]
+        del record["Metadata"]
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            self.receive()
+        with zipfile.ZipFile(self.folder / "artifact.zip") as z:
+            self.assertEqual(sorted(z.namelist()), ["a.txt", "b.txt"])
+
+    def test_regular_files_only(self):
+        for name in ("dir/", "non:portable", "dir/../file"):
+            with self.assertRaises(ValueError):
+                transfer.member_parts(name)
+        if os.name != "nt":
+            (self.source / "link").symlink_to(self.folder, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                self.send()
+
+    def test_both_writes_are_conditional(self):
+        from unittest.mock import Mock
+        client = Mock()
+        transfer.protect_writes(client)
+        operations = set()
+        for registration in client.meta.events.register.call_args_list:
+            event, handler = registration.args
+            params = {}
+            handler(params)
+            self.assertEqual(params["IfNoneMatch"], "*")
+            operations.add(event.rsplit(".", 1)[-1])
+        self.assertEqual(operations, {"PutObject", "CompleteMultipartUpload"})
+
+    def test_common_directory_root(self):
+        other = self.folder / "other"
+        other.mkdir()
+        for base in (self.source, other):
+            (base / "same").write_text(base.name)
+        self.assertEqual([name for _, name in transfer.files(str(self.source))], ["same"])
+        paths = f"{self.source}\n{other}"
+        self.assertEqual(sorted(name for _, name in transfer.files(paths)), ["build/same", "other/same"])
+
+    def test_nonportable_input_is_rejected_before_upload(self):
+        if os.name == "nt":
+            self.skipTest("Windows rejects these filenames")
+        for name in ("report:latest", "report\\data"):
+            path = self.source / name
+            path.write_bytes(b"test")
+            with self.assertRaises(ValueError):
+                self.send()
+            self.assertFalse(self.store.objects)
+            path.unlink()
+
+    def test_retention_tags_and_corrupt_object(self):
+        (self.source / "binary").write_bytes(b"ok")
+        for days in (1, 3, 7, 14, 30, 90):
+            os.environ.update(ARTIFACT_NAME=f"app-{days}", ARTIFACT_DAYS=str(days))
+            self.send()
+            key = self.prefix + f"1/app-{days}.zip"
+            meta = self.store.objects[key][1]
+            self.assertEqual(meta["Tagging"], f"retention={days}")
+        self.store.objects[key] = (b"corrupted", meta)
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            self.receive()
+        self.assertFalse(self.dest.exists())

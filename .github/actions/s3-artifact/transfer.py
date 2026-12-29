@@ -24,31 +24,53 @@ def digest(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def member_parts(name):
+    parts = name.split("/")
+    if any(part in ("", ".", "..") or ":" in part or "\\" in part for part in parts):
+        raise ValueError("Unsafe or nonportable archive path")
+    return parts
+
+
 def files(paths):
     selected, roots = set(), []
     for line in paths.splitlines():
         if not line.strip():
             continue
-        pattern = os.path.abspath(line.strip())
-        base = Path(pattern)
-        while glob.has_magic(str(base)):
-            base = base.parent
-        roots.append(base if base.is_dir() or glob.has_magic(pattern) else base.parent)
-        for item in glob.iglob(pattern, recursive=True):
-            path = Path(item)
-            if path.is_symlink():
+        path = Path(os.path.abspath(line.strip()))
+        if glob.has_magic(str(path.parent)):
+            raise ValueError("Only filename globs are supported")
+        wildcard = glob.has_magic(path.name)
+        base = path if not wildcard and path.is_dir() else path.parent
+        roots.append(base)
+        for item in base.glob(path.name) if wildcard else [path]:
+            if item.is_symlink():
                 raise ValueError("Symlink input is not allowed")
-            for f in path.rglob("*") if path.is_dir() else [path]:
-                if f.is_file() and not any(p.startswith(".") for p in f.relative_to(base if base.is_dir() else base.parent).parts):
-                    if f.is_symlink() or not f.resolve().is_relative_to(roots[-1].resolve()):
-                        raise ValueError("Link leaves artifact root")
-                    selected.add(f)
+            for f in item.rglob("*") if item.is_dir() else [item]:
+                if f.is_symlink():
+                    raise ValueError("Refusing symlink inside artifact")
+                if not f.is_file() or any(p.startswith(".") for p in f.relative_to(base).parts):
+                    continue
+                if not f.resolve().is_relative_to(base.resolve()):
+                    raise ValueError("File leaves artifact root")
+                selected.add(f)
     if selected:
         root = Path(os.path.commonpath(roots))
         for f in sorted(selected):
             if f.suffix.lower() in (".key", ".p12", ".pfx", ".jks", ".keystore") or f.name in ("id_rsa", "id_ed25519"):
                 raise ValueError("Unexpected key material")
-            yield f, f.relative_to(root).as_posix()
+            relative = f.relative_to(root).as_posix()
+            member_parts(relative)
+            yield f, relative
+
+
+def require_new_object(params, **kwargs):
+    # upload_file does not expose the conditional-write header in ExtraArgs.
+    params["IfNoneMatch"] = "*"
+
+
+def protect_writes(client):
+    for operation in ("PutObject", "CompleteMultipartUpload"):
+        client.meta.events.register("before-parameter-build.s3." + operation, require_new_object)
 
 
 def upload(s3, bucket, prefix, tmp):
@@ -111,9 +133,10 @@ def extract(archive, root, written):
     root = root.resolve()
     with zipfile.ZipFile(archive) as z:
         for entry in z.infolist():
-            parts = entry.filename.split("/")
-            if any(part in ("", ".", "..") or ":" in part or "\\" in part for part in parts):
-                raise ValueError("Unsafe archive path")
+            # Producers write regular file entries only.
+            if entry.is_dir() or (entry.external_attr >> 16) & 0o170000 == 0o120000:
+                raise ValueError("Unexpected archive entry type")
+            parts = member_parts(entry.filename)
             target = root.joinpath(*parts)
             if target.resolve() != target or target in written:
                 raise ValueError("Linked or duplicate output path")
@@ -136,7 +159,9 @@ def download(s3, bucket, prefix, tmp):
     written = set()
     for label, key in objects.items():
         archive = tmp / "artifact.zip"
-        info = s3.head_object(Bucket=bucket, Key=key)["Metadata"]
+        info = s3.head_object(Bucket=bucket, Key=key).get("Metadata") or {}
+        if not re.fullmatch(r"[a-f0-9]{64}", info.get("sha256", "")):
+            raise ValueError("Missing or invalid SHA-256 metadata")
         if info.get("revision") != env["GITHUB_SHA"]:
             raise ValueError("Artifact revision mismatch")
         s3.download_file(bucket, key, str(archive))
@@ -154,11 +179,16 @@ def main():
         raise ValueError("Missing temporary AWS credentials")
     s3 = boto3.client("s3", region_name=env["ARTIFACT_REGION"],
                       config=Config(retries={"mode": "standard", "max_attempts": 4}))
+    protect_writes(s3)
     bucket = env["ARTIFACT_BUCKET"]
     repo = "v1/" + env["GITHUB_REPOSITORY_ID"] + "/"
     prefix = repo + env["GITHUB_RUN_ID"] + "/"
     op = env["ARTIFACT_OP"]
+    if op not in ("upload", "download", "check-new"):
+        raise ValueError("Invalid artifact operation")
     if op == "check-new":
+        # Only used inside the serialized, single-build release workflow.
+        # Retry its failed publisher; never rebuild an already stored bundle.
         suffix = "/" + check_name(env["ARTIFACT_NAME"]) + ".zip"
         for key in keys(s3, bucket, repo):
             if key.endswith(suffix):

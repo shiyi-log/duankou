@@ -75,6 +75,7 @@ jobs:
             exit 1
           fi
       - name: 拒绝在 S3 重复构建同一版正式附件
+        if: github.repository == 'shiyi-work/duankou' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/s3-artifact
         with:
           operation: check-new
