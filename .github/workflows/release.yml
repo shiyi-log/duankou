@@ -53,6 +53,10 @@ jobs:
 
   build:
     needs: verify
+    if: github.repository == 'shiyi-work/duankou' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    outputs:
+      bundle_key: ${{ steps.bundle.outputs.artifact-id }}
+      bundle_sha256: ${{ steps.bundle.outputs.artifact-sha256 }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -78,17 +82,18 @@ jobs:
         if: github.repository == 'shiyi-work/duankou' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/s3-artifact
         with:
-          operation: check-new
+          operation: release-check
           bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
           region: ${{ vars.S3_ARTIFACT_REGION }}
           role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
           name: duankou-${{ inputs.tag }}-${{ inputs.revision }}
       - name: 从锁定的提交构建并核对正式附件
         run: python3 -m scripts.release build
-      - uses: ./.github/actions/s3-artifact
-        if: ${{ github.repository == 'shiyi-work/duankou' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main') }}
+      - name: 上传并读回校验原制品
+        id: bundle
+        uses: ./.github/actions/s3-artifact
         with:
-          operation: upload
+          operation: release-upload
           bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
           region: ${{ vars.S3_ARTIFACT_REGION }}
           role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
@@ -99,6 +104,7 @@ jobs:
 
   publish:
     needs: build
+    if: github.repository == 'shiyi-work/duankou' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -109,10 +115,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: ./.github/actions/s3-artifact
-        if: ${{ github.repository == 'shiyi-work/duankou' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main') }}
+      - name: 按构建作业的原键和完整摘要核验制品
+        uses: ./.github/actions/s3-artifact
         with:
-          operation: download
+          operation: release-download
+          artifact-ids: ${{ needs.build.outputs.bundle_key }}
+          expected-sha256: ${{ needs.build.outputs.bundle_sha256 }}
           bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
           region: ${{ vars.S3_ARTIFACT_REGION }}
           role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}

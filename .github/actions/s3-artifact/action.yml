@@ -5,7 +5,7 @@ inputs:
     description: Use the Python 3.12 binary in an existing pinned container
     default: ''
   operation:
-    description: upload, download or check-new
+    description: upload, download, check-new, release-check, release-upload or release-download
     required: true
   name:
     description: Artifact name
@@ -18,6 +18,9 @@ inputs:
     default: ''
   artifact-ids:
     description: Exact object key returned by a producer in this run
+    default: ''
+  expected-sha256:
+    description: Full ZIP SHA256 from the original build job for release-download
     default: ''
   merge-multiple:
     description: Extract into one directory
@@ -44,6 +47,9 @@ outputs:
   artifact-id:
     description: Run and attempt specific S3 key
     value: ${{ steps.transfer.outputs.artifact-id }}
+  artifact-sha256:
+    description: SHA256 fixed before upload and confirmed by readback
+    value: ${{ steps.transfer.outputs.artifact-sha256 }}
 runs:
   using: composite
   steps:
@@ -95,6 +101,7 @@ runs:
         ARTIFACT_NAME: ${{ inputs.name }}
         ARTIFACT_PATH: ${{ inputs.path }}
         ARTIFACT_ID: ${{ inputs.artifact-ids }}
+        EXPECTED_SHA256: ${{ inputs.expected-sha256 }}
         ARTIFACT_PATTERN: ${{ inputs.pattern }}
         ARTIFACT_MERGE: ${{ inputs.merge-multiple }}
         ARTIFACT_MISSING: ${{ inputs.if-no-files-found }}

@@ -98,13 +98,19 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    require(len(fields) == len(pairs), "发行清单包含重复字段")
+    return fields
+
+
 def verify(files, tag, revision):
     require(set(files) == filenames(tag), "发布附件清单不符")
     package, archive = names(tag)
     for asset, sums in ((package, "SHA256SUMS"), (archive, archive + ".sha256")):
         expected = f"{digest(files[asset])}  {asset}\n".encode()
         require(files[sums] == expected, f"{asset} 校验值不符")
-    manifest = json.loads(files["manifest.json"])
+    manifest = json.loads(files["manifest.json"], object_pairs_hook=unique_fields)
     item = manifest["assets"]["python"]
     require(
         manifest["project"] == PROJECT and manifest["repository"] == REPOSITORY

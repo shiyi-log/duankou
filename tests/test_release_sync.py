@@ -171,6 +171,25 @@ class ReleaseTests(unittest.TestCase):
             release.run("mirror", TAG, SHA, self.mirror)
             self.assertEqual(self.tags[TARGET], SHA)
 
+    def test_lost_publication_receipt_retries_read_only(self):
+        def lose_reply(repo, path, method="GET", **data):
+            result = self.api(repo, path, method, **data)
+            if method == "PATCH":
+                raise release.Retry("发布成功后连接中断")
+            return result
+
+        with patch.object(release, "api", side_effect=lose_reply), self.assertRaises(release.Retry):
+            release.run("publish", TAG, SHA, self.dist)
+        self.assertFalse(self.records[SOURCE]["draft"])
+        for method, path in (("POST", "/git/refs"), ("POST", "/releases"), ("PATCH", "/releases/1")):
+            self.assertEqual(self.writes.count((SOURCE, method, path)), 1)
+        self.assertEqual(sum(method == "upload" for _, method, _ in self.writes), 5)
+        self.writes.clear()
+        self.reads[SOURCE].clear()
+        release.run("publish", TAG, SHA, self.dist)
+        self.assertEqual(self.reads[SOURCE], release.filenames(TAG))
+        self.assertEqual(self.writes, [])
+
     def test_resume_draft_after_interrupted_upload(self):
         with patch.object(release, "gh", side_effect=release.Retry):
             with self.assertRaises(release.Retry):

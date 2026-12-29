@@ -179,15 +179,24 @@ def main():
     sys.path.insert(0, env["ARTIFACT_LIB"])
     import boto3
     from botocore.config import Config
+    from botocore.exceptions import ConnectionClosedError, ReadTimeoutError
     if not all(env.get(k) for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")):
         raise ValueError("Missing temporary AWS credentials")
-    s3 = boto3.client("s3", region_name=env["ARTIFACT_REGION"],
-                      config=Config(retries={"mode": "standard", "max_attempts": 4}))
+    retries = {"mode": "standard", "total_max_attempts": 1 if env["ARTIFACT_OP"] == "release-upload" else 5}
+    s3 = boto3.client("s3", region_name=env["ARTIFACT_REGION"], config=Config(retries=retries))
     protect_writes(s3)
-    run(s3)
+    run(s3, (ConnectionClosedError, ReadTimeoutError, TimeoutError, ConnectionError))
 
 
-def run(s3):
+def run(s3, uncertain=(TimeoutError, ConnectionError)):
+    if env["ARTIFACT_OP"] in ("release-check", "release-upload", "release-download"):
+        # Isolated Python does not search the checkout. Import the trusted release verifier explicitly.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+        try:
+            from scripts import release_handoff
+        finally:
+            sys.path.pop(0)
+        return release_handoff.run(s3, env, uncertain)
     bucket = env["ARTIFACT_BUCKET"]
     repo = "v1/" + env["GITHUB_REPOSITORY_ID"] + "/"
     prefix = repo + env["GITHUB_RUN_ID"] + "/"
