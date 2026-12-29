@@ -426,30 +426,58 @@ def suspended(n, head, base, last):
                 target_url=f"https://github.com/{ORG}/pull/{n}/files")
 
 
-def retire(pr, observed=None, *, mismatched_only=False):
-    # 只撤回可信旧绑定。首次已观察到原候选而无历史时，仅给原 SHA 留下重审要求。
+def revoke(key, current, last, desired):
+    require(current["number"] == key.number and current["base"]["repo"]["id"] == SOURCE
+            and current["base"]["ref"] == "main" and current["base"]["sha"] == key.base, "PR 基线已变")
+    verify_base(key)
+    require(latest(key) == last, "撤销前状态已变")
+    write_status(key, desired, last)
+
+
+def retire_replacement(pr):
+    # 新提交只撤回确认不匹配的旧记录，保留并发写入的匹配结论和已有失败。
     n, head, base = pr["number"], pr["head"]["sha"], pr["base"]["sha"]
-    require(type(n) is int and n > 0 and re.fullmatch("[0-9a-f]{40}", head), "无效提交")
+    require(re.fullmatch("[0-9a-f]{40}", head), "无效提交")
     key = Candidate(n, base, head, "")
     last = latest(key)
     old = previous_candidate(head, base, last)
-    first = (last is None and observed is not None and observed.number == n
-             and observed.base == base and observed.head == head)
-    if not old and not first:
-        return True
+    if not old:
+        return
     current = read(f"/pulls/{n}")
-    if mismatched_only:
-        # 新提交只撤销仍挂在当前 PR、且确定不匹配的旧记录，保留并发写入的新结论。
-        if current["head"]["sha"] != head or (eligible(current) and old == listed_candidate(current)):
-            return False
-    elif old and current["head"]["sha"] != head and old.number != n:
-        return False
-    require(current["number"] == n and current["base"]["repo"]["id"] == SOURCE
-            and current["base"]["ref"] == "main" and current["base"]["sha"] == base, "PR 基线已变")
-    verify_base(key)
-    require(latest(key) == last, "撤销前状态已变")
-    write_status(key, shared_pending(head), last)
-    return True
+    require(current["number"] == n and current["head"]["sha"] == head, "新提交再次变化")
+    desired = shared_pending(head)
+    if eligible(current) and old.number == n and old.base == base == current["base"]["sha"]:
+        confirmed = listed_candidate(current)
+        if old == confirmed and current.get("mergeable") is True:
+            return
+        if confirmed in (None, old):
+            # 合并对象暂缺时，原门槛仍有效，成功则暂时撤回。
+            if last["state"] == "pending":
+                return
+            key, desired = old, old.status("pending")
+    revoke(key, current, last, desired)
+
+
+def retire(pr, observed=None, *, replacement=None):
+    # 即使旧提交没有可信记录，也要核对每条 PR 详情中的新提交。
+    n, head, base = pr["number"], pr["head"]["sha"], pr["base"]["sha"]
+    require(type(n) is int and n > 0 and re.fullmatch("[0-9a-f]{40}", head), "无效提交")
+    key = Candidate(n, base, head, "")
+    try:
+        try:
+            last = latest(key)
+        finally:
+            current = read(f"/pulls/{n}")
+            require(current["number"] == n, "PR 编号不符")
+            replacement = current if current["head"]["sha"] != head else None
+        old = previous_candidate(head, base, last)
+        first = (last is None and observed is not None and observed.number == n
+                 and observed.base == base and observed.head == head)
+        if first or (old and (not replacement or old.number == n)):
+            revoke(key, current, last, shared_pending(head))
+    finally:
+        if replacement:
+            retire_replacement(replacement)
 
 
 def withdraw(pr, observed=None, *, hint=None, switched=False, shared=False, unconfirmed=False):
@@ -466,11 +494,7 @@ def withdraw(pr, observed=None, *, hint=None, switched=False, shared=False, unco
     # 列表及尚不可合并的详情只能提示变化，不能替代首次确认的候选。
     seen = observed or hint
     if current["head"]["sha"] != head:
-        # 两个 SHA 各自保有状态。原提交核验失败也不能跳过新提交的归属检查。
-        try:
-            retire(pr, seen)
-        finally:
-            retire(current, mismatched_only=True)
+        retire(pr, seen, replacement=current)
         return
     if not eligible(current):
         retire(pr, seen)
@@ -557,18 +581,14 @@ def main():
         print(f"无法列出 PR ({type(error).__name__})", file=sys.stderr)
         withdraw_after_list_error()
         return 1
-    checked = set()
     for pr in pulls:
         n = pr["number"]
         if not eligible(pr):
-            head = pr["head"]["sha"]
-            if head not in checked:
-                try:
-                    if retire(pr):
-                        checked.add(head)
-                except Exception as error:
-                    failed = True
-                    print(f"PR #{n} 无法核对旧绑定 ({type(error).__name__})", file=sys.stderr)
+            try:
+                retire(pr)
+            except Exception as error:
+                failed = True
+                print(f"PR #{n} 无法核对旧绑定 ({type(error).__name__})", file=sys.stderr)
             continue
         listed = listed_candidate(pr)
         observed = None

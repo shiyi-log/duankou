@@ -800,6 +800,7 @@ class VerifyCodexTests(unittest.TestCase):
         first, other = (dict(self.pr, draft=True, number=n) for n in (8, 9))
         moved = dict(first, head=dict(first["head"], sha="e" * 40))
         with patch.dict(self.data, {"/pulls/8": moved, "/pulls/9": other,
+                                    f"/commits/{'e' * 40}/statuses?per_page=100": [],
                                     "/pulls?state=open&base=main&per_page=100": [first, other]}):
             self.assertEqual(review.main(), 0)
         self.assertEqual(self.writes, [review.shared_pending(C.head)])
@@ -1118,31 +1119,65 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertEqual(review.reconcile(7, C.head), "pending")
         self.assertEqual(self.writes[-1], review.candidate(7).status("pending", renew=True))
 
+    def check_move(self, path, prior, binding, state, expected, *, missing=False):
+        new = review.Candidate(7, C.base, "e" * 40, "f" * 40)
+        moved = dict(self.pr, head=dict(self.pr["head"], sha=new.head),
+                     mergeable=None if missing else True, merge_commit_sha=None if missing else new.merge)
+        listed = dict(self.pr, draft=path != "ready")
+        other = dict(listed, number=9)
+        self.writes.clear()
+        self.statuses[:] = [dict(C.status(prior), creator=WRITER)] if prior and prior != "timeout" else []
+        latest = [dict(binding.status(state, renew=state == "pending"), creator=WRITER)]
+        writes = []
+        snapshots = [listed] if path == "issues" else []
+        route = "/pulls?state=open&base=main&per_page=100"
+
+        def api(url, payload=None):
+            if prior == "timeout" and url.endswith(f"/commits/{C.head}/statuses?per_page=100"):
+                raise TimeoutError
+            if path == "issues" and url.endswith(route):
+                raise TimeoutError
+            if snapshots and url.endswith("/pulls/7"):
+                return snapshots.pop()
+            if url == f"repos/{review.ORG}/statuses/{new.head}":
+                writes.append(payload)
+                latest.insert(0, dict(payload, id=55, creator=WRITER))
+                return latest[0]
+            return self.github(url, payload)
+
+        data = {route: [other, listed] if path == "shared" else [listed],
+                "/pulls/9": other, "/pulls/7": moved,
+                "/issues?state=open&per_page=100": [dict(number=7, pull_request=dict(url="unused"))],
+                f"/commits/{new.head}/statuses?per_page=100": latest}
+        with patch.dict(self.data, data), patch.object(review, "call", side_effect=api):
+            result = review.main()
+        self.assertEqual(self.writes, [review.shared_pending(C.head)] if prior == "success" else [])
+        self.assertEqual(writes, expected)
+        self.assertEqual(result, int(path in ("ready", "issues") or prior == "timeout"))
+
     def test_head_move_retires_mismatched_records_on_both_commits(self):
         new = review.Candidate(7, C.base, "e" * 40, "f" * 40)
-        moved = dict(self.pr, head=dict(self.pr["head"], sha=new.head), merge_commit_sha=new.merge)
         other = review.Candidate(8, new.base, new.head, new.merge)
-        for binding, state, retire_new in ((other, "success", True), (new, "success", False),
-                                           (other, "failure", False), (new, "failure", False)):
-            with self.subTest(pr=binding.number, state=state):
-                self.writes.clear()
-                self.statuses[:] = [dict(C.status("success"), creator=WRITER)]
-                latest = [dict(binding.status(state), creator=WRITER)]
-                writes = []
+        for path in ("ready", "draft", "shared", "issues"):
+            for binding, state, retire_new in ((other, "success", True), (new, "success", False),
+                                              (other, "failure", False), (new, "failure", False)):
+                with self.subTest(path=path, pr=binding.number, state=state):
+                    self.check_move(path, "success", binding, state,
+                                    [review.shared_pending(new.head)] if retire_new else [])
 
-                def post(route, payload=None):
-                    if route == f"repos/{review.ORG}/statuses/{new.head}":
-                        writes.append(payload)
-                        latest.insert(0, dict(payload, id=55, creator=WRITER))
-                        return latest[0]
-                    return self.github(route, payload)
+    def test_moved_draft_checks_new_head_without_old_success(self):
+        other = review.Candidate(8, C.base, "e" * 40, "f" * 40)
+        for path in ("draft", "shared", "issues"):
+            for prior in (None, "failure", "timeout"):
+                with self.subTest(path=path, prior=prior):
+                    self.check_move(path, prior, other, "success", [review.shared_pending(other.head)])
 
-                with patch.dict(self.data, {"/pulls/7": moved,
-                                             f"/commits/{new.head}/statuses?per_page=100": latest}), patch.object(
-                        review, "call", side_effect=post):
-                    self.assertEqual(review.main(), 1)
-                self.assertEqual(self.writes, [review.shared_pending(C.head)])
-                self.assertEqual(writes, [review.shared_pending(new.head)] if retire_new else [])
+    def test_moved_head_missing_candidate_preserves_renewal(self):
+        new = review.Candidate(7, C.base, "e" * 40, "f" * 40)
+        for path in ("ready", "draft", "issues"):
+            with self.subTest(path=path):
+                self.check_move(path, "success", new, "pending", [], missing=True)
+                self.check_move(path, "success", new, "success", [new.status("pending")], missing=True)
 
     def test_source_moved_since_listing(self):
         self.data["/pulls?state=open&base=main&per_page=100"] = [
