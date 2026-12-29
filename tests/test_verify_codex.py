@@ -1118,6 +1118,32 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertEqual(review.reconcile(7, C.head), "pending")
         self.assertEqual(self.writes[-1], review.candidate(7).status("pending", renew=True))
 
+    def test_head_move_retires_mismatched_records_on_both_commits(self):
+        new = review.Candidate(7, C.base, "e" * 40, "f" * 40)
+        moved = dict(self.pr, head=dict(self.pr["head"], sha=new.head), merge_commit_sha=new.merge)
+        other = review.Candidate(8, new.base, new.head, new.merge)
+        for binding, state, retire_new in ((other, "success", True), (new, "success", False),
+                                           (other, "failure", False), (new, "failure", False)):
+            with self.subTest(pr=binding.number, state=state):
+                self.writes.clear()
+                self.statuses[:] = [dict(C.status("success"), creator=WRITER)]
+                latest = [dict(binding.status(state), creator=WRITER)]
+                writes = []
+
+                def post(route, payload=None):
+                    if route == f"repos/{review.ORG}/statuses/{new.head}":
+                        writes.append(payload)
+                        latest.insert(0, dict(payload, id=55, creator=WRITER))
+                        return latest[0]
+                    return self.github(route, payload)
+
+                with patch.dict(self.data, {"/pulls/7": moved,
+                                             f"/commits/{new.head}/statuses?per_page=100": latest}), patch.object(
+                        review, "call", side_effect=post):
+                    self.assertEqual(review.main(), 1)
+                self.assertEqual(self.writes, [review.shared_pending(C.head)])
+                self.assertEqual(writes, [review.shared_pending(new.head)] if retire_new else [])
+
     def test_source_moved_since_listing(self):
         self.data["/pulls?state=open&base=main&per_page=100"] = [
             dict(self.pr, head=dict(self.pr["head"], sha="e" * 40))]

@@ -426,7 +426,7 @@ def suspended(n, head, base, last):
                 target_url=f"https://github.com/{ORG}/pull/{n}/files")
 
 
-def retire(pr, observed=None):
+def retire(pr, observed=None, *, mismatched_only=False):
     # 只撤回可信旧绑定。首次已观察到原候选而无历史时，仅给原 SHA 留下重审要求。
     n, head, base = pr["number"], pr["head"]["sha"], pr["base"]["sha"]
     require(type(n) is int and n > 0 and re.fullmatch("[0-9a-f]{40}", head), "无效提交")
@@ -438,7 +438,11 @@ def retire(pr, observed=None):
     if not old and not first:
         return True
     current = read(f"/pulls/{n}")
-    if old and current["head"]["sha"] != head and old.number != n:
+    if mismatched_only:
+        # 新提交只撤销仍挂在当前 PR、且确定不匹配的旧记录，保留并发写入的新结论。
+        if current["head"]["sha"] != head or (eligible(current) and old == listed_candidate(current)):
+            return False
+    elif old and current["head"]["sha"] != head and old.number != n:
         return False
     require(current["number"] == n and current["base"]["repo"]["id"] == SOURCE
             and current["base"]["ref"] == "main" and current["base"]["sha"] == base, "PR 基线已变")
@@ -461,7 +465,14 @@ def withdraw(pr, observed=None, *, hint=None, switched=False, shared=False, unco
     require(current["number"] == n, "PR 已变")
     # 列表及尚不可合并的详情只能提示变化，不能替代首次确认的候选。
     seen = observed or hint
-    if current["head"]["sha"] != head or not eligible(current):
+    if current["head"]["sha"] != head:
+        # 两个 SHA 各自保有状态。原提交核验失败也不能跳过新提交的归属检查。
+        try:
+            retire(pr, seen)
+        finally:
+            retire(current, mismatched_only=True)
+        return
+    if not eligible(current):
         retire(pr, seen)
         return
     base = current["base"]["sha"]
