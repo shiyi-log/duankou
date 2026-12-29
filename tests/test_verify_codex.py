@@ -800,6 +800,55 @@ class VerifyCodexTests(unittest.TestCase):
             self.assertEqual(review.main(), 0)
         self.assertEqual(self.writes, [review.shared_pending(C.head)])
 
+    def test_retirement_uses_latest_source_after_round_trip(self):
+        self.statuses.append(dict(C.status("success"), creator=WRITER))
+        other = dict(self.pr, number=8)
+        moved = dict(other, head=dict(other["head"], sha="e" * 40), merge_commit_sha="f" * 40)
+        details = iter([moved, moved, other])
+        read = review.read
+
+        def change_source(path):
+            return next(details) if path == "/pulls/8" else read(path)
+
+        with patch.dict(self.data, {"/pulls?state=open&base=main&per_page=100": [other]}), patch.object(
+                review, "read", side_effect=change_source):
+            self.assertEqual(review.main(), 1)
+        self.assertEqual(self.writes, [review.shared_pending(C.head)])
+
+    def test_concurrent_failure_between_final_read_and_post_wins(self):
+        for writer in (OWNER, WRITER):
+            for lost in (False, True):
+                with self.subTest(writer=writer["login"], lost=lost):
+                    self.writes.clear()
+                    self.statuses.clear()
+
+                    def insert_failure(route, payload=None):
+                        if payload and payload.get("state") == "success":
+                            self.statuses.insert(0, dict(C.status("failure"), id=44, creator=writer))
+                            saved = self.github(route, payload)
+                            if lost:
+                                raise TimeoutError
+                            return saved
+                        return self.github(route, payload)
+
+                    with patch.object(review, "call", side_effect=insert_failure):
+                        self.assertEqual(review.main(), 1)
+                    self.assertEqual([s["state"] for s in self.writes], ["success", "failure"])
+                    self.assertIn(review.reconcile(7, C.head), ("local", "blocked"))
+
+    def test_concurrent_renewal_cannot_be_hidden_by_success(self):
+        def insert_marker(route, payload=None):
+            if payload and payload.get("state") == "success":
+                self.statuses.insert(0, dict(C.status("pending", renew=True), id=44, creator=WRITER,
+                                             created_at="2026-12-18T16:00:00Z"))
+            return self.github(route, payload)
+
+        self.completed()
+        with patch.object(review, "call", side_effect=insert_marker):
+            self.assertEqual(review.main(), 1)
+        self.assertEqual(self.writes[-1], C.status("pending", renew=True))
+        self.assertEqual(review.reconcile(7, C.head), "unchanged")
+
     def test_source_moved_since_listing(self):
         self.data["/pulls?state=open&base=main&per_page=100"] = [
             dict(self.pr, head=dict(self.pr["head"], sha="e" * 40))]

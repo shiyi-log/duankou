@@ -290,6 +290,40 @@ def confirm_candidate(c):
     verify_base(c)
 
 
+def blocker(c, records):
+    failures = [s for s in records if s["state"] == "failure"]
+    if any(owner(s) for s in failures):
+        return "local"
+    if any(actions(s) and matches(c, s) for s in failures):
+        return "blocked"
+    return None
+
+
+def write_status(c, desired, last, expected=None):
+    # 提交状态没有条件写入。前后核对完整历史，不能只看自己写入的最新一条。
+    before = list(history(c))
+    require((before[0] if before else None) == last and (expected is None or before == expected),
+            "回写前历史已变")
+    route = f"repos/{ORG}/statuses/{c.head}"
+    failure = c.status("failure") if c.merge else dict(
+        shared_pending(c.head), state="failure", description="Independent review blocked this commit")
+    # 成功写入后响应丢失时，撤销路径也须保留被它遮住的可信失败。
+    if blocker(c, before):
+        desired = failure
+    saved = call(route, desired)
+    after = list(history(c))
+    require(all(saved.get(k) == v for k, v in desired.items()) and actions(saved)
+            and after and after[0]["id"] == saved["id"], "无法确认回写结果")
+    if after[1:] != before:
+        if desired["state"] != "failure" and blocker(c, after):
+            verify_base(c)
+            require(latest(c) == after[0], "恢复阻断前状态已变")
+            restored = call(route, failure)
+            require(actions(restored) and restored["state"] == "failure"
+                    and latest(c)["id"] == restored["id"], "无法恢复并发阻断")
+        raise CandidateChanged("回写期间审查历史已变")
+
+
 def reconcile(n, expected_head, *, observed=None):
     c = observed if observed is not None else candidate(n)
     require(c.number == n and c.head == expected_head, "PR 列表与候选不一致")
@@ -297,11 +331,9 @@ def reconcile(n, expected_head, *, observed=None):
     # 同一 head 可回到早先的候选，最新一条状态不能代表其阻断历史。
     records = list(history(c))
     prior = records[0] if records else None
-    failures = [s for s in records if s["state"] == "failure"]
-    local = any(owner(s) for s in failures)
-    blocked = local or any(actions(s) and matches(c, s) for s in failures)
+    blocked = blocker(c, records)
     if blocked and prior["state"] == "failure":
-        return "local" if local else "blocked"
+        return blocked
     verify_tree(c)
     # 状态按新到旧排列。成功或普通待定不能抹去上次切换候选时的重审门槛。
     marker = next((s for s in records if needs_new_review(c, s)), None)
@@ -323,10 +355,8 @@ def reconcile(n, expected_head, *, observed=None):
         confirm_candidate(c)
     if unchanged:
         return "unchanged"
-    saved = call(f"repos/{ORG}/statuses/{c.head}", desired)
+    write_status(c, desired, prior, records)
     confirm_candidate(c)
-    require(all(saved.get(k) == v for k, v in desired.items()) and actions(saved)
-            and latest(c)["id"] == saved["id"], "无法确认回写结果")
     if state == "success":
         require_unique(unique_head(c))
         require(receipt(c) == result, "回写后审查摘要已变")
@@ -356,7 +386,7 @@ def suspended(n, head, base, last):
                 target_url=f"https://github.com/{ORG}/pull/{n}/files")
 
 
-def retire(pr, *, moved=False):
+def retire(pr):
     # GitHub 状态跟随源 SHA。只撤回旧绑定，绝不给不符合条件的 PR 创建新结论。
     n, head, base = pr["number"], pr["head"]["sha"], pr["base"]["sha"]
     require(type(n) is int and n > 0 and re.fullmatch("[0-9a-f]{40}", head), "无效提交")
@@ -366,13 +396,13 @@ def retire(pr, *, moved=False):
     if not old:
         return True
     current = read(f"/pulls/{n}")
-    if (moved or current["head"]["sha"] != head) and old.number != n:
+    if current["head"]["sha"] != head and old.number != n:
         return False
     require(current["number"] == n and current["base"]["repo"]["id"] == SOURCE
             and current["base"]["ref"] == "main" and current["base"]["sha"] == base, "PR 基线已变")
     verify_base(key)
     require(latest(key) == last, "撤销前状态已变")
-    call(f"repos/{ORG}/statuses/{head}", shared_pending(head))
+    write_status(key, shared_pending(head), last)
     return True
 
 
@@ -388,7 +418,7 @@ def withdraw(pr, observed=None, *, switched=False, shared=False):
         shared = True
     require(current["number"] == n, "PR 已变")
     if current["head"]["sha"] != head or not eligible(current):
-        retire(pr, moved=current["head"]["sha"] != head)
+        retire(pr)
         return
     base = current["base"]["sha"]
     key = listed_candidate(current) or Candidate(n, base, head, "")
@@ -422,7 +452,7 @@ def withdraw(pr, observed=None, *, switched=False, shared=False):
             return
     require(read("/git/ref/heads/main")["object"]["sha"] == os.environ["GITHUB_SHA"] == base
             and latest(key) == last, "回写前基线或状态已变")
-    call(f"repos/{ORG}/statuses/{head}", status)
+    write_status(key, status, last)
 
 
 def main():
