@@ -350,10 +350,15 @@ def shared_pending(head):
 class CandidateChanged(ValueError):
     """复核已观察到候选切换，补查时即使切回也要重审。"""
 
+    def __init__(self, reason, observed=None):
+        super().__init__(reason)
+        self.observed = observed
+
 
 def confirm_candidate(c):
-    if candidate(c.number) != c:
-        raise CandidateChanged("复核时合并候选已变")
+    checked = candidate(c.number)
+    if checked != c:
+        raise CandidateChanged("复核时合并候选已变", checked)
     verify_base(c)
 
 
@@ -493,7 +498,7 @@ def retire_replacement(pr, observations):
     revoke(key, current, last, desired)
 
 
-def retire(pr, observed=None, *, replacement=None, confirmed=None):
+def retire(pr, observed=None, *, replacement=None, confirmed=()):
     # 即使旧提交没有可信记录，也要核对每条 PR 详情中的新提交。
     n, head, base = pr["number"], pr["head"]["sha"], pr["base"]["sha"]
     require(type(n) is int and n > 0 and re.fullmatch("[0-9a-f]{40}", head), "无效提交")
@@ -513,10 +518,10 @@ def retire(pr, observed=None, *, replacement=None, confirmed=None):
             revoke(key, current, last, shared_pending(head))
     finally:
         if replacement:
-            retire_replacement(replacement, (confirmed, previous, confirmed_candidate(replacement)))
+            retire_replacement(replacement, (*confirmed, previous, confirmed_candidate(replacement)))
 
 
-def withdraw(pr, observed=None, *, hint=None, switched=False, shared=False, unconfirmed=False):
+def withdraw(pr, observed=None, *, hint=None, switched=False, shared=False, unconfirmed=False, rechecked=None):
     # 核验异常也要记录首次候选，不能将网络故障写成代码缺陷。
     n, head = pr["number"], pr["head"]["sha"]
     require(type(n) is int and n > 0 and re.fullmatch("[0-9a-f]{40}", head), "无效提交")
@@ -530,10 +535,10 @@ def withdraw(pr, observed=None, *, hint=None, switched=False, shared=False, unco
     # 列表及尚不可合并的详情只能提示变化，不能替代首次确认的候选。
     seen = observed or hint
     if current["head"]["sha"] != head:
-        retire(pr, seen, replacement=current, confirmed=observed)
+        retire(pr, seen, replacement=current, confirmed=(observed, rechecked))
         return
     if not eligible(current):
-        retire(pr, seen)
+        retire(pr, seen, confirmed=(observed, rechecked))
         return
     base = current["base"]["sha"]
     key = listed_candidate(current) or Candidate(n, base, head, "")
@@ -648,7 +653,7 @@ def main():
                         switched = switched or (seen is not None and seen != error.observed)
                         seen = seen or error.observed
                 withdraw(pr, observed, hint=seen, switched=switched, shared=isinstance(error, UnclearBinding),
-                         unconfirmed=unconfirmed)
+                         unconfirmed=unconfirmed, rechecked=error.observed if isinstance(error, CandidateChanged) else None)
             except Exception:
                 print(f"PR #{n} 请人工复核现有状态", file=sys.stderr)
             print(f"PR #{n} 无法核验 ({type(error).__name__})", file=sys.stderr)

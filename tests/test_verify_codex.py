@@ -1212,6 +1212,39 @@ class VerifyCodexTests(unittest.TestCase):
                 self.check_move(path, "success", new, "pending", [], missing=True)
                 self.check_move(path, "success", new, "success", [new.status("pending")], missing=True)
 
+    def test_confirmation_observations_follow_the_replacement_source(self):
+        new = review.Candidate(7, C.base, "e" * 40, "f" * 40)
+        moved = dict(self.pr, head=dict(self.pr["head"], sha=new.head), merge_commit_sha=new.merge)
+        for turn in (2, 3):  # before and after posting success for the original source
+            for state in ("success", "pending", "failure"):
+                with self.subTest(turn=turn, prior=state):
+                    self.statuses.clear()
+                    self.writes.clear()
+                    latest = [dict(new.status(state, renew=state == "pending"), creator=WRITER,
+                                   created_at="2026-12-18T12:00:00Z")]
+                    calls = 0
+                    writes = []
+
+                    def api(url, payload=None):
+                        nonlocal calls
+                        if url.endswith("/pulls/7"):
+                            calls += 1
+                            if calls == turn:
+                                return dict(moved, merge_commit_sha="1" * 40)
+                            if calls > turn:
+                                return moved
+                        if url == f"repos/{review.ORG}/statuses/{new.head}":
+                            writes.append(payload)
+                            latest.insert(0, dict(payload, id=88, creator=WRITER))
+                            return latest[0]
+                        return self.github(url, payload)
+
+                    with patch.dict(self.data, {f"/commits/{new.head}/statuses?per_page=100": latest}), patch.object(
+                            review, "call", side_effect=api):
+                        self.assertEqual(review.main(), 1)
+                    self.assertEqual(self.writes[-1], review.shared_pending(C.head))
+                    self.assertEqual(writes, [] if state == "failure" else [review.shared_pending(new.head)])
+
     def test_returning_source_cannot_hide_an_observed_candidate_switch(self):
         stale = dict(self.pr, head=dict(self.pr["head"], sha="e" * 40))
         changed = dict(self.pr, merge_commit_sha="f" * 40)
