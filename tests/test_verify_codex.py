@@ -526,6 +526,35 @@ class VerifyCodexTests(unittest.TestCase):
             self.assertEqual(review.main(), 1)
         self.assertEqual(self.writes[-1], C.status("pending"))
 
+    def test_recheck_switch_survives_return_before_withdrawal(self):
+        other = review.Candidate(7, C.base, C.head, "f" * 40)
+        for prior, sequence in (("success", [C, other]), ("pending", [C, other]),
+                                ("pending", [C, C, other]), (None, [C, other])):
+            with self.subTest(prior=prior, reads=len(sequence)):
+                self.writes.clear()
+                self.statuses[:] = [dict(C.status(prior), creator=WRITER)] if prior else []
+                self.completed(when="2026-12-18T13:00:00Z")
+                with patch.object(review, "candidate", side_effect=sequence):
+                    self.assertEqual(review.main(), 1)
+                expected = [C.status("success")] if len(sequence) == 3 else []
+                self.assertEqual(self.writes, expected + [C.status("pending", renew=True)])
+                self.statuses[0]["created_at"] = "2026-12-18T14:00:00Z"
+                for findings in (False, True):
+                    self.completed(dict(CLEAN, has_any_findings=findings), when="2026-12-18T13:00:00Z")
+                    self.assertEqual(review.reconcile(7, C.head), "unchanged")
+                self.completed()
+                self.assertEqual(review.reconcile(7, C.head), "success")
+
+    def test_recheck_switch_then_unavailable_merge_needs_review(self):
+        other = review.Candidate(7, C.base, C.head, "f" * 40)
+        self.statuses.append(dict(C.status("success"), creator=WRITER))
+        with patch.object(review, "candidate", side_effect=[C, other]), patch.dict(
+                self.pr, mergeable=None, merge_commit_sha=None):
+            self.assertEqual(review.main(), 1)
+        self.assertEqual(self.writes, [review.suspended(7, C.head, C.base, {})])
+        self.assertEqual(review.reconcile(7, C.head), "pending")
+        self.assertEqual(self.writes[-1], C.status("pending", renew=True))
+
     def test_evidence_changed_after_write(self):
         valid = ("success", (1, "date", "summary"))
         with patch.object(review, "receipt", side_effect=[valid, valid, ("failure", None)]):

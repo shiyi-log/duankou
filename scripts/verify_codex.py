@@ -228,6 +228,15 @@ def unique_head(c):
     return [p["number"] for p in pages("/pulls?state=open&base=main") if p["head"]["sha"] == c.head] == [c.number]
 
 
+class CandidateChanged(ValueError):
+    """复核已观察到候选切换，补查时即使切回也要重审。"""
+
+
+def confirm_candidate(c):
+    if candidate(c.number) != c:
+        raise CandidateChanged("复核时合并候选已变")
+
+
 def reconcile(n, expected_head, *, observed=None):
     c = observed if observed is not None else candidate(n)
     require(c.number == n and c.head == expected_head, "PR 列表与候选不一致")
@@ -255,13 +264,14 @@ def reconcile(n, expected_head, *, observed=None):
     unchanged = prior and actions(prior) and all(prior.get(k) == v for k, v in desired.items())
     # 沿用成功和写入成功都能放行 PR，必须执行相同的二次核验。
     if not unchanged or state == "success":
-        require(receipt(c) == result and list(history(c)) == records and unique_head(c)
-                and candidate(n) == c, "复核时状态已变")
+        require(receipt(c) == result and list(history(c)) == records and unique_head(c), "复核时状态已变")
+        confirm_candidate(c)
     if unchanged:
         return "unchanged"
     saved = call(f"repos/{ORG}/statuses/{c.head}", desired)
+    confirm_candidate(c)
     require(all(saved.get(k) == v for k, v in desired.items()) and actions(saved)
-            and latest(c)["id"] == saved["id"] and candidate(n) == c
+            and latest(c)["id"] == saved["id"]
             and (state != "success" or (unique_head(c) and receipt(c) == result)), "无法确认回写结果")
     return state
 
@@ -280,7 +290,7 @@ def suspended(n, head, base, last):
                 target_url=f"https://github.com/{ORG}/pull/{n}/files")
 
 
-def withdraw(pr, observed=None):
+def withdraw(pr, observed=None, *, switched=False):
     # 核验异常也要记录首次候选，不能将网络故障写成代码缺陷。
     n, head = pr["number"], pr["head"]["sha"]
     require(type(n) is int and n > 0 and re.fullmatch("[0-9a-f]{40}", head), "无效提交")
@@ -295,13 +305,13 @@ def withdraw(pr, observed=None):
     if current.get("mergeable") is True and re.fullmatch("[0-9a-f]{40}", merge or ""):
         c = Candidate(n, base, head, merge)
         # 首次扫描比较两次观测。已有记录时也不能忽略异常期间发生的切换。
-        same = observed == c if not last else matches(c, last) and observed in (None, c)
+        same = not switched and (observed == c if not last else matches(c, last) and observed in (None, c))
         if last and last["state"] == "pending" and same:
             return
         status = c.status("pending", renew=not same)
     else:
         # 见过不同候选时，即使旧候选稍后恢复，也不能复用切换前的结论。
-        changed = observed is not None and not matches(observed, last)
+        changed = switched or (observed is not None and not matches(observed, last))
         status = suspended(n, head, base, {} if changed or not last else last)
         if last and actions(last) and all(last.get(k) == v for k, v in status.items()):
             return
@@ -340,7 +350,7 @@ def main():
         except Exception as error:
             failed = True
             try:
-                withdraw(pr, observed)
+                withdraw(pr, observed, switched=isinstance(error, CandidateChanged))
             except Exception:
                 print(f"PR #{n} 请人工复核现有状态", file=sys.stderr)
             print(f"PR #{n} 无法核验 ({type(error).__name__})", file=sys.stderr)
