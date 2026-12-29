@@ -71,6 +71,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          GITHUB_TOKEN="$GH_TOKEN" python3 -m scripts.release_history
           name="duankou-$RELEASE_TAG-$REVISION"
           prior=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name" \
             --jq '.artifacts[] | select(.workflow_run.head_repository_id == 1503368162 and .workflow_run.head_branch == "main") | .workflow_run.id')
