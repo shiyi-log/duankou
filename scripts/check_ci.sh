@@ -6,6 +6,8 @@ revision="$(git rev-parse HEAD)"
 test "$revision" = "${GITHUB_SHA:-$revision}"
 "$python_bin" --version
 "$python_bin" -m unittest discover -v
+# Default discovery skips the hidden .github directory.
+"$python_bin" -IB -m unittest discover -s .github/actions/s3-artifact -v
 node --test web/tests/*.test.mjs
 node --check web/app.js
 node --check web/resources.js

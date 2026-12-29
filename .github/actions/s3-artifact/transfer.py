@@ -20,8 +20,12 @@ def check_name(name):
 
 
 def digest(path):
+    # The project's offline checks also run on Python 3.9.
+    checksum = hashlib.sha256()
     with path.open("rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            checksum.update(chunk)
+    return checksum.hexdigest()
 
 
 def member_parts(name):
@@ -180,6 +184,10 @@ def main():
     s3 = boto3.client("s3", region_name=env["ARTIFACT_REGION"],
                       config=Config(retries={"mode": "standard", "max_attempts": 4}))
     protect_writes(s3)
+    run(s3)
+
+
+def run(s3):
     bucket = env["ARTIFACT_BUCKET"]
     repo = "v1/" + env["GITHUB_REPOSITORY_ID"] + "/"
     prefix = repo + env["GITHUB_RUN_ID"] + "/"
