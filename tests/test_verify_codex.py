@@ -144,6 +144,28 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertTrue(review.matches(C, legacy))
         self.assertFalse(review.matches(C, dict(legacy, creator=WRITER)))
 
+    def test_missing_evidence_invalidates_legacy_success(self):
+        self.statuses.append(dict(C.status("success"), creator=OWNER))
+        self.data["/issues/7/comments?per_page=100"] = []
+        self.assertEqual(review.reconcile(7), "pending")
+
+    def test_same_head_requires_new_evidence_after_base_change(self):
+        other = review.Candidate(8, C.base, C.head, C.merge)
+        self.statuses[:] = [dict(other.status("success"), creator=WRITER)]
+        self.assertEqual(review.reconcile(7), "pending")
+        self.statuses[0]["created_at"] = self.report["updated_at"]
+        self.assertEqual(review.reconcile(7), "unchanged")
+        self.report["updated_at"] = "2026-12-18T15:00:00Z"
+        self.assertEqual(review.reconcile(7), "success")
+
+    def test_error_or_shared_head_withdraws_old_success(self):
+        for path, data in [("/issues/7/comments?per_page=100", [self.report] * 100),
+                           ("/pulls?state=open&base=main&per_page=100", [self.pr, dict(self.pr, number=8)])]:
+            self.statuses[:] = [dict(C.status("success"), creator=WRITER)]
+            with patch.dict(self.data, {path: data}):
+                self.assertEqual(review.main(), 1)
+                self.assertEqual(self.statuses[0]["state"], "pending")
+
     def test_no_write_when_inputs_change(self):
         for name, responses in [("candidate", [C, review.Candidate(7, C.base, C.head, "e" * 40)]),
                                 ("receipt", [("success", 1), ("pending", None)]),

@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass
+from datetime import datetime
 
 
 ORG, PERSONAL = "shiyi-work/duankou", "shiyi-log/duankou"
@@ -175,19 +176,27 @@ def actions(status):
     return actor(status["creator"], ACTIONS, "github-actions[bot]")
 
 
+def timestamp(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
 def reconcile(n):
     c = candidate(n)
     verify_tree(c)
     result = receipt(c)
-    state = result[0]
+    state, evidence = result
     prior = latest(c)
-    if matches(c, prior):
-        if actions(prior) and prior["state"] == state:
-            return "unchanged"
-        if actor(prior["creator"], OWNER, "shiyi-log", "User"):
-            if prior["state"] == "failure" or (prior["state"] == "success" and state != "failure"):
-                return "local"
-    if state == "pending" and (not prior or (matches(c, prior) and prior["state"] == "pending")):
+    same = matches(c, prior)
+    if same and prior["state"] == "failure" and actor(prior["creator"], OWNER, "shiyi-log", "User"):
+        return "local"
+    if state == "success" and prior:
+        # GitHub 状态按 head 复用。切换 PR 或候选后，先撤回旧结论，再等更新的官方摘要。
+        if not same or (prior["state"] == "pending"
+                        and timestamp(evidence[1]) <= timestamp(prior["created_at"])):
+            state = "pending"
+    if same and actions(prior) and prior["state"] == state:
+        return "unchanged"
+    if state == "pending" and (not prior or (same and prior["state"] == "pending")):
         return "waiting"
     require(receipt(c) == result and latest(c) == prior and candidate(n) == c, "回写前状态已变")
     saved = call(f"repos/{ORG}/statuses/{c.head}", c.status(state))
@@ -196,11 +205,25 @@ def reconcile(n):
     return state
 
 
+def withdraw(pr):
+    # 不能确认完整性时只撤销成功，不把网络故障记录为代码缺陷。
+    n, head = pr["number"], pr["head"]["sha"]
+    require(type(n) is int and n > 0 and re.fullmatch("[0-9a-f]{40}", head), "无效提交")
+    current = read(f"/pulls/{n}")
+    require(eligible(current) and current["head"]["sha"] == head, "PR 已变")
+    items = read(f"/commits/{head}/statuses?per_page=100")
+    last = next((s for s in items if s["context"] == CONTEXT), None)
+    if last and last["state"] == "success":
+        call(f"repos/{ORG}/statuses/{head}", dict(
+            context=CONTEXT, state="pending", description=f"Recheck required on PR #{n}",
+            target_url=f"https://github.com/{ORG}/pull/{n}/files"))
+
+
 def main():
     require(os.environ.get("GITHUB_REPOSITORY") == ORG
             and os.environ.get("GITHUB_REPOSITORY_ID") == str(SOURCE)
             and os.environ.get("GITHUB_REF") == "refs/heads/main"
-            and os.environ.get("GITHUB_EVENT_NAME") in {"issue_comment", "schedule", "workflow_dispatch"}
+            and os.environ.get("GITHUB_EVENT_NAME") in {"issue_comment", "schedule", "workflow_dispatch", "workflow_run"}
             and os.environ.get("GH_TOKEN"), "只允许在组织 main 执行")
     repo = read("")
     require(repo["id"] == SOURCE and repo["full_name"] == ORG and repo["default_branch"] == "main"
@@ -208,14 +231,21 @@ def main():
             and repo["parent"]["id"] == FORK and repo["parent"]["full_name"] == PERSONAL,
             "仓库关系已变化")
     failed = False
-    for pr in page("/pulls?state=open&base=main"):
+    pulls = page("/pulls?state=open&base=main")
+    for pr in pulls:
         if not eligible(pr):
             continue
         n = pr["number"]
         try:
+            require(sum(p["head"]["sha"] == pr["head"]["sha"] for p in pulls) == 1,
+                    "多个 PR 共用源 SHA")
             print(f"PR #{n} {reconcile(n)}")
         except Exception as error:
             failed = True
+            try:
+                withdraw(pr)
+            except Exception:
+                print(f"PR #{n} 请人工复核现有状态", file=sys.stderr)
             print(f"PR #{n} 无法核验 ({type(error).__name__})", file=sys.stderr)
     return int(failed)
 
