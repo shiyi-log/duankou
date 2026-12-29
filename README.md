@@ -138,7 +138,7 @@ Linux 会跳过依赖 macOS FSEvents 和文件系统路径查询的测试。合�
 
 合并前必须更新到组织最新主线、解决审查讨论，并通过 PR Agent、Ubuntu CI 和 `Independent Codex Review`。三项检查相互独立。
 
-组织仓库在每次推送时使用 [Codex 官方 GitHub 审查](https://chatgpt.com/settings/code-review/repositories/github-1503368162)。只处理维护者从个人仓库功能分支发往组织 `main` 的非草稿 PR。审查使用 ChatGPT 账户的用量设置，无须配置 OpenAI API 密钥。达到套餐限额后，是否使用已有额度由账户的审查偏好决定。
+组织仓库在每次推送时使用 [Codex 官方 GitHub 审查](https://chatgpt.com/settings/code-review/repositories/github-1503368162)。只为维护者从个人仓库功能分支发往组织 `main` 的非草稿 PR 核验审查结论。GitHub 状态跟随提交，无法天然隔离不同 PR。发现源提交移走或被不符合条件的 PR 复用时，仅撤销可核实的本项目旧绑定。审查使用 ChatGPT 账户的用量设置，无须配置 OpenAI API 密钥。达到套餐限额后，是否使用已有额度由账户的审查偏好决定。
 
 `review.yml` 收到官方机器人评论或 CI 启动事件时，用组织默认分支的脚本读取最新审查摘要。它核对 GitHub App、作者、最后编辑者、完整源提交、当前基线和合并候选的父提交及文件树。只在官方代码审查明确完成且无问题时，才通过 GitHub Actions 自带的仓库令牌写入成功状态。摘要必须包含 `security_review` 对象。只有四个约定字段均为 `null` 时才视为未启用。已启用的安全审查须在当前提交上完成且没有未解决意见。字段缺失、对象本身为 `null` 或格式异常时，核验保持待定。代码审查和安全审查分别计量，此状态仅证明代码审查结论。工作流不运行 PR 代码，不写个人仓库，也不代替人工审批。
 

@@ -634,6 +634,7 @@ class VerifyCodexTests(unittest.TestCase):
         route = "/pulls?state=open&base=main&per_page=100"
         self.data[route] = [dict(self.pr, draft=True, head=dict(self.pr["head"], sha="f" * 40))] * 100
         self.data[route + "&page=2"] = [self.pr]
+        self.data[f"/commits/{'f' * 40}/statuses?per_page=100"] = []
         self.statuses[:] = [dict(context="other")] * 100
         self.data[f"/commits/{C.head}/statuses?per_page=100&page=2"] = [dict(C.status("success"), creator=WRITER)]
         self.data["/issues/7/comments?per_page=100"] = None
@@ -713,6 +714,48 @@ class VerifyCodexTests(unittest.TestCase):
             self.data[route] = [normal] * (100 - first) + [self.report] * first
             self.data[route + "&page=2"] = [self.report] * second
             self.assertEqual(review.receipt(C)[0], expected)
+
+    def test_ineligible_pr_cannot_inherit_another_pr_success(self):
+        other = dict(self.pr, number=8, head=dict(self.pr["head"], ref="main"))
+        self.statuses.append(dict(C.status("success"), creator=WRITER))
+        with patch.dict(self.data, {"/pulls/8": other, "/pulls?state=open&base=main&per_page=100": [other]}):
+            self.assertEqual(review.main(), 0)
+            self.assertEqual(review.main(), 0)
+        self.assertEqual(self.writes, [review.shared_pending(C.head)])
+        self.assertEqual(review.reconcile(7, C.head), "pending")
+        self.assertEqual(self.writes[-1], C.status("pending", renew=True))
+
+    def test_ineligible_pr_only_retires_verified_project_records(self):
+        self.pr["draft"] = True
+        for records in ([], [dict(C.status("failure"), creator=OWNER)],
+                        [dict(C.status("success"), creator=dict(WRITER, id=5))],
+                        [dict(C.status("success"), creator=WRITER, target_url="other")]):
+            self.statuses[:] = records
+            self.assertEqual(review.main(), 0)
+        self.statuses[:] = [dict(C.status("success"), creator=WRITER)]
+        with patch.dict(os.environ, GITHUB_SHA="e" * 40):
+            self.assertEqual(review.main(), 1)
+        self.assertFalse(self.writes)
+
+    def test_source_change_during_confirmation_retires_only_original_success(self):
+        self.statuses.append(dict(C.status("success"), creator=WRITER))
+        read = review.read
+        details = 0
+
+        def move(path):
+            nonlocal details
+            if path == "/pulls/7":
+                details += 1
+                if details == 2:
+                    self.pr["head"]["sha"] = "e" * 40
+            return read(path)
+
+        with patch.object(review, "read", side_effect=move):
+            self.assertEqual(review.main(), 1)
+        self.assertEqual(self.writes, [review.shared_pending(C.head)])
+        self.pr["head"]["sha"] = C.head
+        self.assertEqual(review.reconcile(7, C.head), "pending")
+        self.assertEqual(self.writes[-1], C.status("pending", renew=True))
 
     def test_source_moved_since_listing(self):
         self.data["/pulls?state=open&base=main&per_page=100"] = [

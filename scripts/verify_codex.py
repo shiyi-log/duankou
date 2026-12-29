@@ -329,18 +329,46 @@ def reconcile(n, expected_head, *, observed=None):
     return state
 
 
-def suspended(n, head, base, last):
-    # 无合并 SHA 时仍可确认 PR 和基线。只保留同一归属的可信记录及重审标记。
+def previous_candidate(head, base, last):
+    # 只有可完整复核作者、描述和目标地址的本项目记录能用来恢复或撤销绑定。
+    if not last or last["state"] not in ("success", "pending"):
+        return None
     match = re.fullmatch(
-        rf"Codex (?:success|pending|new review required) on PR #{n}, "
-        rf"(?:base ([0-9a-f]{{40}}), )?candidate ([0-9a-f]{{40}})",
+        r"Codex (?:success|pending|new review required) on PR #([1-9][0-9]*), "
+        r"(?:base ([0-9a-f]{40}), )?candidate ([0-9a-f]{40})",
         last.get("description") or "")
-    if match and match[1] in (None, base):
-        old = Candidate(n, base, head, match[2])
+    if match:
+        old = Candidate(int(match[1]), match[2] or base, head, match[3])
         if matches(old, last):
-            return old.status("pending", renew=needs_new_review(old, last))
+            return old
+    return None
+
+
+def suspended(n, head, base, last):
+    old = previous_candidate(head, base, last)
+    if old and old.number == n and old.base == base:
+        return old.status("pending", renew=needs_new_review(old, last))
     return dict(context=CONTEXT, state="pending", description=f"Recheck required on PR #{n}",
                 target_url=f"https://github.com/{ORG}/pull/{n}/files")
+
+
+def retire(pr, *, moved=False):
+    # GitHub 状态跟随源 SHA。只撤回旧绑定，绝不给不符合条件的 PR 创建新结论。
+    n, head, base = pr["number"], pr["head"]["sha"], pr["base"]["sha"]
+    require(type(n) is int and n > 0 and re.fullmatch("[0-9a-f]{40}", head), "无效提交")
+    key = Candidate(n, base, head, "")
+    last = latest(key)
+    old = previous_candidate(head, base, last)
+    if not old or (moved and old.number != n):
+        return
+    current = read(f"/pulls/{n}")
+    if not moved and (current["head"]["sha"] != head or eligible(current)):
+        return
+    require(current["number"] == n and current["base"]["repo"]["id"] == SOURCE
+            and current["base"]["ref"] == "main" and current["base"]["sha"] == base, "PR 基线已变")
+    verify_base(key)
+    require(latest(key) == last, "撤销前状态已变")
+    call(f"repos/{ORG}/statuses/{head}", shared_pending(head))
 
 
 def withdraw(pr, observed=None, *, switched=False, shared=False):
@@ -353,7 +381,10 @@ def withdraw(pr, observed=None, *, switched=False, shared=False):
         # 详情接口不可用时只允许用重新列出的同一 PR 撤销放行，不能据此绑定候选。
         current = next(p for p in pages("/pulls?state=open&base=main") if p["number"] == n)
         shared = True
-    require(current["number"] == n and eligible(current) and current["head"]["sha"] == head, "PR 已变")
+    require(current["number"] == n, "PR 已变")
+    if current["head"]["sha"] != head or not eligible(current):
+        retire(pr, moved=True)
+        return
     base = current["base"]["sha"]
     key = listed_candidate(current) or Candidate(n, base, head, "")
     last = latest(key)
@@ -402,10 +433,19 @@ def main():
             "仓库关系已变化")
     failed = False
     pulls = list(pages("/pulls?state=open&base=main"))
+    checked = set()
     for pr in pulls:
-        if not eligible(pr):
-            continue
         n = pr["number"]
+        if not eligible(pr):
+            head = pr["head"]["sha"]
+            if head not in checked:
+                checked.add(head)
+                try:
+                    retire(pr)
+                except Exception as error:
+                    failed = True
+                    print(f"PR #{n} 无法核对旧绑定 ({type(error).__name__})", file=sys.stderr)
+            continue
         listed = listed_candidate(pr)
         observed = None
         try:
