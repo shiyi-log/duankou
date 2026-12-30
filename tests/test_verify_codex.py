@@ -16,10 +16,23 @@ OWNER = dict(id=304774077, login="shiyi-log", type="User")
 WRITER = dict(id=41898282, login="github-actions[bot]", type="Bot")
 CLEAN = dict(commit_sha=C.head, status="completed", has_any_findings=False, has_unresolved_findings=False)
 DISABLED = dict(commit_sha=None, status=None, has_any_findings=None, has_unresolved_findings=None)
+DETAIL = "/pulls/7"
 PULLS = "/pulls?state=open&base=main&per_page=100"
 COMMENTS = "/issues/7/comments?per_page=100"
 OMITTED = object()
 EARLY, CUTOFF, LATE = (f"2026-12-18T{hour}:00:00Z" for hour in (13, 14, 16))
+
+
+def mock_reads(handler):
+    return patch.object(review, "read", side_effect=handler)
+
+
+def mock_calls(handler):
+    return patch.object(review, "call", side_effect=handler)
+
+
+def status_path(head):
+    return f"/commits/{head}/statuses?per_page=100"
 
 
 def saved(state="success", writer=WRITER, *, renew=False, **fields):
@@ -40,7 +53,7 @@ class GitHubTests(unittest.TestCase):
         with patch.dict(os.environ, GH_TOKEN="offline", OTHER="unrelated"), \
                 patch("subprocess.run") as run:
             run.return_value.stdout = "{}"
-            self.assertEqual(review.read("/pulls/7"), {})
+            self.assertEqual(review.read(DETAIL), {})
             env = run.call_args.kwargs["env"]
             self.assertEqual(env["GH_TOKEN"], "offline")
             self.assertEqual(set(env), {"PATH", "HOME", "GH_TOKEN"})
@@ -66,13 +79,13 @@ class VerifyCodexTests(unittest.TestCase):
         self.delta = dict(status="ahead", merge_base_commit=dict(sha=C.base))
         self.merge = dict(sha=C.merge, parents=[dict(sha=C.base), dict(sha=C.head)], tree=dict(sha="d" * 40))
         self.data = {
-            "": repo, PULLS: [self.pr], "/pulls/7": self.pr,
+            "": repo, PULLS: [self.pr], DETAIL: self.pr,
             "/git/ref/heads/main": dict(object=dict(sha=C.base)),
             f"/compare/{C.base}...{C.head}?per_page=1": self.delta,
             f"/git/commits/{C.merge}": self.merge, f"/git/commits/{C.head}": dict(sha=C.head, tree=dict(sha="d" * 40)),
-            COMMENTS: [self.report], f"/commits/{C.head}/statuses?per_page=100": self.statuses,
+            COMMENTS: [self.report], status_path(C.head): self.statuses,
         }
-        for stub in (patch.object(review, "call", side_effect=self.github), patch("builtins.print"),
+        for stub in (mock_calls(self.github), patch("builtins.print"),
                      patch.dict(os.environ, GITHUB_REPOSITORY=review.ORG, GITHUB_REF="refs/heads/main",
                                 GITHUB_REPOSITORY_ID="1503368162", GITHUB_SHA=C.base,
                                 GITHUB_EVENT_NAME="issue_comment", GH_TOKEN="offline")):
@@ -469,7 +482,7 @@ class VerifyCodexTests(unittest.TestCase):
                         raise TimeoutError
                     return read(path)
 
-                with patch.object(review, "read", side_effect=timeout):
+                with mock_reads(timeout):
                     self.assertScan(1)
                 self.assertEqual(self.writes, [C.status("pending", renew=True)])
                 self.statuses[0]["created_at"] = LATE
@@ -481,11 +494,11 @@ class VerifyCodexTests(unittest.TestCase):
         read = review.read
 
         def timeout(path):
-            if path == "/pulls/7":
+            if path == DETAIL:
                 raise TimeoutError
             return read(path)
 
-        with patch.object(review, "read", side_effect=timeout):
+        with mock_reads(timeout):
             self.assertScan(1)
         self.assertWithdrawn()
         self.assertOutcome("pending")
@@ -502,13 +515,13 @@ class VerifyCodexTests(unittest.TestCase):
 
                 def transient(path):
                     nonlocal reads
-                    if path == "/pulls/7":
+                    if path == DETAIL:
                         reads += 1
                         if reads == switched_at:
                             return dict(self.pr, mergeable=None, merge_commit_sha="f" * 40)
                     return read(path)
 
-                with patch.object(review, "read", side_effect=transient):
+                with mock_reads(transient):
                     self.assertScan(1)
                 self.assertRenewal()
                 self.check_replayed_summaries()
@@ -530,8 +543,7 @@ class VerifyCodexTests(unittest.TestCase):
                             return [listed]
                     return read(path)
 
-                with patch.dict(self.pr, mergeable=None, merge_commit_sha=None), patch.object(
-                        review, "read", side_effect=transient):
+                with patch.dict(self.pr, mergeable=None, merge_commit_sha=None), mock_reads(transient):
                     self.assertScan(1)
                 self.assertEqual(lists, 2)
                 self.assertEqual(self.writes, [] if merge == C.merge else [review.shared_pending(C.head)])
@@ -583,7 +595,7 @@ class VerifyCodexTests(unittest.TestCase):
                             return {"data": {"repository": {"pullRequest": next(pages)}}}
                         return self.github(route, payload)
 
-                    with patch.object(review, "call", side_effect=api):
+                    with mock_calls(api):
                         self.assertScan(1)
                     self.assertWithdrawn()
                     self.assertOutcome("pending")
@@ -613,8 +625,7 @@ class VerifyCodexTests(unittest.TestCase):
                         return self.github(route, payload)
 
                     with patch.dict(self.past, {field: dict(nodes=[node], pageInfo=dict(hasNextPage=False))}), patch.dict(
-                            self.data, {f"/commits/{former}/statuses?per_page=100": records}), patch.object(
-                            review, "call", side_effect=api):
+                            self.data, {status_path(former): records}), mock_calls(api):
                         self.assertScan(0)
                         self.assertScan(0)
                     self.assertEqual(writes, [review.shared_pending(former)] if number == 7 and state == "success" else [])
@@ -634,7 +645,7 @@ class VerifyCodexTests(unittest.TestCase):
             former = review.Candidate(7, C.base, k * 40, "d" * 40)
             commit = dict(oid=former.head, status=dict(contexts=[dict(context=review.CONTEXT, state="SUCCESS")]))
             commits.append(dict(commit=commit))
-            path = f"/commits/{former.head}/statuses?per_page=100"
+            path = status_path(former.head)
             self.data[path] = [dict(former.status("success"), creator=writer)]
         self.data[PULLS] = [dict(self.pr, merge_commit_sha=None)]
         first = dict(self.pr)
@@ -650,11 +661,11 @@ class VerifyCodexTests(unittest.TestCase):
             details = [snapshot] * (count if snapshot is first else 1)
 
             def sequence(route):
-                if route == "/pulls/7" and details:
+                if route == DETAIL and details:
                     return details.pop()
                 return read(route)
 
-            with patch.object(review, "read", side_effect=sequence), patch.object(review, "revoke") as revoke:
+            with mock_reads(sequence), patch.object(review, "revoke") as revoke:
                 self.assertScan(1)
                 self.assertEqual(revoke.call_count, count)
             self.assertEqual(self.writes, [new.status("pending", renew=True)])
@@ -792,7 +803,7 @@ class VerifyCodexTests(unittest.TestCase):
     def test_paginate_open_prs_and_statuses_before_withdrawal(self):
         self.data[PULLS] = [dict(self.pr, draft=True, head=dict(self.pr["head"], sha="f" * 40))] * 100
         self.data[PULLS + "&page=2"] = [self.pr]
-        self.data[f"/commits/{'f' * 40}/statuses?per_page=100"] = []
+        self.data[status_path('f' * 40)] = []
         self.statuses[:] = [dict(context="other")] * 100
         self.data[f"/commits/{C.head}/statuses?per_page=100&page=2"] = [saved("success")]
         self.data[COMMENTS] = None
@@ -895,7 +906,7 @@ class VerifyCodexTests(unittest.TestCase):
                         return [draft]
                     return read(path)
 
-                with patch.object(review, "read", side_effect=timeout):
+                with mock_reads(timeout):
                     review.main()
                     review.main()
                 self.assertGreaterEqual(lists, 4)
@@ -911,13 +922,13 @@ class VerifyCodexTests(unittest.TestCase):
                 lists = iter([[draft], [dict(draft, **change)]])
 
                 def timeout(path):
-                    if path == "/pulls/7":
+                    if path == DETAIL:
                         raise TimeoutError
                     if path == PULLS:
                         return next(lists)
                     return read(path)
 
-                with patch.object(review, "read", side_effect=timeout):
+                with mock_reads(timeout):
                     self.assertScan(1)
                 self.assertFalse(self.writes)
 
@@ -940,13 +951,13 @@ class VerifyCodexTests(unittest.TestCase):
 
         def move(path):
             nonlocal details
-            if path == "/pulls/7":
+            if path == DETAIL:
                 details += 1
                 if details == 2:
                     self.pr["head"]["sha"] = "e" * 40
             return read(path)
 
-        with patch.object(review, "read", side_effect=move):
+        with mock_reads(move):
             self.assertScan(1)
         self.assertWithdrawn()
         self.pr["head"]["sha"] = C.head
@@ -970,7 +981,7 @@ class VerifyCodexTests(unittest.TestCase):
                             return changed
                     return read(path)
 
-                with patch.object(review, "read", side_effect=transient):
+                with mock_reads(transient):
                     self.assertScan(1)
                 self.assertWithdrawn()
                 self.assertOutcome("pending")
@@ -992,7 +1003,7 @@ class VerifyCodexTests(unittest.TestCase):
         first, other = (dict(self.pr, draft=True, number=n) for n in (8, 9))
         moved = dict(first, head=dict(first["head"], sha="e" * 40))
         with patch.dict(self.data, {"/pulls/8": moved, "/pulls/9": other,
-                                    f"/commits/{'e' * 40}/statuses?per_page=100": [],
+                                    status_path('e' * 40): [],
                                     PULLS: [first, other]}):
             self.assertScan(0)
         self.assertWithdrawn()
@@ -1007,8 +1018,7 @@ class VerifyCodexTests(unittest.TestCase):
         def change_source(path):
             return next(details) if path == "/pulls/8" else read(path)
 
-        with patch.dict(self.data, {PULLS: [other]}), patch.object(
-                review, "read", side_effect=change_source):
+        with patch.dict(self.data, {PULLS: [other]}), mock_reads(change_source):
             self.assertScan(1)
         self.assertWithdrawn()
 
@@ -1028,7 +1038,7 @@ class VerifyCodexTests(unittest.TestCase):
                             return saved
                         return self.github(route, payload)
 
-                    with patch.object(review, "call", side_effect=insert_failure):
+                    with mock_calls(insert_failure):
                         self.assertScan(1)
                     self.assertEqual([s["state"] for s in self.writes], ["success", "failure"])
                     self.assertIn(review.reconcile(7, C.head), ("local", "blocked"))
@@ -1041,7 +1051,7 @@ class VerifyCodexTests(unittest.TestCase):
             return self.github(route, payload)
 
         self.completed()
-        with patch.object(review, "call", side_effect=insert_marker):
+        with mock_calls(insert_marker):
             self.assertScan(1)
         self.assertRenewal()
         self.assertOutcome("unchanged")
@@ -1054,13 +1064,13 @@ class VerifyCodexTests(unittest.TestCase):
 
         def swap(path):
             nonlocal details
-            if path == "/pulls/7":
+            if path == DETAIL:
                 details += 1
                 if details > 1:
                     return moved
             return read(path)
 
-        with patch.object(review, "read", side_effect=swap):
+        with mock_reads(swap):
             self.assertScan(1)
         self.assertWithdrawn()
         self.switch_candidate()
@@ -1077,13 +1087,13 @@ class VerifyCodexTests(unittest.TestCase):
 
                 def recover(path):
                     nonlocal details
-                    if path == "/pulls/7":
+                    if path == DETAIL:
                         details += 1
                         if details == 1:
                             return dict(self.pr, mergeable=None, merge_commit_sha=merge)
                     return read(path)
 
-                with patch.object(review, "read", side_effect=recover):
+                with mock_reads(recover):
                     self.assertScan(1)
                 self.assertEqual(self.writes, [C.status("pending", renew=True)])
                 self.check_replayed_summaries()
@@ -1214,7 +1224,7 @@ class VerifyCodexTests(unittest.TestCase):
 
         def uncertain(path):
             nonlocal details
-            if path == "/pulls/7":
+            if path == DETAIL:
                 details += 1
                 if details == 1:
                     return dict(self.pr, mergeable=None, merge_commit_sha="f" * 40)
@@ -1222,7 +1232,7 @@ class VerifyCodexTests(unittest.TestCase):
 
         for _ in range(2):
             details = 0
-            with patch.object(review, "read", side_effect=uncertain):
+            with mock_reads(uncertain):
                 self.assertScan(1)
         self.assertEqual(self.writes, [])
         self.assertOutcome("success")
@@ -1270,7 +1280,7 @@ class VerifyCodexTests(unittest.TestCase):
                             return [dict(self.pr, merge_commit_sha="f" * 40)]
                     return read(path)
 
-                with patch.object(review, "read", side_effect=inconsistent):
+                with mock_reads(inconsistent):
                     self.assertScan(1)
                 self.assertEqual(self.statuses[0]["state"], "pending")
                 self.assertNotIn(C.status("pending", renew=True), self.writes)
@@ -1290,7 +1300,7 @@ class VerifyCodexTests(unittest.TestCase):
                     return [dict(self.pr, merge_commit_sha="f" * 40)]
             return read(path)
 
-        with patch.object(review, "read", side_effect=inconsistent):
+        with mock_reads(inconsistent):
             for _ in range(3):
                 count = 0
                 self.assertScan(1)
@@ -1311,7 +1321,7 @@ class VerifyCodexTests(unittest.TestCase):
             with self.subTest(prior=prior):
                 self.writes.clear()
                 self.seed(prior)
-                with patch.object(review, "read", side_effect=timeout):
+                with mock_reads(timeout):
                     self.assertScan(1)
                     self.assertScan(1)
                 self.assertEqual(self.writes, [] if prior == "failure" else [review.shared_pending(C.head)])
@@ -1338,12 +1348,12 @@ class VerifyCodexTests(unittest.TestCase):
                 raise TimeoutError
             if path == "/issues?state=open&per_page=100":
                 return [dict(number=7, pull_request=dict(url="unused"))]
-            if path == "/pulls/7":
+            if path == DETAIL:
                 details += 1
                 return self.pr if details == 1 else moved
             return read(path)
 
-        with patch.object(review, "read", side_effect=timeout):
+        with mock_reads(timeout):
             self.assertScan(1)
         self.assertWithdrawn()
         self.switch_candidate()
@@ -1363,7 +1373,7 @@ class VerifyCodexTests(unittest.TestCase):
         snapshots = [listed] * {"issues": 1, "withdraw": 2}.get(path, 0)
 
         def api(url, payload=None):
-            if prior == "timeout" and url.endswith(f"/commits/{C.head}/statuses?per_page=100"):
+            if prior == "timeout" and url.endswith(status_path(C.head)):
                 raise TimeoutError
             if path == "issues" and url.endswith(PULLS):
                 raise TimeoutError
@@ -1372,9 +1382,9 @@ class VerifyCodexTests(unittest.TestCase):
                     raise TimeoutError
                 if url.endswith(PULLS) and not snapshots:
                     return [moved]
-                if unavailable and not snapshots and url.endswith("/pulls/7"):
+                if unavailable and not snapshots and url.endswith(DETAIL):
                     raise TimeoutError
-            if snapshots and url.endswith("/pulls/7"):
+            if snapshots and url.endswith(DETAIL):
                 return snapshots.pop()
             if url == f"repos/{review.ORG}/statuses/{new.head}":
                 writes.append(payload)
@@ -1383,10 +1393,10 @@ class VerifyCodexTests(unittest.TestCase):
             return self.github(url, payload)
 
         data = {PULLS: [other, listed] if path == "shared" else [listed],
-                "/pulls/9": other, "/pulls/7": moved,
+                "/pulls/9": other, DETAIL: moved,
                 "/issues?state=open&per_page=100": [dict(number=7, pull_request=dict(url="unused"))],
-                f"/commits/{new.head}/statuses?per_page=100": latest}
-        with patch.dict(self.data, data), patch.object(review, "call", side_effect=api):
+                status_path(new.head): latest}
+        with patch.dict(self.data, data), mock_calls(api):
             result = review.main()
         self.assertEqual(self.writes, [review.shared_pending(C.head)] if prior == "success" else [])
         self.assertEqual(writes, expected)
@@ -1425,8 +1435,8 @@ class VerifyCodexTests(unittest.TestCase):
         middle, final = "e" * 40, "f" * 40
         other = review.Candidate(8, C.base, final, C.merge)
         for prior in (None, "failure", "timeout"):
-            for state in ("success", "failure"):
-                with self.subTest(prior=prior, state=state):
+            for state, draft in product(("success", "failure"), (False, True)):
+                with self.subTest(prior=prior, state=state, draft=draft):
                     self.statuses.clear()
                     self.writes.clear()
                     records = {middle: [saved("failure", OWNER)] if prior == "failure" else [],
@@ -1434,12 +1444,13 @@ class VerifyCodexTests(unittest.TestCase):
                     calls, posts = [], []
 
                     def api(url, payload=None):
-                        if url.endswith("/pulls/7"):
-                            head = middle if len(calls) < 3 else final
+                        if url.endswith(DETAIL):
+                            head = middle if len(calls) < (1 if draft else 3) else final
                             calls.append(head)
-                            return dict(self.pr, head=dict(self.pr["head"], sha=head))
+                            pr = dict(self.pr, head=dict(self.pr["head"], sha=head))
+                            return dict(pr, mergeable=None, merge_commit_sha=None) if draft else pr
                         for head, items in records.items():
-                            if url.endswith(f"/commits/{head}/statuses?per_page=100"):
+                            if url.endswith(status_path(head)):
                                 if head == middle and prior == "timeout":
                                     raise TimeoutError
                                 return copy.deepcopy(items)
@@ -1449,18 +1460,18 @@ class VerifyCodexTests(unittest.TestCase):
                                 return items[0]
                         return self.github(url, payload)
 
-                    with patch.object(review, "call", side_effect=api):
-                        self.assertScan(1)
+                    with patch.dict(self.data, {PULLS: [dict(self.pr, draft=draft)]}), mock_calls(api):
+                        self.assertScan(int(not draft or prior == "timeout"))
                     self.assertEqual([v for sha, v in posts if sha == final],
                                      [review.shared_pending(final)] if state == "success" else [])
-                    if prior:
-                        self.assertFalse(any(sha == middle for sha, _ in posts))
+                    self.assertEqual([v for sha, v in posts if sha == middle],
+                                     [] if prior else [review.shared_pending(middle)])
 
     def test_unstable_source_stops_after_bounded_rechecks(self):
         calls = []
 
         def moving(path):
-            if path == "/pulls/7":
+            if path == DETAIL:
                 calls.append(path)
                 self.assertLess(len(calls), 12)
                 return dict(self.pr, head=dict(self.pr["head"], sha=f"{len(calls):040x}"))
@@ -1468,7 +1479,7 @@ class VerifyCodexTests(unittest.TestCase):
                 return [saved("failure", OWNER)]
             raise AssertionError(path)
 
-        with patch.object(review, "read", side_effect=moving), self.assertRaises(ValueError):
+        with mock_reads(moving), self.assertRaises(ValueError):
             review.retire(self.pr)
         self.assertTrue(3 <= len(calls) < 12)
         self.assertFalse(self.writes)
@@ -1488,7 +1499,7 @@ class VerifyCodexTests(unittest.TestCase):
 
                     def api(url, payload=None):
                         nonlocal calls
-                        if url.endswith("/pulls/7"):
+                        if url.endswith(DETAIL):
                             calls += 1
                             if calls == turn:
                                 return dict(moved, merge_commit_sha="1" * 40)
@@ -1500,8 +1511,7 @@ class VerifyCodexTests(unittest.TestCase):
                             return latest[0]
                         return self.github(url, payload)
 
-                    with patch.dict(self.data, {f"/commits/{new.head}/statuses?per_page=100": latest}), patch.object(
-                            review, "call", side_effect=api):
+                    with patch.dict(self.data, {status_path(new.head): latest}), mock_calls(api):
                         self.assertScan(1)
                     self.assertEqual(self.writes[-1], review.shared_pending(C.head))
                     self.assertEqual(writes, [] if state == "failure" else [review.shared_pending(new.head)])
@@ -1512,14 +1522,17 @@ class VerifyCodexTests(unittest.TestCase):
         head = "e" * 40
         data = {PULLS: [dict(self.pr, draft=draft, head=dict(self.pr["head"], sha=head))]}
         if not missing:
-            data[f"/commits/{head}/statuses?per_page=100"] = []
+            data[status_path(head)] = []
         with patch.dict(self.data, data), patch.dict(self.past, headRefOid=head):
             yield
 
     def test_transient_head_is_remembered_after_return_to_listed_source(self):
-        for path, prior in product(("history", "initial", "withdraw", "confirm", "unknown"),
+        for path, prior in product(("history", "roundtrip", "initial", "withdraw", "confirm", "unknown"),
                                    (None, "success", "pending", "failure", "other")):
             with self.subTest(path=path, prior=prior):
+                history = path in ("history", "roundtrip")
+                if path == "roundtrip" and prior not in ("success", "pending"):
+                    continue
                 self.pr["merge_commit_sha"] = C.merge
                 self.statuses.clear()
                 self.writes.clear()
@@ -1529,11 +1542,13 @@ class VerifyCodexTests(unittest.TestCase):
                 with self.stale_listing(), patch.dict(self.past):
                     original = self.data[PULLS][0]
                     details = [self.pr]
-                    if path == "history":
+                    if history:
+                        if path == "roundtrip":
+                            details = [dict(self.pr, merge_commit_sha="f" * 40)] + [self.pr] * 4
                         old = review.Candidate(7, C.base, "9" * 40, C.merge)
                         page = dict(nodes=[dict(commit=dict(oid=old.head))], pageInfo=dict(hasNextPage=False))
                         self.past["commits"] = page
-                        self.data[f"/commits/{old.head}/statuses?per_page=100"] = [
+                        self.data[status_path(old.head)] = [
                             dict(old.status("success"), creator=WRITER)]
                     elif path == "unknown":
                         details = [dict(self.pr, mergeable=None, merge_commit_sha=None)]
@@ -1541,34 +1556,34 @@ class VerifyCodexTests(unittest.TestCase):
                         details.append(self.pr)
                     elif path == "confirm":
                         head = original["head"]["sha"]
-                        self.data[f"/commits/{head}/statuses?per_page=100"] = [saved("failure", OWNER)]
+                        self.data[status_path(head)] = [saved("failure", OWNER)]
                     read = review.read
 
                     def move(url):
-                        if url == "/pulls/7":
+                        if url == DETAIL:
                             return details.pop(0) if details else original
                         return read(url)
 
                     def post(url, payload=None):
-                        if path == "history" and url.endswith("/statuses/" + old.head):
+                        if history and url.endswith("/statuses/" + old.head):
                             saved_status = dict(payload, creator=WRITER, id=44)
-                            self.data[f"/commits/{old.head}/statuses?per_page=100"].insert(0, saved_status)
+                            self.data[status_path(old.head)].insert(0, saved_status)
                             return saved_status
                         return self.github(url, payload)
 
-                    with patch.object(review, "read", side_effect=move), patch.object(review, "call", side_effect=post):
+                    with mock_reads(move), mock_calls(post):
                         if path == "confirm":
                             details.clear()
                             review.withdraw(original, review.listed_candidate(original), switched=True, rechecked=C)
                         else:
                             self.assertScan(1)
-                            if path == "history":
-                                self.assertEqual(read(f"/commits/{old.head}/statuses?per_page=100")[0]["state"], "pending")
+                            if history:
+                                self.assertEqual(read(status_path(old.head))[0]["state"], "pending")
                 if prior in ("failure", "other"):
                     self.assertFalse(self.writes)
                     continue
                 self.assertWithdrawn()
-                new = self.switch_candidate()
+                new = C if path == "roundtrip" else self.switch_candidate()
                 self.completed(when=EARLY)
                 self.assertScan(0)
                 self.assertRenewal(new)
@@ -1587,13 +1602,13 @@ class VerifyCodexTests(unittest.TestCase):
 
                     def transient(path):
                         nonlocal calls
-                        if path == "/pulls/7":
+                        if path == DETAIL:
                             calls += 1
                             if calls == turn:
                                 return changed
                         return read(path)
 
-                    with self.stale_listing(), patch.object(review, "read", side_effect=transient):
+                    with self.stale_listing(), mock_reads(transient):
                         self.assertScan(1)
                     self.assertWithdrawn()
                     self.completed(when=EARLY)

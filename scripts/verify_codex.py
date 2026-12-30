@@ -554,7 +554,8 @@ def retire(pr, observed=None, *, replacement=None, confirmed=(), moves=0, views=
         if replacement:
             require(moves < 4, "源提交持续变化，请重新核验")
             seen = confirmed_candidate(replacement)
-            retire(replacement, seen, confirmed=(*confirmed, previous, seen), moves=moves + 1, views=views)
+            retire(replacement, detail_key(replacement), confirmed=(*confirmed, previous, seen),
+                   moves=moves + 1, views=views)
 
 
 def withdraw(pr, observed=None, *, rechecked=None, transient=None, **options):
@@ -680,7 +681,8 @@ def retire_previous(pr):
                 if old and old.number == n and last["state"] == "success":
                     current, from_list = revocation_view(pr)
                     if current["head"]["sha"] != source:
-                        change = CandidateChanged("撤销期间源提交已变", detail_key(current))
+                        change = CandidateChanged("撤销期间源提交已变", confirmed_candidate(current))
+                        change.detail = detail_key(current)
                         try:
                             if current["head"]["sha"] != head:
                                 revoke(key, current, last, shared_pending(head))
@@ -750,7 +752,8 @@ def main():
             failed = True
             print(f"PR #{n} 无法确认旧提交 ({type(error).__name__})", file=sys.stderr)
             try:
-                withdraw(pr, transient=getattr(error, "observed", None), shared=True)
+                withdraw(pr, shared=True, rechecked=getattr(error, "observed", None),
+                         transient=getattr(error, "detail", None))
             except Exception:
                 print(f"PR #{n} 请人工复核现有状态", file=sys.stderr)
             continue
