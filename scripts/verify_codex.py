@@ -446,21 +446,30 @@ def blocker(c, records):
     return None
 
 
-def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0)):
-    # 状态不能条件写入，前后均核对完整历史。
-    def snapshot(first=False, *, needed=True):
+def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), undo=False):
+    # 状态不能条件写入。撤销时若仍读到写入前记录，重查一次。
+    def snapshot(first=False, *, pre=False):
         def fetch():
             result = latest(c) if first else list(history(c))
-            require(result or not needed, "状态历史暂缺")
+            require(result or pre and not undo and last is None, "状态历史暂缺")
+            if pre and undo:
+                row = result[0]
+                require(row not in expected and row.get("state") and row.get("creator") and row.get("id"),
+                        "未读到新状态")
             return result
         try:
             return fetch()
-        except (TimeoutError, subprocess.SubprocessError, ValueError):
+        except (TimeoutError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
             return fetch()
 
-    before = snapshot(needed=last is not None)
-    require((before[0] if before else None) == last and (expected is None or before == expected),
-            "回写前历史已变")
+    before = snapshot(pre=True)
+    if undo:
+        live = before[0]
+        require(written(live, c.status("success")) and (last is None or live["id"] == last["id"]),
+                "撤销前状态已变")
+    else:
+        require((before[0] if before else None) == last and (expected is None or before == expected),
+                "回写前历史已变")
     route = f"repos/{ORG}/statuses/{c.head}"
     failure = c.status("failure") if c.merge else dict(
         shared_pending(c.head), state="failure", description="Independent review blocked this commit")
@@ -497,10 +506,7 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0)):
     except Exception:
         # 即使回执或首次回读丢失，也要在离开写入保护前撤销本次成功。
         if desired["state"] == "success":
-            live = snapshot(True)
-            if (live and live != last and written(live, desired)
-                    and (saved is None or live["id"] == saved["id"])):
-                write_status(c, c.status("pending", renew=True), live)
+            write_status(c, c.status("pending", renew=True), saved, before, undo=True)
         raise
 
 
@@ -558,7 +564,7 @@ def decide(c, records):
             try:
                 verify_base(c)
             except Exception:
-                write_status(c, c.status("pending", renew=True), saved)
+                write_status(c, c.status("pending", renew=True), saved, records, undo=True)
                 raise
     return state
 
