@@ -890,6 +890,7 @@ class VerifyCodexTests(unittest.TestCase):
                 self.assertLastStatus("success")
 
     def test_repeated_foreign_successes_leave_budget_for_batches(self):
+        self.foreign_history(0, 32)
         for size, count in product((16, 101), (100, 130, 136, 160, 165, 169, 300)):
             self.reset_history()
             self.foreign_history(size, count)
@@ -909,12 +910,12 @@ class VerifyCodexTests(unittest.TestCase):
             review.remaining -= 1
             if route == "graphql" and "beforeCommit" in payload["query"]:
                 self.past["commits"] = page_for(nodes, payload["variables"], "commits", 100)
-            if count == 100 and "/statuses?" in route and status_path(C.head) not in route:
+            if count in (32, 100) and "/statuses?" in route and status_path(C.head) not in route:
                 path, _, page = route.partition("&page=")
                 if page == "5":
                     return self.github(path)
                 return [dict(context=page or "other")] * 100
-            if count == 136 and COMMENTS in route:
+            if count in (32, 136) and COMMENTS in route:
                 if route.endswith("&page=4"):
                     return [self.report]
                 return [dict(user=OWNER, id=route)] * 100
@@ -1050,6 +1051,12 @@ class VerifyCodexTests(unittest.TestCase):
                 self.assertRevoked(posts, lost)
                 self.assertTrue(all(set(group[:-1]) <= seen for group in ids.values()))
                 self.assertEqual(self.statuses[0]["state"], "failure" if blocked else "success")
+
+    def test_timeout_after_write_and_source_move(self):
+        moved = self.pr_at(MOVED.head)
+        routes = {DETAIL: chain([DEFAULT] * 2, repeat(TimeoutError)), PULLS: iter([[self.pr], [self.pr], [moved]])}
+        self.assertScan(1, scripted_reads(routes))
+        self.assertStates("success", "pending")
 
     def test_repeated_history_moves_retire_every_transient_source(self):
         first, other = "9" * 40, "8" * 40
@@ -1255,15 +1262,16 @@ class VerifyCodexTests(unittest.TestCase):
             return run
         return decorate
 
+    def security_with(self, key, value):
+        fields = {**CLEAN, key: value}
+        if value is OMITTED:
+            del fields[key]
+        return fields
+
     @cases(reset=True, key=("has_any_findings", "has_unresolved_findings"),
            value=(0, 1, "false", "true", None, OMITTED, False, True))
     def test_security_flags_must_be_boolean(self, key, value):
-        security = dict(CLEAN)
-        if value is OMITTED:
-            del security[key]
-        else:
-            security[key] = value
-        self.check_security_status(security, "success" if value is False else "pending")
+        self.check_security_status(self.security_with(key, value), "success" if value is False else "pending")
 
     def check_stale_run(self):
         self.assertScan(1, patch.dict(os.environ, GITHUB_SHA="e" * 40))
@@ -1335,6 +1343,10 @@ class VerifyCodexTests(unittest.TestCase):
             self.data[COMMENTS + "&page=2"] = [self.report] * second
             self.assertEqual(review.receipt(C)[0], expected)
 
+    def check_withdrawal(self, code, *fixtures):
+        self.assertScan(code, *fixtures)
+        self.assertWithdrawn()
+
     def test_ineligible_pr_cannot_inherit_another_pr_success(self):
         other = dict(self.other, head=dict(self.pr["head"], ref="main"))
         self.seed()
@@ -1364,9 +1376,8 @@ class VerifyCodexTests(unittest.TestCase):
 
     def test_ineligible_retires_trusted_only(self):
         self.pr["draft"] = True
-        for records in ([], [saved("failure", OWNER)],
-                        [saved(writer=dict(WRITER, id=5))],
-                        [saved("success", target_url="other")]):
+        for records in ([], [saved("failure", OWNER)], [saved(writer=dict(WRITER, id=5))],
+                        [saved(target_url="other")]):
             self.statuses[:] = records
             self.assertScan(0)
         self.seed()
@@ -1380,8 +1391,7 @@ class VerifyCodexTests(unittest.TestCase):
             self.pr["head"]["sha"] = MOVED.head
             return DEFAULT
 
-        self.assertScan(1, read_once(DETAIL, 2, move))
-        self.assertWithdrawn()
+        self.check_withdrawal(1, read_once(DETAIL, 2, move))
         self.pr["head"]["sha"] = C.head
         self.assertPendingRenewal()
 
@@ -1391,28 +1401,25 @@ class VerifyCodexTests(unittest.TestCase):
                 self.assertScan(1, read_once(PULLS, 2, changed))
                 self.assertWithdrawnThenRenewed()
 
-    def test_draft_rejects_other_pr_success(self):
-        for draft in (False, True):
-            with self.history_case("success", listed_draft=draft):
-                listed = dict(self.other, draft=draft)
-                current = dict(listed, draft=not draft)
-                self.assertScan(int(not draft), self.routes({"/pulls/8": current, PULLS: [listed]}))
-                self.assertWithdrawn()
+    @cases(listed_draft=(False, True))
+    def test_draft_rejects_other_pr_success(self, listed_draft):
+        self.reset_history("success")
+        listed = dict(self.other, draft=listed_draft)
+        current = dict(listed, draft=not listed_draft)
+        self.check_withdrawal(int(not listed_draft), self.routes({"/pulls/8": current, PULLS: [listed]}))
 
     def test_moved_draft_keeps_shared_head_visible(self):
         self.seed()
         first, other = (dict(self.pr, draft=True, number=n) for n in (8, 9))
         data = {"/pulls/8": self.pr_at(MOVED.head, draft=True, number=8), "/pulls/9": other,
                 status_path(MOVED.head): [], PULLS: [first, other]}
-        self.assertScan(0, self.routes(data))
-        self.assertWithdrawn()
+        self.check_withdrawal(0, self.routes(data))
 
     def test_retirement_uses_latest_source_after_round_trip(self):
         self.seed()
         moved = self.pr_at(MOVED.head, number=8, merge_commit_sha=MOVED.merge)
         details = iter([moved, moved, self.other])
-        self.assertScan(1, self.routes({PULLS: [self.other]}), scripted_reads({"/pulls/8": details}))
-        self.assertWithdrawn()
+        self.check_withdrawal(1, self.routes({PULLS: [self.other]}), scripted_reads({"/pulls/8": details}))
 
     def race_success(self, competing, *, lost=False):
         def post(route, payload=None):
@@ -1440,8 +1447,7 @@ class VerifyCodexTests(unittest.TestCase):
 
     def test_unconfirmed_source_keeps_first_binding(self):
         moved = self.pr_at(MOVED.head, mergeable=None, merge_commit_sha=MOVED.merge)
-        self.assertScan(1, self.detail_reads(DEFAULT, then=moved))
-        self.assertWithdrawn()
+        self.check_withdrawal(1, self.detail_reads(DEFAULT, then=moved))
         self.switch_candidate()
         self.assertPendingRenewal(review.candidate(7))
 
@@ -1457,8 +1463,7 @@ class VerifyCodexTests(unittest.TestCase):
             self.pr["head"]["sha"] = MOVED.head
             raise TimeoutError
 
-        self.assertScan(1, mock_review("receipt", timeout))
-        self.assertWithdrawn()
+        self.check_withdrawal(1, mock_review("receipt", timeout))
         self.pr["head"]["sha"] = C.head
         new = self.switch_candidate()
         self.early_review()
@@ -1527,18 +1532,17 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertScan(1, patch.dict(self.timeline, potentialMergeCommit=dict(oid="f" * 40)), times=2)
         self.assertWithdrawnThenRenewed()
 
-    def test_require_complete_pr_timeline(self):
-        changes = [dict(headRefOid="f" * 40), dict(baseRefOid="f" * 40), dict(timelineItems=None),
+    @cases(change=(dict(headRefOid="f" * 40), dict(baseRefOid="f" * 40), dict(timelineItems=None),
                    dict(isDraft=True), dict(state="CLOSED"), dict(potentialMergeCommit=None),
-                   dict(potentialMergeCommit=dict(oid="f" * 40))]
-        for field in ("timelineItems", "lastForce"):
-            changes.extend({field: dict(nodes=nodes)} for nodes in (None, [None]))
-        changes.append(dict(timelineItems=dict(nodes=[dict(createdAt="bad")])))
-        for change in changes:
-            with self.subTest(change=change), patch.dict(self.timeline, change):
-                self.seed()
-                review.main()
-                self.assertPending()
+                   dict(potentialMergeCommit=dict(oid="f" * 40)),
+                   *({field: dict(nodes=nodes)} for field in ("timelineItems", "lastForce")
+                     for nodes in (None, [None])),
+                   dict(timelineItems=dict(nodes=[dict(createdAt="bad")]))))
+    def test_require_complete_pr_timeline(self, change):
+        with patch.dict(self.timeline, change):
+            self.seed()
+            review.main()
+            self.assertPending()
 
     def completed_after_renewal(self):
         marker = renewal()
@@ -1607,14 +1611,13 @@ class VerifyCodexTests(unittest.TestCase):
         routes = {PULLS: repeat(TimeoutError if issues else [first]),
                   OPEN_ISSUES: repeat([dict(number=7, pull_request=True)]),
                   DETAIL: chain([first], repeat(moved))}
-        self.assertScan(1, scripted_reads(routes))
-        self.assertWithdrawn()
+        self.check_withdrawal(1, scripted_reads(routes))
         self.assertPendingRenewal(self.switch_candidate())
 
-    def check_move(self, path, prior, binding, state, expected, *, missing=False, unavailable=False):
-        new = MOVED
-        merge = MISSING_MERGE if missing else dict(merge_commit_sha=new.merge)
-        moved = self.pr_at(new.head, **merge)
+    def check_move(self, path, expected, *, prior="success", binding=OTHER_MOVED, state="success",
+                   missing=False, unavailable=False):
+        merge = MISSING_MERGE if missing else dict(merge_commit_sha=MOVED.merge)
+        moved = self.pr_at(MOVED.head, **merge)
         listed = dict(self.pr, draft=path not in ("ready", "withdraw"))
         other = dict(listed, number=9)
         self.reset_history(None if prior == "timeout" else prior)
@@ -1633,30 +1636,30 @@ class VerifyCodexTests(unittest.TestCase):
         data = {PULLS: [other, listed] if path == "shared" else [listed],
                 "/pulls/9": other, DETAIL: moved,
                 OPEN_ISSUES: [dict(number=7, pull_request=dict(url="unused"))]}
-        tracking = self.track_heads({new.head: latest}, post_id=55)
+        tracking = self.track_heads({MOVED.head: latest}, post_id=55)
         with self.routes(data), scripted_reads(routes), tracking as posts:
             result = review.main()
         self.assertWithdrawn(expected=prior == "success")
-        self.assertEqual(posts[new.head], expected)
+        self.assertEqual(posts[MOVED.head], expected)
         self.assertEqual(result, int(path in ("ready", "issues", "withdraw") or prior == "timeout"))
 
     @cases(path=("ready", "draft", "shared", "issues", "withdraw"),
            state=("success", "failure"), binding=(OTHER_MOVED, MOVED))
     def test_move_retires_both_sources(self, path, state, binding):
         pending = review.shared_pending(MOVED.head) if binding == OTHER_MOVED else MOVED.status("pending")
-        self.check_move(path, "success", binding, state, [pending] if state == "success" else [])
+        self.check_move(path, [pending] if state == "success" else [], binding=binding, state=state)
 
     def test_listing_cannot_confirm_new_head(self):
-        self.check_move("withdraw", "success", OTHER_MOVED, "success", [], unavailable=True)
+        self.check_move("withdraw", [], unavailable=True)
 
     @cases(path=("draft", "shared", "issues"), prior=(None, "failure", "timeout"))
     def test_moved_draft_checks_new_head_without_old_success(self, path, prior):
-        self.check_move(path, prior, OTHER_MOVED, "success", [review.shared_pending(MOVED.head)])
+        self.check_move(path, [review.shared_pending(MOVED.head)], prior=prior)
 
     @cases(path=("ready", "draft", "issues", "withdraw"))
     def test_moved_head_missing_candidate_preserves_renewal(self, path):
-        self.check_move(path, "success", MOVED, "pending", [], missing=True)
-        self.check_move(path, "success", MOVED, "success", [MOVED.status("pending")], missing=True)
+        self.check_move(path, [], binding=MOVED, state="pending", missing=True)
+        self.check_move(path, [MOVED.status("pending")], binding=MOVED, missing=True)
 
     @cases(reset=True, prior=(None, "failure", "timeout"), state=("success", "failure"), draft=(False, True))
     def test_follow_moves_past_status_errors(self, prior, state, draft):
@@ -1720,26 +1723,20 @@ class VerifyCodexTests(unittest.TestCase):
 
     def transient_head(self, path, original):
         records = {}
-        details = [self.pr]
         if path in ("history", "roundtrip"):
-            if path == "roundtrip":
-                details = [self.alternate] + details * 4
             old = review.Candidate(7, C.base, "9" * 40, C.merge)
             self.past["commits"] = history_page([dict(commit=dict(oid=old.head))])
             records[old.head] = [saved(candidate=old)]
-        elif path == "unknown":
-            details = [dict(self.pr, **MISSING_MERGE)]
-        elif path == "withdraw":
-            details *= 2
-        elif path == "confirm":
-            details.clear()
+        details = {"roundtrip": [self.alternate] + [self.pr] * 4,
+                   "unknown": [dict(self.pr, **MISSING_MERGE)],
+                   "withdraw": [self.pr] * 2, "confirm": []}.get(path, [self.pr])
         with self.detail_reads(*details, then=original), self.track_heads(records, post_id=44):
             if path == "confirm":
                 review.withdraw(original, review.listed_candidate(original), switched=True, rechecked=C)
-            else:
-                self.assertScan(1)
-                if records:
-                    self.assertEqual(review.read(status_path(old.head))[0]["state"], "pending")
+                return
+            self.assertScan(1)
+            if records:
+                self.assertEqual(review.read(status_path(old.head))[0]["state"], "pending")
 
     @cases(path=("history", "roundtrip", "initial", "withdraw", "confirm", "unknown"),
            prior=(None, "success", "pending", "failure", "other"))
@@ -1764,8 +1761,7 @@ class VerifyCodexTests(unittest.TestCase):
     @cases(turn=range(1, 5), prior=("success", "pending"))
     def test_return_keeps_candidate_switch(self, turn, prior):
         self.reset_history(prior, renew=prior == "pending", created_at=NOON)
-        self.assertScan(1, self.stale_listing(), read_once(DETAIL, turn, self.alternate))
-        self.assertWithdrawn()
+        self.check_withdrawal(1, self.stale_listing(), read_once(DETAIL, turn, self.alternate))
         self.early_review()
         self.assertPendingRenewal()
 
@@ -1795,12 +1791,8 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertNoWrites()
 
     def test_complete_security_review_requires_full_commit(self):
-        for sha in ("", C.head[:7], None, "z" * 40):
-            bad = dict(CLEAN, commit_sha=sha)
-            self.assertSecurityPending(bad)
-        del bad["commit_sha"]
-        self.assertSecurityPending(bad)
-        self.assertSecurityPending(dict(bad, commit_sha=C.base))
+        for sha in ("", C.head[:7], None, "z" * 40, OMITTED, C.base):
+            self.assertSecurityPending(self.security_with("commit_sha", sha))
 
     def test_single_new_receipt_restores_withdrawn_candidate(self):
         self.seed()

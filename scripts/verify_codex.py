@@ -542,14 +542,21 @@ def suspended(n, head, base, last):
 
 
 def revocation_view(pr):
-    # 详情缺失时复查列表，只撤同 PR 同提交的成功。
-    n, head = pr["number"], pr["head"]["sha"]
+    n, head, base = pr["number"], pr["head"]["sha"], pr["base"]["sha"]
     try:
         return read(f"/pulls/{n}"), False
     except Exception:
-        current = next(p for p in pages("/pulls?state=open&base=main")
-                       if p["number"] == n and p["head"]["sha"] == head)
-        require(current["base"]["sha"] == pr["base"]["sha"], "补查基线已变")
+        current = next(p for p in pages("/pulls?state=open&base=main") if p["number"] == n)
+        require(current["base"]["sha"] == base, "补查基线已变")
+        if current["head"]["sha"] != head:
+            # 列表只用于撤销本 PR 旧成功，不能确认新候选。
+            require(eligible(pr) and eligible(current, allow_draft=True), "补查归属不明")
+            key = Candidate(n, base, head, "")
+            last = latest(key)
+            old = previous_candidate(head, base, last, ("success",))
+            if old and old.number == n:
+                revoke(key, current, last, shared_pending(head))
+            raise UnclearBinding("补查源已变")
         return current, True
 
 
@@ -961,7 +968,7 @@ def retire_previous(pr, outer):
         return queue
 
     urgent = resume(urgent, True)
-    unknown = resume(unknown, False)
+    unknown = resume([h for h in resume(unknown, False) if h not in clues], False)
     queue = list(dict.fromkeys(urgent + unknown))
     if blocked and queue:
         groups = (len(queue) + width - 1) // width
@@ -1022,6 +1029,9 @@ def retire_previous(pr, outer):
         change.intermediate = intermediate
         raise change
     require(not incomplete, "旧状态不完整")
+    # 末项也可能耗尽复核余量，下一轮优先核验当前候选。
+    if group and not checkpoint and not blocked and remaining < 110 + 10 * pages_cost:
+        checkpoint = checked(group)
     if checkpoint:
         require(not blocked, "保留旧阻断")
         key = Candidate(n, base, source, "")
