@@ -186,7 +186,17 @@ def run(store, env, uncertain, interrupted):
 
             verify_directory(staging)
             scope.rename_exclusive(parent, staging, parent, directory.name)
-            verify_directory(directory.name)
+            try:
+                verify_directory(directory.name)
+            except BaseException:
+                # Quarantine our directory only. Restore a replacement caught during rename.
+                owned = os.fstat(destination)
+                if os.path.samestat(os.lstat(directory.name, dir_fd=parent), owned):
+                    held = ".duankou-" + secrets.token_hex(16)
+                    scope.rename_exclusive(parent, directory.name, parent, held)
+                    if not os.path.samestat(os.lstat(held, dir_fd=parent), owned):
+                        scope.rename_exclusive(parent, held, parent, directory.name)
+                raise
         return
 
     require(op == "release-upload" and env["ARTIFACT_DAYS"] == "30", "正式制品操作或保留期不符")

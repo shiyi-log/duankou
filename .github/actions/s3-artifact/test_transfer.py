@@ -609,6 +609,15 @@ class Transfer(Workflow):
         self.objects[key] = (data, dict(Metadata=metadata))
         return key
 
+    def test_empty_zip_aborts_batch(self):
+        self.put_zip()
+        self.put_zip("first", label="bin-a")
+        self.put_zip(label="bin-b")
+        for options in ({}, MERGE_BINS):
+            with self.subTest(options=options), patch("builtins.print") as log:
+                self.assertNoDownload(ValueError, "Empty", empty=True, **options)
+                log.assert_not_called()
+
     def test_existing_file_as_parent(self):
         self.dest.mkdir()
         path = self.dest / "a"
@@ -750,6 +759,10 @@ class Transfer(Workflow):
     def test_many_folders_with_low_descriptor_limit(self):
         import resource
 
+        deep = "d/" * 64
+        self.dest /= deep
+        (self.source / deep).mkdir(parents=True)
+        self.source_file(name=deep + "item")
         names = [f"folder{i}/item" for i in range(100)] + ["nested/" * 60 + "last"]
         self.put_zip(*names)
         link = os.link
@@ -766,6 +779,8 @@ class Transfer(Workflow):
                 self.receive()
             self.assertFalse(list(self.dest.iterdir()))
             self.retry_files(*names)
+            self.send(ARTIFACT_PATH=str(self.source / deep), ARTIFACT_NAME="deep")
+            self.assertReceipt(self.prefix + "1/deep.zip")
         finally:
             resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 

@@ -437,6 +437,43 @@ class Recovery(Workflow):
             self.execute("download")
         self.assertFalse(list(self.dest.iterdir()))
 
+    def test_handoff_rollback(self):
+        self.upload()
+        move = transfer.scope.rename_exclusive
+        real_open = os.open
+
+        def replace():
+            self.dest.rename(self.folder / "old")
+            self.dest.mkdir()
+            (self.dest / "keep").write_bytes(b"new")
+
+        def fail(name, flags, *args, **kw):
+            if self.dest.exists() and name in assets():
+                if race == "read":
+                    replace()
+                raise OSError("read")
+            return real_open(name, flags, *args, **kw)
+
+        def rename(src, a, dst, b):
+            if a == self.dest.name and race == "move":
+                replace()
+            move(src, a, dst, b)
+
+        for race in ("read", "move", None):
+            self.dest = self.folder / str(race)
+            self.env["ARTIFACT_PATH"] = str(self.dest)
+            with patch.object(os, "open", fail), patch.object(transfer.scope, "rename_exclusive", rename), \
+                    self.assertRaisesRegex(OSError, "read"):
+                self.execute("download")
+            if race:
+                self.assertEqual((self.dest / "keep").read_bytes(), b"new")
+                (self.folder / "old").rename(self.folder / ("old-" + race))
+            else:
+                self.assertFalse(self.dest.exists())
+                self.execute("download")
+                self.assertEqual({p.name: p.read_bytes() for p in self.dest.iterdir()}, assets())
+        self.assertOnePut()
+
     def test_all_source_metadata_must_match(self):
         self.upload()
         data, meta = self.store.objects[KEY]

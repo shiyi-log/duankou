@@ -250,7 +250,10 @@ def select(objects, prefix, attempt, name, pattern, exact):
 
 def stage_archive(archive, root, staging, source, staged, cleanup):
     with zipfile.ZipFile(archive) as z:
-        for entry in z.infolist():
+        entries = z.infolist()
+        if not entries:
+            raise ValueError("Empty artifact archive")
+        for entry in entries:
             if entry.is_dir() or (entry.external_attr >> 16) & 0o170000 == 0o120000:
                 raise ValueError("Unexpected archive entry type")
             parts = member_parts(entry.filename)

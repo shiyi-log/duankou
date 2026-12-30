@@ -43,14 +43,24 @@ def local_path(name):
 
 
 def directory_fd(stack, path, parent=None, *, create=False):
-    # O_NOFOLLOW protects the last component only.
-    for part in path.parts:
-        if create:
-            with suppress(FileExistsError):
-                os.mkdir(part, dir_fd=parent)
-        parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-        stack.callback(os.close, parent)
-    return parent
+    # The initial parent belongs to the caller. Keep only the current hop.
+    owned = None
+    try:
+        for part in path.parts:
+            if create:
+                with suppress(FileExistsError):
+                    os.mkdir(part, dir_fd=parent)
+            parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            previous, owned = owned, parent
+            if previous is not None:
+                os.close(previous)
+        if owned is not None:
+            stack.callback(os.close, owned)
+        return parent
+    except BaseException:
+        if owned is not None:
+            os.close(owned)
+        raise
 
 
 def rename_exclusive(src_fd, src_name, dst_fd, dst_name):
