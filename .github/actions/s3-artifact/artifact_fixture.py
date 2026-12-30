@@ -32,6 +32,8 @@ class Inventory:
             yield dict(IsTruncated=False, KeyCount=0)
         for i, key in enumerate(keys):
             page = dict(Contents=[dict(Key=key)], IsTruncated=i + 1 < len(keys), KeyCount=1)
+            if i:
+                page["ContinuationToken"] = str(i)
             if page["IsTruncated"]:
                 page["NextContinuationToken"] = str(i + 1)
             yield page

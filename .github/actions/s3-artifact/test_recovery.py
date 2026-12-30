@@ -348,7 +348,8 @@ class Recovery(Workflow):
     def test_partial_listing_does_not_mean_absence(self):
         page = dict(IsTruncated=True, KeyCount=0, NextContinuationToken="same")
         end = dict(IsTruncated=False, KeyCount=0)
-        for pages in ([], [page], [page, page], [dict(end, KeyCount=1)], [dict(end, KeyCount=False)],
+        for pages in ([], [page], [page, dict(page, ContinuationToken="same")], [dict(end, KeyCount=1)], [dict(end, KeyCount=False)],
+                      [page, end], [dict(end, StartAfter=KEY)], [page, dict(end, ContinuationToken="other")],
                       [dict(end, NextContinuationToken="x")], [dict(end, Prefix="other/")],
                       [dict(end, CommonPrefixes=[{}])], [dict(page, NextContinuationToken=1), end],
                       [dict(end, KeyCount=2, Contents=[dict(Key=KEY)] * 2)]):
@@ -360,7 +361,7 @@ class Recovery(Workflow):
         self.upload()
         for key in (KEY.removeprefix("duankou/"), KEY.replace("duankou/", "other/")):
             pages = [dict(IsTruncated=True, KeyCount=1, Contents=[dict(Key=KEY)], NextContinuationToken="next"),
-                     dict(IsTruncated=False, KeyCount=1, Contents=[dict(Key=key)])]
+                     dict(IsTruncated=False, KeyCount=1, ContinuationToken="next", Contents=[dict(Key=key)])]
             with self.subTest(key=key), patch.object(self.store, "paginate", return_value=pages):
                 with self.assertRaisesRegex(RuntimeError, "范围"):
                     self.execute("download", GITHUB_RUN_ATTEMPT="2")

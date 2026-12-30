@@ -153,10 +153,12 @@ class Transfer(Workflow):
 
     def test_listing_must_finish_in_scope_before_download(self):
         first = dict(Contents=[dict(Key=APP)], IsTruncated=True, KeyCount=1, NextContinuationToken="next")
-        endings = [[], [first], [dict(IsTruncated=False, KeyCount=1)]]
+        endings = [[], [dict(first)], [dict(IsTruncated=False, KeyCount=1)]]
         for other in (LEGACY, FOREIGN, OTHER_RUN):
             endings.append([dict(Contents=[dict(Key=other)], IsTruncated=False, KeyCount=1)])
         for ending in endings:
+            if ending:
+                ending[0]["ContinuationToken"] = "next"
             with self.subTest(ending=ending), patch.object(self.store, "paginate", return_value=[first] + ending):
                 with self.assertRaises(RuntimeError):
                     self.execute("download")

@@ -35,13 +35,14 @@ def keys(store, bucket, prefix):
     if bucket != BUCKET or not re.fullmatch(re.escape(PREFIX) + f"(?:{NUMBER}/)?", prefix):
         raise ValueError("Invalid artifact inventory scope")
     complete = False
-    tokens, seen = set(), set()
+    token, tokens, seen = None, set(), set()
     for page in store.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
         items = page.get("Contents", [])
         if (complete or type(page.get("IsTruncated")) is not bool or not isinstance(items, list)
                 or type(page.get("KeyCount")) is not int or page["KeyCount"] != len(items)
                 or page.get("Name", bucket) != bucket or page.get("Prefix", prefix) != prefix
-                or page.get("CommonPrefixes") or page.get("Delimiter")
+                or page.get("CommonPrefixes") or page.get("Delimiter") or "StartAfter" in page
+                or page.get("ContinuationToken") != token
                 or ("NextContinuationToken" in page) != page["IsTruncated"]):
             raise RuntimeError("对象列表不完整")
         complete = not page["IsTruncated"]
