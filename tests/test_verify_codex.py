@@ -778,7 +778,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.data[status_path(MOVED.head)] = []
         with patch.object(review, "retire_previous", wraps=review.retire_previous) as history:
             self.assertScan(0)
-            history.assert_called_once_with(self.pr)
+            history.assert_called_once_with(self.pr, 1)
         self.assertOnlyStatus("success")
 
     def test_retire_only_own_prior_head(self):
@@ -945,9 +945,10 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertFalse(self.writes)
 
     def test_nested_rotation_and_costly_tips(self):
-        cases = [(64, 5, 4, True), (32, 500, 448, True), (32, 500, 300, False),
-                 (1, 1186, 45, False), (1, 2601, 180, False), (1, 4401, 145, False)]
-        for total, count, rounds, blocked in cases:
+        cases = [(64, 5, 4, True, 1), (64, 5, 8, True, 2), (32, 500, 448, True, 1),
+                 (32, 500, 300, False, 1), (1, 1186, 45, False, 1),
+                 (1, 2601, 180, False, 1), (1, 4401, 145, False, 1)]
+        for total, count, rounds, blocked, peers in cases:
             tips = [f"{i:040x}" for i in range(total)]
             status = dict(contexts=[dict(context=review.CONTEXT, state="PENDING")])
             nodes = [dict(id=h, beforeCommit=dict(oid=h, status=status)) for h in tips]
@@ -987,8 +988,10 @@ class VerifyCodexTests(unittest.TestCase):
                 dispatch = review.call
                 # 后续四个 PR 各留 16 次请求。
                 budget = 176 if count in (1186, 2601) else 240
-                with mock_calls(api), patch.object(review, "REQUESTS", budget):
-                    for run in range(1, rounds+1):
+                pulls = [self.pr, self.pr_at(MOVED.head, number=8)][:peers]
+                with mock_calls(api), patch.object(review, "REQUESTS", budget), patch.dict(self.data, {PULLS: pulls}):
+                    # 仅首位有足够额度，按实际排首位的序号核验。
+                    for run in range(1, rounds+1, peers):
                         with patch.dict(os.environ, GITHUB_RUN_NUMBER=str(run)):
                             if not review.main() and not blocked:
                                 break

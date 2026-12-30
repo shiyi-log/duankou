@@ -807,7 +807,7 @@ def ancestors(base, tip, first=None):
     raise ValueError("祖先超限")
 
 
-def retire_previous(pr):
+def retire_previous(pr, outer):
     n, base, source = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
     require(re.fullmatch("[0-9a-f]{40}", source), "无效提交")
     observed = unconfirmed = change = None
@@ -847,7 +847,7 @@ def retire_previous(pr):
         incomplete, markers = True, []
     blocked = markers and markers[0]["state"] == "failure"
     # 完成所有强推批次前只能写待定。完成后轮查历史，处理延迟回写。
-    completed, span = [], 1
+    completed, span = [], outer
     # 按实际比较量截断，已核验前缀通过事件序列和有序目标摘要恢复。
     while tips and not blocked:
         part = tips[:32]
@@ -859,8 +859,8 @@ def retire_previous(pr):
     first_pages = {}
     final_batch = bool(tips and completed)
     if blocked:
-        span = max(1, (len(tips)+31)//32)
-        tips = rotate(tips)
+        span *= max(1, (len(tips)+31)//32)
+        tips = rotate(tips, span=outer)
         # 失败不能写进度。先测量本组成本，过大的组按单个目标轮转。
         cost = 0
         for tip in tips:
@@ -878,8 +878,8 @@ def retire_previous(pr):
             span *= len(tips)
             tips = [tip]
     elif not tips and completed:
-        span = len(completed)
-        tips = completed[offset(span)]
+        span *= len(completed)
+        tips = completed[offset(len(completed), outer)]
     scanned = []
     volume = 0
     for tip in tips[:32]:
@@ -1034,13 +1034,13 @@ def hold_back(requests, seconds):
         deadline += seconds
 
 
-def review_pull(pr, pulls):
+def review_pull(pr, pulls, outer):
     failed = False
     n = pr["number"]
     try:
         # 外部 PR 仅核对当前源。
         with hold_back(14, 25):
-            prior, uncertain = retire_previous(pr) if actor(pr["user"], OWNER, "shiyi-log", "User") else (None, None)
+            prior, uncertain = retire_previous(pr, outer) if actor(pr["user"], OWNER, "shiyi-log", "User") else (None, None)
     except Exception as error:
         failed = True
         print(f"PR #{n} 无法确认旧提交 ({type(error).__name__})", file=sys.stderr)
@@ -1119,12 +1119,12 @@ def main():
     for ready in (True, False):
         group = [p for p in pulls if bool(eligible(p)) == ready]
         i = offset(len(group))
-        queue.extend(group[i:] + group[:i])
-    for index, pr in enumerate(queue):
+        queue.extend((p, len(group)) for p in group[i:] + group[:i])
+    for index, (pr, outer) in enumerate(queue):
         # 保留本轮后续 PR 处理当前源的机会，超限时仍保留部分额度给首个 PR。
         later = min(4, len(queue) - index - 1)
         with hold_back(16 * later, 14 * later):
-            failed |= review_pull(pr, pulls)
+            failed |= review_pull(pr, pulls, outer)
     return int(failed)
 
 
