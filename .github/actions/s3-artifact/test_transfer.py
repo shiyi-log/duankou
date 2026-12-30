@@ -367,6 +367,39 @@ class Transfer(Workflow):
                 self.assertEqual(read.call_count, attempts)
                 self.assertFalse(self.outputs.exists())
 
+    def test_wrapped_upload_errors_only_recover_uncertain_writes(self):
+        class Wrapped(Exception):
+            pass
+
+        self.source_file()
+        self.env["ARTIFACT_OP"] = "upload"
+        client = Mock(exceptions=SimpleNamespace(ClientError=ClientError, NoSuchKey=FileNotFoundError))
+
+        def disconnect(*args, **kwargs):
+            self.store.upload_file(*args, **kwargs)
+            error = ClientError(status, code)
+            error.operation_name = op
+            raise Wrapped from error
+
+        client.upload_file.side_effect = disconnect
+        client.get_object.side_effect = self.store.get_object
+        for op, status, code in (("PutObject", 500, "InternalError"), ("CompleteMultipartUpload", 500, "InternalError"),
+                                 ("UploadPart", 500, "InternalError"), ("PutObject", 412, "PreconditionFailed"),
+                                 ("PutObject", 403, "AccessDenied")):
+            client.reset_mock()
+            with self.subTest(op=op, status=status):
+                store = transfer.storage(lambda _: client, Wrapped)
+                if status == 500 and op != "UploadPart":
+                    transfer.upload(store, BUCKET, self.prefix, self.folder)
+                    self.assertReceipt(APP)
+                    self.outputs.unlink()
+                    client.get_object.assert_called_once_with(Bucket=BUCKET, Key=APP)
+                else:
+                    with self.assertRaises(Wrapped):
+                        transfer.upload(store, BUCKET, self.prefix, self.folder)
+                    client.get_object.assert_not_called()
+                client.upload_file.assert_called_once()
+
     def test_upload_response_interrupted_after_write(self):
         class ResponseStreamingError(Exception):
             pass
@@ -431,6 +464,7 @@ class Transfer(Workflow):
                                  ConnectTimeoutError=ConnectTimeoutError, EndpointConnectionError=ConnectionError,
                                  ResponseStreamingError=ConnectionError, IncompleteReadError=IncompleteReadError)
         sdk = {"boto3": Mock(), "botocore.config": Mock(), "botocore.exceptions": errors}
+        sdk["boto3.exceptions"] = SimpleNamespace(S3UploadFailedError=RuntimeError)
         sdk["boto3"].client.return_value = client
         self.env.update(ARTIFACT_LIB="offline", ARTIFACT_OP="upload",
                         AWS_ACCESS_KEY_ID="mock", AWS_SECRET_ACCESS_KEY="mock", AWS_SESSION_TOKEN="mock")
@@ -688,6 +722,31 @@ class Transfer(Workflow):
             self.retry_files(*names)
         finally:
             resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+    def test_batch_rechecks_earlier_outputs(self):
+        self.put_zip(*NESTED)
+        link = os.link
+        for replace in (True, False):
+            self.fresh_destination(str(replace))
+            first, second = (self.dest / name for name in NESTED)
+
+            def interfere(pending, name, **options):
+                link(pending, name, **options)
+                if name == second.name:
+                    if replace:
+                        self.source_file(b"other").replace(first)
+                    else:
+                        first.write_bytes(b"x" * len(NESTED[0]))
+
+            with self.subTest(replace=replace):
+                with patch.object(os, "link", interfere), self.assertRaises(ValueError):
+                    self.receive()
+                self.assertFalse(second.exists())
+                if replace:
+                    self.assertEqual(first.read_bytes(), b"other")
+                else:
+                    self.assertFalse(list(self.dest.iterdir()))
+                    self.retry_files(*NESTED)
 
     def test_merge_second_failure_allows_clean_retry(self):
         self.put_zip("first", label="bin-a")

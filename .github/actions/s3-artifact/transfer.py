@@ -245,8 +245,15 @@ def stage_archive(archive, root, staging, source, staged, cleanup):
             with z.open(entry) as src, scope.new_file(source, pending) as dst:
                 identity = os.fstat(dst.fileno())
                 cleanup.callback(undo_output, source, pending, identity)
-                shutil.copyfileobj(src, dst)
-            staged[target] = pending, identity
+                checksum = hashlib.sha256()
+
+                def write(chunk):
+                    checksum.update(chunk)
+                    if dst.write(chunk) != len(chunk):
+                        raise OSError("Short staging write")
+
+                shutil.copyfileobj(src, SimpleNamespace(write=write))
+            staged[target] = pending, identity, entry.file_size, checksum.digest()
 
 
 def undo_output(parent, name, identity, directory=False, *, quarantine=None):
@@ -327,7 +334,7 @@ def commit_download(dest, root, source, staged):
             os.close(fd)
 
     with ExitStack() as rollback:
-        for target, (pending, identity) in staged.items():
+        for target, (pending, identity, _, _) in staged.items():
             relative = target.relative_to(dest)
             with ExitStack() as handles:
                 fd = open_parent(relative, create=True)
@@ -353,6 +360,28 @@ def commit_download(dest, root, source, staged):
                     undo_output(fd, target.name, linked, quarantine=source)
                     raise
                 rollback.callback(undo, relative, identity)
+        # Later links may race changes to earlier outputs, including same-size
+        # writes through either hard link. Keep rollback armed through verification.
+        verified = {}
+        for target, (pending, identity, size, expected) in staged.items():
+            fd = os.open(pending, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=source)
+            try:
+                before = os.fstat(fd)
+                if not os.path.samestat(before, identity) or before.st_size != size:
+                    raise ValueError("Changed staged file")
+                checksum = hashlib.sha256()
+                while chunk := os.read(fd, min(size + 1, 1024 * 1024)):
+                    checksum.update(chunk)
+                    size -= len(chunk)
+                if size or checksum.digest() != expected:
+                    raise ValueError("Changed output contents")
+                verified[target] = before
+            finally:
+                os.close(fd)
+        for target, before in verified.items():
+            current = scope.local_path(target).lstat()
+            if not os.path.samestat(before, current) or current.st_ctime_ns != before.st_ctime_ns:
+                raise ValueError("Changed output path")
         rollback.pop_all()
 
 
@@ -431,14 +460,17 @@ def main():
         return s3
 
     uncertain = (ConnectionClosedError, ReadTimeoutError, TimeoutError, ConnectionError)
+    wrapped = ()
     if env["ARTIFACT_OP"] == "upload":
+        from boto3.exceptions import S3UploadFailedError
         from botocore.exceptions import ConnectTimeoutError, EndpointConnectionError
+        wrapped = S3UploadFailedError
         uncertain += (ConnectTimeoutError, EndpointConnectionError)
     # StreamingBody also reports early EOF.
-    run(storage(client), uncertain, uncertain + (ResponseStreamingError, IncompleteReadError))
+    run(storage(client, wrapped), uncertain, uncertain + (ResponseStreamingError, IncompleteReadError))
 
 
-def storage(client):
+def storage(client, wrapped=()):
     if env["ARTIFACT_OP"] == "upload":
         # No SDK retries for writes. confirm_upload bounds all GET attempts.
         store = client(1)
@@ -450,7 +482,20 @@ def storage(client):
             except store.exceptions.NoSuchKey as missing:
                 raise FileNotFoundError(request["Key"]) from missing
 
-        return SimpleNamespace(upload_file=store.upload_file, get_object=get_object)
+        def upload_file(*args, **kwargs):
+            try:
+                return store.upload_file(*args, **kwargs)
+            except wrapped as failure:
+                # boto3 wraps service errors. Never infer recovery from message text.
+                error = failure.__cause__ or failure.__context__
+                if (isinstance(error, store.exceptions.ClientError)
+                        and error.operation_name in ("PutObject", "CompleteMultipartUpload")
+                        and error.response.get("Error", {}).get("Code") == "InternalError"
+                        and error.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 500):
+                    raise ConnectionError("Uncertain upload") from failure
+                raise
+
+        return SimpleNamespace(upload_file=upload_file, get_object=get_object)
     reader = client(5)
     if env["ARTIFACT_OP"] == "release-upload":
         writer = client(1)
