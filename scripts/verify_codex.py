@@ -602,7 +602,7 @@ def retire(pr, observed=None, *, replacement=None, confirmed=(), moves=0, views=
                    moves=moves + 1, views=views)
 
 
-def withdraw(pr, observed=None, *, rechecked=None, transient=None, **options):
+def withdraw(pr, observed=None, *, rechecked=None, transient=None, intermediate=(), **options):
     # 先处理首尾源，再逐 PR 撤销中间源。
     views = []
     try:
@@ -613,7 +613,7 @@ def withdraw(pr, observed=None, *, rechecked=None, transient=None, **options):
             n, base = pr["number"], pr["base"]["sha"]
             done = {pr["head"]["sha"], current["head"]["sha"]}
             failed = False
-            for c in (observed, rechecked, transient, *map(detail_key, views[:-1])):
+            for c in (observed, rechecked, transient, *intermediate, *map(detail_key, views[:-1])):
                 if not c or c.number != n or c.base != base or c.head in done:
                     continue
                 try:
@@ -792,7 +792,7 @@ def retire_previous(pr):
     require(re.fullmatch("[0-9a-f]{40}", source), "无效提交")
     observed = unconfirmed = change = None
     incomplete = False
-    heads, events = {}, []
+    heads, events, intermediate = {}, [], []
 
     def collect(rows):
         nonlocal incomplete
@@ -900,8 +900,10 @@ def retire_previous(pr):
             if current["head"]["sha"] != source:
                 if not change:
                     change = CandidateChanged("撤销期间源提交已变", confirmed_candidate(current))
-                    change.detail = detail_key(current)
-                if current["head"]["sha"] == head:
+                moved = detail_key(current)
+                if moved:
+                    intermediate.append(moved)
+                if moved and moved.head == head:
                     continue
             try:
                 revoke(key, current, last, shared_pending(head))
@@ -916,6 +918,7 @@ def retire_previous(pr):
                     incomplete = True
                 unconfirmed = unconfirmed or current
     if change:
+        change.intermediate = intermediate
         raise change
     require(not incomplete, "旧状态不完整")
     if checkpoint:
@@ -992,7 +995,7 @@ def main():
             try:
                 progress = error.candidate if isinstance(error, HistoryPending) else None
                 withdraw(pr, progress, shared=progress is None, rechecked=getattr(error, "observed", None),
-                         transient=getattr(error, "detail", None))
+                         transient=getattr(error, "detail", None), intermediate=getattr(error, "intermediate", ()))
             except Exception:
                 print(f"PR #{n} 请人工复核现有状态", file=sys.stderr)
             continue

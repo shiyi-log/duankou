@@ -877,6 +877,25 @@ class VerifyCodexTests(unittest.TestCase):
             self.assertEqual(self.writes[-1], C.status("success"))
             self.assertGreater(review.remaining, 0)
 
+    def test_repeated_history_moves_retire_every_transient_source(self):
+        first, other = "9" * 40, "8" * 40
+        self.seed()
+        self.past["commits"] = dict(nodes=[dict(commit=dict(oid=h)) for h in (first, MOVED.head)],
+                                    pageInfo=dict(hasNextPage=False))
+        views = iter([self.pr_at(other), self.pr_at(MOVED.head, merge_commit_sha=MOVED.merge)])
+
+        def moving(route, payload=None):
+            if route == f"repos/{review.ORG}" + DETAIL:
+                return next(views, self.pr)
+            return self.github(route, payload)
+
+        records = {first: [saved()], MOVED.head: [saved(candidate=MOVED)], other: [saved()]}
+        with mock_calls(moving), self.track_heads(records) as posts:
+            self.assertScan(1)
+        self.assertWithdrawn()
+        for head in records:
+            self.assertEqual(posts[head], [review.shared_pending(head)])
+
     def test_source_moves_on_second_history_page(self):
         old = "9" * 40
         self.seed()
