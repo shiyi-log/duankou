@@ -58,7 +58,7 @@ class Workflow(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.folder = Path(directory.name)
+        self.folder = Path(directory.name).resolve()
         self.source = self.folder / "build"
         self.source.mkdir()
         self.dest = self.folder / "output"

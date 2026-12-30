@@ -1,4 +1,4 @@
-"""Storage boundary shared by normal transfers and verified release handoffs."""
+"""Shared S3 scope."""
 
 import re
 
@@ -19,7 +19,7 @@ def check_name(name, error=ValueError):
 
 
 def run_prefix(env):
-    """Reject an unintended destination or source before any storage request."""
+    """Validate scope before requests."""
     if (env.get("ARTIFACT_BUCKET") != BUCKET or env.get("ARTIFACT_REGION") != REGION
             or env.get("GITHUB_REPOSITORY") != SOURCE or env.get("GITHUB_REPOSITORY_ID") != str(IDS[SOURCE])
             or env.get("GITHUB_REF") != "refs/heads/main"
@@ -31,7 +31,7 @@ def run_prefix(env):
 
 
 def original_attempt(key, prefix, current):
-    """Only an exact producer key from this run can be used on a retry."""
+    """Pin retries to the producer."""
     match = key.startswith(prefix) and KEY.fullmatch(key)
     if not match or int(match[1]) > int(current):
         raise ValueError("Unexpected artifact key or attempt")

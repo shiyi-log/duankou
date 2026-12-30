@@ -39,12 +39,25 @@ def member_parts(name):
     return parts
 
 
+def local_path(name):
+    path = Path(name).absolute()
+    if ".." in path.parts:
+        raise ValueError("Parent path")
+    for item in (*reversed(path.parents), path):
+        try:
+            if stat.S_ISLNK(item.lstat().st_mode):
+                raise ValueError("Symlink in artifact path")
+        except FileNotFoundError:
+            break
+    return path
+
+
 def files(paths):
     selected, roots = set(), []
     for line in paths.splitlines():
         if not line.strip():
             continue
-        path = Path(os.path.abspath(line.strip()))
+        path = local_path(line.strip())
         if glob.has_magic(str(path.parent)):
             raise ValueError("Only filename globs are supported")
         wildcard = glob.has_magic(path.name)
@@ -210,10 +223,8 @@ def download(s3, bucket, prefix, tmp):
         raise ValueError("An artifact name, key or explicit pattern is required")
     if exact:
         scope.original_attempt(exact, prefix, env["GITHUB_RUN_ATTEMPT"])
+    dest = local_path(env["ARTIFACT_PATH"])
     objects = select(scope.keys(s3, bucket, prefix), prefix, int(env["GITHUB_RUN_ATTEMPT"]), name, pattern, exact)
-    dest = Path(env["ARTIFACT_PATH"])
-    if dest.is_symlink():
-        raise ValueError("Refusing symlink destination")
     flat = bool(name or exact or env["ARTIFACT_MERGE"].lower() == "true")
     dest = dest.resolve()
     staged = {}

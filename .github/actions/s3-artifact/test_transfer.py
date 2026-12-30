@@ -1,4 +1,4 @@
-"""Offline checks. Run python -m unittest discover -s .github/actions/s3-artifact."""
+"""Offline artifact tests."""
 from contextlib import contextmanager
 from io import BytesIO
 import os
@@ -130,8 +130,7 @@ class Transfer(Workflow):
                 self.execute("download", ARTIFACT_NAME="", ARTIFACT_ID=bad)
         self.assertFalse(self.dest.exists())
 
-    def test_check_new_rejects_existing_bundle_even_on_same_run(self):
-        # Each key is its own page. Unrelated repositories and names must not block.
+    def test_check_new_rejects_same_run(self):
         self.objects.update(dict.fromkeys([LEGACY, FOREIGN, OTHER_ID, self.prefix + "1/other.zip"]))
         self.execute("check-new", attempt="2")
         self.assertEqual(self.store.listed, [PREFIX])
@@ -180,7 +179,7 @@ class Transfer(Workflow):
             self.execute("download", **options)
         self.assertFalse(self.dest.exists())
 
-    def test_failed_upload_has_no_receipt_or_downloadable_bundle(self):
+    def test_failed_upload_has_no_receipt(self):
         self.upload_timeout("before")
         self.assertFalse(self.objects)
         self.assertNoDownload(FileNotFoundError)
@@ -194,7 +193,7 @@ class Transfer(Workflow):
     def partial_download(self, key, error=TimeoutError):
         return patch.multiple(self.store, partial_key=key, interrupt=error is TimeoutError)
 
-    def test_publish_retry_after_download_failure_reuses_original_upload(self):
+    def test_publish_retry_reuses_upload(self):
         source = self.source_file(name="manifest.json")
         self.execute("upload", ARTIFACT_DAYS="30", ARTIFACT_LEVEL="6", ARTIFACT_NAME=NAME)
         self.assertEqual(self.objects[KEY][1]["Tagging"], "retention=30")
@@ -208,11 +207,11 @@ class Transfer(Workflow):
         self.assertEqual(list(self.objects), [KEY])
         self.assertEqual(self.store.listed, [self.prefix, self.prefix])
 
-    def test_publish_cannot_use_another_run_or_future_attempt(self):
+    def test_reject_other_run_or_future_attempt(self):
         self.objects.update(dict.fromkeys([OTHER_RUN, self.prefix + "3/app.zip"]))
         self.assertNoDownload(FileNotFoundError, attempt="2")
 
-    def test_corrupt_latest_attempt_never_falls_back_to_previous_bytes(self):
+    def test_no_fallback_on_corruption(self):
         self.source_file(b"old")
         self.execute("upload")
         self.objects[RETRY_APP] = (b"corrupt", self.objects[APP][1])
@@ -274,7 +273,7 @@ class Transfer(Workflow):
             self.receive()
         self.assertEqual(list(self.dest.iterdir()), [])
 
-    def test_conflicting_archive_paths_leave_no_files_or_directories(self):
+    def test_conflicting_archive_paths_leave_no_output(self):
         for names in (("a", "a/b"), ("a/b", "a")):
             with self.subTest(names=names):
                 self.fresh_destination("parent-first" if names[0] == "a" else "child-first")
@@ -396,9 +395,19 @@ class Transfer(Workflow):
             with self.assertRaises(ValueError):
                 transfer.member_parts(name)
         if os.name != "nt":
-            (self.source / "link").symlink_to(self.folder, target_is_directory=True)
+            self.source_file()
+            link = self.folder / "link"
+            link.symlink_to(self.source, target_is_directory=True)
+            for path in (link, link / "*", link / "file", link / "sub" / "*", link / ".." / "build"):
+                with self.subTest(path=path), self.assertRaises(ValueError):
+                    self.send(ARTIFACT_PATH=str(path))
+            self.dest = link / "out"
             with self.assertRaises(ValueError):
-                self.send()
+                self.receive()
+            (self.source / "link").symlink_to(link, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                self.send(ARTIFACT_PATH=str(self.source))
+            self.assertFalse(self.objects)
 
     def test_both_writes_are_conditional(self):
         client = Mock()

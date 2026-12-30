@@ -1,4 +1,4 @@
-"""Exercise the release operations with byte-for-byte local objects. No SDK or network."""
+"""Offline artifact tests."""
 
 import hashlib
 import io
@@ -91,8 +91,7 @@ class Recovery(Workflow):
         self.env.update(ARTIFACT_ID=output["artifact-id"], EXPECTED_SHA256=output["artifact-sha256"],
                         ARTIFACT_PATH=str(self.dest))
 
-    def test_recover_lost_receipt_then_retry_publish_from_same_run(self):
-        # Existing objects from unrelated releases occupy the first two pages.
+    def test_lost_receipt_same_run_publish(self):
         self.store.objects.update({PREFIX + "121/1/other.zip": None, PREFIX + "122/1/other.zip": None})
         self.execute("check")
         self.store.put_error = TimeoutError()
@@ -105,7 +104,7 @@ class Recovery(Workflow):
         with self.assertRaisesRegex(RuntimeError, "冲突"):
             self.execute("check", GITHUB_RUN_ATTEMPT="2")
 
-    def test_missing_object_or_definite_failure_cannot_issue_receipt(self):
+    def test_no_receipt_on_definite_failure(self):
         for error in (TimeoutError(), ConnectionError(), FileExistsError(), PermissionError(),
                       ClientError(403, "AccessDenied"), ClientError(412, "PreconditionFailed")):
             with self.subTest(error=error), patch.object(self.store, "put_object", side_effect=error) as put:
@@ -127,7 +126,7 @@ class Recovery(Workflow):
             put.assert_called_once()
         self.assertFalse(self.outputs.exists())
 
-    def test_ambiguous_put_waits_only_for_a_complete_empty_listing(self):
+    def test_ambiguous_put_waits_for_empty_page(self):
         paginate = self.store.paginate
         self.store.put_error = ClientError(500, "InternalError")
 
@@ -142,7 +141,7 @@ class Recovery(Workflow):
         self.assertEqual(len(self.store.puts), 1)
         self.assertEqual(self.store.reads, [KEY])
 
-    def test_ambiguous_put_cannot_outwait_a_conflict_or_partial_page(self):
+    def test_ambiguous_put_rejects_partial_listing(self):
         for case in ("missing", "conflict", "partial"):
             self.store = Store()
             self.sleep.reset_mock()
@@ -194,11 +193,11 @@ class Recovery(Workflow):
                 self.assertTrue(all(body.closed for body in streams))
                 self.assertEqual(len(self.store.puts), 1)
 
-    def test_interrupted_stream_reopens_only_the_exact_object_and_closes_each_body(self):
+    def test_reopen_exact_stream_and_close_bodies(self):
         self.check_interrupted_stream(ConnectionResetError, self.upload)
 
     def test_sdk_incomplete_read_retries_only_get(self):
-        # botocore raises a distinct exception on EOF before Content-Length.
+        # Early EOF is distinct in botocore.
         class IncompleteReadError(Exception):
             pass
 
@@ -228,7 +227,7 @@ class Recovery(Workflow):
                 check(*args)
         check(503)
 
-    def test_validation_error_never_retries_or_emits_a_receipt(self):
+    def test_validation_failure_stops_retries(self):
         get = self.store.get_object
 
         def mismatch(**kw):
@@ -275,7 +274,7 @@ class Recovery(Workflow):
             self.assertEqual(read_attempt.call_count, min(5, failures + 1))
             self.assertEqual(len(self.store.puts), 1)
 
-    def test_failed_readback_never_completes_upload_or_rebuilds(self):
+    def test_failed_readback_never_rebuilds(self):
         self.store.put_error = TimeoutError()
         with patch.object(self.store, "get_object", side_effect=TimeoutError), self.assertRaises(TimeoutError):
             self.execute("upload")
@@ -285,11 +284,11 @@ class Recovery(Workflow):
                 self.execute(op, GITHUB_RUN_ATTEMPT="2")
         self.assertEqual(len(self.store.puts), 1)
 
-    def test_wrong_storage_or_repository_rejected_before_any_request(self):
+    def test_check_scope_before_requests(self):
         self.env.update(ARTIFACT_ID=KEY, EXPECTED_SHA256="f" * 64)
         self.check_scope("release-check", "release-upload", "release-download")
 
-    def test_wrong_context_or_missing_job_outputs_rejected_before_listing(self):
+    def test_check_outputs_before_listing(self):
         self.upload()
         changes = dict(GITHUB_EVENT_NAME="push", RELEASE_TAG="v1.3.2", REVISION="b" * 40,
                        GITHUB_SHA="b" * 40, ARTIFACT_NAME="other", EXPECTED_SHA256="f" * 63,
@@ -322,7 +321,7 @@ class Recovery(Workflow):
                     self.execute("download")
                 self.assertFalse(self.dest.exists())
 
-    def test_conflicts_across_attempt_run_or_revision_stop_before_write(self):
+    def test_reject_conflicts_before_writing(self):
         for conflict in (KEY, KEY.replace("/1/", "/2/"), KEY.replace("/123/", "/456/"),
                          KEY.replace(TAG, "v1.3.2"), KEY.replace(SHA, "b" * 40)):
             with self.subTest(key=conflict), patch.dict(self.store.objects, {conflict: None}):
@@ -364,7 +363,7 @@ class Recovery(Workflow):
                         self.execute(op)
                     self.assertFalse(self.store.puts)
 
-    def test_unexpected_prefix_on_later_page_stops_readback(self):
+    def test_reject_later_prefix_change(self):
         self.upload()
         for key in (KEY.removeprefix("duankou/"), KEY.replace("duankou/", "other/")):
             pages = [listing(PREFIX, KEY, more="next"), listing(PREFIX, key, ContinuationToken="next")]
@@ -374,7 +373,7 @@ class Recovery(Workflow):
         self.assertEqual(self.store.reads, [KEY])
         self.assertFalse(self.dest.exists())
 
-    def test_corruption_pinned_digest_and_destination_conflict(self):
+    def test_reject_digest_or_path_conflict(self):
         self.upload()
         data, meta = self.store.objects[KEY]
         self.store.objects[KEY] = data + b"changed", meta
@@ -392,7 +391,7 @@ class Recovery(Workflow):
         self.assertEqual(path.read_bytes(), b"keep")
         self.assertEqual(len(self.store.puts), 1)
 
-    def test_matching_outer_digest_does_not_excuse_invalid_inner_files(self):
+    def test_verify_inner_files_too(self):
         self.upload()
         _, meta = self.store.objects[KEY]
         for name in list(assets()) + ["unexpected"]:
@@ -408,7 +407,7 @@ class Recovery(Workflow):
                 self.execute("download", EXPECTED_SHA256=sha(raw))
             self.assertFalse(self.dest.exists())
 
-    def test_duplicate_manifest_identity_stops_before_upload(self):
+    def test_reject_duplicate_manifest(self):
         path = self.source / "manifest.json"
         original = path.read_text()
         path.write_text('{"revision":"' + "b" * 40 + '",' + original[1:])
@@ -430,7 +429,7 @@ class Recovery(Workflow):
         self.assertFalse(self.outputs.exists())
         self.assertFalse(self.store.reads)
 
-    def test_incomplete_read_and_missing_object_deny_publish(self):
+    def test_read_failures_deny_publish(self):
         self.upload()
         get = self.store.get_object
 
