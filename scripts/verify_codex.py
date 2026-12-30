@@ -20,14 +20,13 @@ PRIOR = """query($number:Int!, $commits:String, $pushes:String){
   pullRequest(number:$number){
    headRefOid baseRefOid
    commits(first:100,after:$commits){pageInfo{hasNextPage endCursor}
-    nodes{commit{... prior}}}
+    nodes{commit{oid}}}
    pushes:timelineItems(first:100,after:$pushes,itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]){
     pageInfo{hasNextPage endCursor}
-    nodes{... on HeadRefForcePushedEvent{beforeCommit{... prior}}}}
+    nodes{... on HeadRefForcePushedEvent{beforeCommit{oid}}}}
   }
  }
-}
-fragment prior on Commit {oid status{contexts{context state}}}"""
+}"""
 PR_FIELDS = """
   repository(owner:"shiyi-work", name:"duankou") {
     pullRequest(number:$number) {
@@ -140,9 +139,10 @@ def listed_candidate(pr):
 class UnconfirmedCandidate(ValueError):
     """详情已有 SHA，但 GitHub 尚未确认能否合并。"""
 
-    def __init__(self, pr):
+    def __init__(self, pr, *, detail=False):
         super().__init__("合并候选未确认")
         self.observed = listed_candidate(pr)
+        self.detail = detail_key(pr) if detail else None
         self.head, self.base = pr["head"]["sha"], pr["base"]["sha"]
 
 
@@ -152,8 +152,8 @@ def candidate(n):
     c = listed_candidate(pr)
     if pr["number"] != n or not eligible(pr):
         raise CandidateChanged("PR 归属已变")
-    if pr.get("mergeable") is not True:
-        raise UnconfirmedCandidate(pr)
+    if pr.get("mergeable") is not True or not c:
+        raise UnconfirmedCandidate(pr, detail=True)
     require(c and all(re.fullmatch("[a-f0-9]{40}", sha or "") for sha in (c.base, c.head)), "提交格式异常")
     return c
 
@@ -499,6 +499,11 @@ def revoke(key, current, last, desired):
     write_status(key, desired, last)
 
 
+def detail_key(pr):
+    if eligible(pr):
+        return listed_candidate(pr) or Candidate(pr["number"], pr["base"]["sha"], pr["head"]["sha"], "")
+
+
 def confirmed_candidate(pr):
     if pr and pr.get("mergeable") is True and eligible(pr):
         return listed_candidate(pr)
@@ -520,7 +525,7 @@ def retire_replacement(key, current, from_list, last, old, observations):
     revoke(key, current, last, desired)
 
 
-def retire(pr, observed=None, *, replacement=None, confirmed=(), moves=0):
+def retire(pr, observed=None, *, replacement=None, confirmed=(), moves=0, views=None):
     # 即使旧提交没有可信记录，也要核对每条 PR 详情中的新提交。
     n, head, base = pr["number"], pr["head"]["sha"], pr["base"]["sha"]
     require(type(n) is int and n > 0 and re.fullmatch("[0-9a-f]{40}", head), "无效提交")
@@ -532,6 +537,8 @@ def retire(pr, observed=None, *, replacement=None, confirmed=(), moves=0):
         finally:
             current, from_list = revocation_view(pr)
             require(current["number"] == n, "PR 编号不符")
+            if views is not None:
+                views.append(current)
             replacement = current if current["head"]["sha"] != head else None
         old = previous_candidate(head, base, last)
         if moves and not replacement:
@@ -547,23 +554,45 @@ def retire(pr, observed=None, *, replacement=None, confirmed=(), moves=0):
         if replacement:
             require(moves < 4, "源提交持续变化，请重新核验")
             seen = confirmed_candidate(replacement)
-            retire(replacement, seen, confirmed=(*confirmed, previous, seen), moves=moves + 1)
+            retire(replacement, seen, confirmed=(*confirmed, previous, seen), moves=moves + 1, views=views)
 
 
-def withdraw(pr, observed=None, *, hint=None, switched=False, shared=False, unconfirmed=False, rechecked=None):
+def withdraw(pr, observed=None, *, rechecked=None, transient=None, **options):
+    # 先处理原提交和最终提交。即使中途又换源，也要按 PR 逐一撤销短暂出现过的提交。
+    views = []
+    try:
+        withdraw_current(views, pr, observed, rechecked=rechecked, **options)
+    finally:
+        if views:
+            current = views[-1]
+            n, base = pr["number"], pr["base"]["sha"]
+            done = {pr["head"]["sha"], current["head"]["sha"]}
+            for c in (observed, rechecked, transient, *map(detail_key, views[:-1])):
+                if not c or c.number != n or c.base != base or c.head in done:
+                    continue
+                require(re.fullmatch("[a-f0-9]{40}", c.head), "无效提交")
+                done.add(c.head)
+                last = latest(c)
+                old = previous_candidate(c.head, base, last)
+                if last is None or (old and old.number == n):
+                    revoke(c, current, last, shared_pending(c.head))
+
+
+def withdraw_current(views, pr, observed, *, hint=None, switched=False, shared=False, unconfirmed=False, rechecked=None):
     # 核验异常也要记录首次候选，不能将网络故障写成代码缺陷。
     n, head = pr["number"], pr["head"]["sha"]
     require(type(n) is int and n > 0 and re.fullmatch("[0-9a-f]{40}", head), "无效提交")
     current, from_list = revocation_view(pr)
     shared = shared or from_list
     require(current["number"] == n, "PR 已变")
+    views.append(current)
     # 列表及尚不可合并的详情只能提示变化，不能替代首次确认的候选。
     seen = observed or hint
     if current["head"]["sha"] != head:
-        retire(pr, seen, replacement=current, confirmed=(observed, rechecked))
+        retire(pr, seen, replacement=current, confirmed=(observed, rechecked), views=views)
         return
     if not eligible(current):
-        retire(pr, seen, confirmed=(observed, rechecked))
+        retire(pr, seen, confirmed=(observed, rechecked), views=views)
         return
     base = current["base"]["sha"]
     key = listed_candidate(current) or Candidate(n, base, head, "")
@@ -587,7 +616,8 @@ def withdraw(pr, observed=None, *, hint=None, switched=False, shared=False, unco
             except Exception:
                 moved = False
             if moved:
-                retire(pr, seen, replacement=fresh, confirmed=(observed, rechecked))
+                views.append(fresh)
+                retire(pr, seen, replacement=fresh, confirmed=(observed, rechecked), views=views)
                 return
             shared = True
         except Exception:
@@ -622,7 +652,7 @@ def withdraw(pr, observed=None, *, hint=None, switched=False, shared=False, unco
 
 
 def retire_previous(pr):
-    # 两轮之间的快进和强制更新。GraphQL 仅筛选线索，撤销前重读可信的完整绑定。
+    # GraphQL 仅列举历史 SHA。逐个从状态接口确认绑定，不依赖可能缺失的状态摘要。
     n, base, source = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
     require(re.fullmatch("[0-9a-f]{40}", source), "无效提交")
     cursors = {"commits": None, "pushes": None}
@@ -635,24 +665,28 @@ def retire_previous(pr):
         require(snapshot["baseRefOid"] == base and snapshot.get("headRefOid") == source, "历史查询期间 PR 已变")
         for field, cursor in list(cursors.items()):
             page = snapshot[field]
+            require(type(page["nodes"]) is list and type(page["pageInfo"]["hasNextPage"]) is bool,
+                    "旧提交分页异常")
             for node in page["nodes"]:
                 commit = node["commit" if field == "commits" else "beforeCommit"]
-                if not commit or not commit["status"]:
-                    continue
+                require(commit and re.fullmatch("[a-f0-9]{40}", commit["oid"]), "无法确定历史提交")
                 head = commit["oid"]
                 if head == source or head in checked:
                     continue
                 checked.add(head)
-                if not any(s["context"].lower() == CONTEXT.lower() and s["state"] == "SUCCESS"
-                           for s in commit["status"]["contexts"]):
-                    continue
-                require(re.fullmatch("[a-f0-9]{40}", head), "无效历史提交")
                 key = Candidate(n, base, head, "")
                 last = latest(key)
                 old = previous_candidate(head, base, last)
                 if old and old.number == n and last["state"] == "success":
                     current, from_list = revocation_view(pr)
-                    require(current["head"]["sha"] == source, "撤销期间源提交已变")
+                    if current["head"]["sha"] != source:
+                        change = CandidateChanged("撤销期间源提交已变", detail_key(current))
+                        try:
+                            if current["head"]["sha"] != head:
+                                revoke(key, current, last, shared_pending(head))
+                        except Exception as error:
+                            raise change from error
+                        raise change
                     revoke(key, current, last, shared_pending(head))
                     seen = None if from_list else confirmed_candidate(current)
                     if seen:
@@ -716,7 +750,7 @@ def main():
             failed = True
             print(f"PR #{n} 无法确认旧提交 ({type(error).__name__})", file=sys.stderr)
             try:
-                withdraw(pr, shared=True)
+                withdraw(pr, transient=getattr(error, "observed", None), shared=True)
             except Exception:
                 print(f"PR #{n} 请人工复核现有状态", file=sys.stderr)
             continue
@@ -754,7 +788,8 @@ def main():
                         switched = switched or (seen is not None and seen != error.observed)
                         seen = seen or error.observed
                 withdraw(pr, observed, hint=seen, switched=switched, shared=isinstance(error, UnclearBinding),
-                         unconfirmed=unconfirmed, rechecked=error.observed if isinstance(error, CandidateChanged) else None)
+                         unconfirmed=unconfirmed, transient=getattr(error, "detail", None),
+                         rechecked=error.observed if isinstance(error, CandidateChanged) else None)
             except Exception:
                 print(f"PR #{n} 请人工复核现有状态", file=sys.stderr)
             print(f"PR #{n} 无法核验 ({type(error).__name__})", file=sys.stderr)
