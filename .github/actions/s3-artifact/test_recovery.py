@@ -207,7 +207,7 @@ class Recovery(ReleaseTest):
                 put.assert_called_once()
                 self.false(self.outputs.exists() or self.store.reads)
 
-    def assertConcurrentWriteRejected(self, replacement, error):
+    def competing_put(self, replacement, error):
         def disconnect(**request):
             data = replacement(request["Body"])
             self.store.replace(data, request["Metadata"])
@@ -219,7 +219,7 @@ class Recovery(ReleaseTest):
         self.no_output()
 
     def test_server_metadata_alone_is_not_proof_of_upload(self):
-        self.assertConcurrentWriteRejected(lambda _: b"other bytes", ConnectionResetError)
+        self.competing_put(lambda _: b"other bytes", ConnectionResetError)
 
     def test_ambiguous_put_cannot_claim_an_identical_concurrent_write(self):
         def competing(original):
@@ -231,7 +231,7 @@ class Recovery(ReleaseTest):
             return data
 
         with patch.object(handoff.secrets, "token_hex", side_effect=("1" * 32, "2" * 32)):
-            self.assertConcurrentWriteRejected(competing, TimeoutError)
+            self.competing_put(competing, TimeoutError)
         self.equal(self.store.reads, [KEY])
 
     def test_retries_cannot_build_even_when_inventory_is_empty(self):
@@ -420,9 +420,6 @@ class Recovery(ReleaseTest):
         self.no_output()
         self.one_put(reads=1)
 
-    def no_download(self):
-        self.absent(self.dest)
-
     def test_check_scope_before_requests(self):
         self.env.update(ARTIFACT_ID=KEY, EXPECTED_SHA256="f" * 64)
         self.check_scope("release-check", "release-upload", "release-download")
@@ -446,7 +443,7 @@ class Recovery(ReleaseTest):
             for k, value in variants(cases):
                 with self.subTest(field=k, value=value), self.before_request(error):
                     self.run_op("download", **{k: value})
-        self.no_download()
+        self.absent(self.dest)
 
     def test_replaced_download_directory(self):
         self.upload()
@@ -496,14 +493,20 @@ class Recovery(ReleaseTest):
 
         def rename(src, a, dst, b):
             if b == dest.name and not staged:
-                staged.append(self.folder / a)
+                staged.append(next(p for p in self.folder.glob(".duankou-*/bundle")
+                                   if os.path.samestat(p.parent.stat(), os.fstat(src))))
+                if race == "stage":
+                    vault = staged[0].parent
+                    vault.rename(old)
+                    vault.mkdir()
+                    (vault / "keep").touch()
             if a == dest.name and race == "move":
                 replace()
             move(src, a, dst, b)
             if race == "lost" and b == dest.name:
                 raise KeyboardInterrupt("moved")
 
-        errors = {(OSError, "read"): reads, (RuntimeError, "已变"): ("swap", "extra", "edit"),
+        errors = {(OSError, "read"): reads, (RuntimeError, "已变"): ("swap", "extra", "edit", "stage"),
                   (KeyboardInterrupt, "moved"): ("lost",)}
         for (error, reason), race in variants(errors):
             staged = []
@@ -515,7 +518,12 @@ class Recovery(ReleaseTest):
                 self.equal((dest / "keep").read_bytes(), b"new")
                 old.rename(self.folder / ("old-" + race))
                 continue
-            self.no_download()
+            self.absent(self.dest)
+            if race == "stage":
+                self.true((staged[0].parent / "keep").is_file())
+                self.check_assets(old / "bundle")
+                old.rename(self.folder / "old-stage")
+                continue
             private = gone if race == "gone" else staged[0]
             self.true(private.is_dir())
             if race == "lost":
@@ -536,7 +544,7 @@ class Recovery(ReleaseTest):
             self.store.objects[KEY] = data, changed
             with self.subTest(field=k, missing=missing):
                 self.reject("download", "元数据")
-            self.no_download()
+            self.absent(self.dest)
 
     def test_unrelated_objects_can_coexist(self):
         unrelated = (KEY.replace(NAME, "other"), KEY.replace(SHA, "source"),
@@ -583,7 +591,7 @@ class Recovery(ReleaseTest):
             with self.subTest(key=key), self.pages(two_pages(KEY, key)):
                 self.reject("download", "范围", GITHUB_RUN_ATTEMPT="2")
         self.equal(self.store.reads, [KEY])
-        self.no_download()
+        self.absent(self.dest)
 
     def test_reject_digest_or_path_conflict(self):
         data, meta = self.upload()
@@ -591,7 +599,7 @@ class Recovery(ReleaseTest):
         self.reject("download", "摘要")
         self.store.objects[KEY] = data, meta
         self.reject("download", "元数据", EXPECTED_SHA256="0" * 64)
-        self.no_download()
+        self.absent(self.dest)
         self.dest.mkdir()
         path = self.dest / "manifest.json"
         path.write_bytes(b"keep")
@@ -612,7 +620,7 @@ class Recovery(ReleaseTest):
             self.store.replace(raw, meta)
             with self.subTest(name=name):
                 self.reject("download", EXPECTED_SHA256=sha(raw))
-            self.no_download()
+            self.absent(self.dest)
 
     def no_upload(self, reason=None):
         self.reject("upload", reason)
@@ -659,7 +667,7 @@ class Recovery(ReleaseTest):
             self.reject("download")
         self.store.objects.clear()
         self.reject("download", "缺失")
-        self.no_download()
+        self.absent(self.dest)
         self.one_put()
 
     def test_request_timeout_reconciles_once(self):

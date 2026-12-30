@@ -6,6 +6,7 @@ import os
 import sys
 from pathlib import Path
 import re
+import secrets
 import stat
 
 from scripts.package_release import VERSION_PATTERN
@@ -62,6 +63,17 @@ def directory_fd(stack, path, parent=None, *, create=False):
         if owned is not None:
             os.close(owned)
         raise
+
+
+def private_dir(handles, root, prefix=""):
+    # The runner and processes with its UID are trusted.
+    name = prefix + secrets.token_hex(16)
+    os.mkdir(name, 0o700, dir_fd=root)
+    fd = directory_fd(handles, Path(name), root)
+    info = os.fstat(fd)
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("Unexpected directory owner or mode")
+    return name, fd, info
 
 
 def rename_exclusive(src_fd, src_name, dst_fd, dst_name):

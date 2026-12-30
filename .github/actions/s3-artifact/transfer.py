@@ -58,8 +58,7 @@ def files(paths):
         path = Path(line.strip()).absolute()
         check(path.is_relative_to(PROJECT), "Outside checkout")
         scope.local_path(path)
-        if glob.has_magic(str(path.parent)):
-            raise ValueError("Only filename globs are supported")
+        check(not glob.has_magic(str(path.parent)), "Only filename globs are supported")
         wildcard = glob.has_magic(path.name)
         base = path if not wildcard and path.is_dir() else path.parent
         roots.append(base)
@@ -97,7 +96,7 @@ ARMOR_MARKER = b"-----BEGIN "
 
 
 def add_input(archive, path, relative, expected):
-    # Re-open every component without following links. Inspect the bytes actually archived.
+    # Inspect bytes as they enter the archive.
     with ExitStack() as stack:
         parent = scope.directory_fd(stack, path.parent)
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -133,8 +132,7 @@ def protect_writes(client):
 
 
 def verify_destination(bucket, prefix):
-    if bucket != scope.BUCKET or prefix != scope.run_prefix(env):
-        raise ValueError("Unexpected artifact destination")
+    check(bucket == scope.BUCKET and prefix == scope.run_prefix(env), "Unexpected artifact destination")
 
 
 def provenance(attempt):
@@ -147,26 +145,23 @@ def verify_upload(response, expected, size):
     try:
         check(response.get("Metadata") == expected, "Upload metadata mismatch")
         length = response.get("ContentLength")
-        if type(length) is not int or length != size or not length:
-            raise ValueError("Upload length mismatch")
+        check(type(length) is int and length == size and length, "Upload length mismatch")
         checksum = sha256()
         received = 0
         while True:
             chunk = body.read(1024 * 1024)
-            if not isinstance(chunk, bytes) or received + len(chunk) > size:
-                raise ValueError("Invalid upload body")
+            check(isinstance(chunk, bytes) and received + len(chunk) <= size, "Invalid upload body")
             if not chunk:
                 break
             checksum.update(chunk)
             received += len(chunk)
-        if received != size or checksum.hexdigest() != expected["sha256"]:
-            raise ValueError("Upload checksum mismatch")
+        check(received == size and checksum.hexdigest() == expected["sha256"], "Upload checksum mismatch")
     finally:
         body.close()
 
 
 def confirm_upload(s3, bucket, key, expected, size, lost, interrupted):
-    # The write is never retried. Only the exact object can supply a receipt.
+    # Retry only reads of this exact key.
     for attempt in range(3):
         try:
             response = s3.get_object(Bucket=bucket, Key=key)
@@ -185,15 +180,14 @@ def confirm_upload(s3, bucket, key, expected, size, lost, interrupted):
 
 def upload(s3, bucket, prefix, tmp, uncertain=TRANSPORT_ERRORS, interrupted=TRANSPORT_ERRORS):
     verify_destination(bucket, prefix)
-    # No archive pathname can be reopened or replaced between hash and send.
+    # Never reopen the archive by name.
     with tempfile.TemporaryFile(dir=tmp) as archive:
         send_bundle(s3, bucket, prefix, archive, uncertain, interrupted)
 
 
 def send_bundle(s3, bucket, prefix, archive, uncertain, interrupted):
     name = scope.check_name(env["ARTIFACT_NAME"])
-    if scope.RELEASE.fullmatch(name + ".zip"):
-        raise ValueError("Reserved release name")
+    check(not scope.RELEASE.fullmatch(name + ".zip"), "Reserved release name")
     key = prefix + env["GITHUB_RUN_ATTEMPT"] + "/" + name + ".zip"
     days = int(env["ARTIFACT_DAYS"])
     check(days in (1, 3, 7, 14, 30, 90), "Unsupported retention period")
@@ -210,8 +204,7 @@ def send_bundle(s3, bucket, prefix, archive, uncertain, interrupted):
             expected = approved.pop(f.relative_to(PROJECT).as_posix(), None)
             check(expected, "Unapproved input")
             add_input(z, f, relative, expected)
-        if approved:
-            raise ValueError("Missing approved inputs")
+        check(not approved, "Missing approved inputs")
         if not z.namelist():
             policy = env["ARTIFACT_MISSING"]
             if policy == "error":
@@ -221,7 +214,7 @@ def send_bundle(s3, bucket, prefix, archive, uncertain, interrupted):
             return
     size = archive.tell()
     sha = hash_stream(archive)
-    # A previous upload of identical bytes at the same key must not count.
+    # Distinguish byte-identical uploads.
     metadata = dict(provenance(env["GITHUB_RUN_ATTEMPT"]), sha256=sha, upload=secrets.token_hex(16))
     lost = None
     try:
@@ -238,7 +231,6 @@ def send_bundle(s3, bucket, prefix, archive, uncertain, interrupted):
 
 
 def select(objects, prefix, attempt, name, pattern, exact):
-    # Publisher retries reuse an earlier build.
     chosen = {}
     for key in objects:
         match = key.startswith(prefix) and scope.KEY.fullmatch(key)
@@ -281,17 +273,6 @@ def stage_archive(archive, root, private, source, staged, folders, cleanup):
 
                 shutil.copyfileobj(src, SimpleNamespace(write=write))
             staged[target] = pending, inode, entry.file_size, checksum.digest()
-
-
-def private_dir(handles, root):
-    # The runner and processes with its UID are trusted.
-    name = secrets.token_hex(16)
-    os.mkdir(name, 0o700, dir_fd=root)
-    fd = scope.directory_fd(handles, Path(name), root)
-    info = os.fstat(fd)
-    if info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise ValueError("Unexpected directory owner or mode")
-    return name, fd, info
 
 
 def remove_empty(root, name, info):
@@ -372,11 +353,11 @@ def commit_download(dest, root, source, staged, cleanup, staging, private, holdi
         if same:
             holding = previous
         else:
-            name, holding, info = private_dir(guard, root)
+            name, holding, info = scope.private_dir(guard, root)
         guard.callback(remove_empty, root, name, info)
 
-    def open_parent(path, create=False):
-        # Keep identities, not a descriptor per directory. Recheck every hop.
+    def open_parent(path, create=False, recover=False):
+        # Bound open descriptors.
         fd = os.dup(root)
         folder = Path()
         try:
@@ -397,6 +378,11 @@ def commit_download(dest, root, source, staged, cleanup, staging, private, holdi
                             undo_output(source, tmp, info, holding, True)
                             raise
                         folders[folder] = info
+                if recover:
+                    # Look only among siblings. Recheck the opened inode.
+                    with os.scandir(fd) as entries:
+                        part = next((e.name for e in entries if e.inode() == folders[folder].st_ino), None)
+                    check(part, "Lost rollback directory")
                 child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
                 os.close(fd)
                 fd = child
@@ -410,12 +396,8 @@ def commit_download(dest, root, source, staged, cleanup, staging, private, holdi
     def undo(path, inode, directory=False):
         try:
             fd = open_parent(path)
-        except ValueError:
-            return  # A replacement no longer belongs to this batch.
-        except OSError as error:
-            if error.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
-                return
-            raise
+        except (ValueError, OSError):
+            fd = open_parent(path, recover=True)
         try:
             undo_output(fd, path.name, inode, holding, directory, staged.get(dest / path))
         finally:
@@ -428,12 +410,11 @@ def commit_download(dest, root, source, staged, cleanup, staging, private, holdi
             with ExitStack() as handles:
                 fd = open_parent(relative, create=True)
                 handles.callback(os.close, fd)
-                # Pin the expected inode through link and immediate rollback.
+                # Pin through link and rollback.
                 verify(source, pending, item, handles)
 
                 def undo_link():
-                    # Even if link raised, it may have linked a swapped entry.
-                    # Require both names to identify that entry before rollback.
+                    # A raised link may still have linked a swapped entry.
                     linked = inode
                     try:
                         current = os.lstat(pending, dir_fd=source)
@@ -459,8 +440,7 @@ def commit_download(dest, root, source, staged, cleanup, staging, private, holdi
                     undo_link()
                     raise
                 rollback.callback(undo, relative, inode)
-        # Unlinking staged names changes ctime. Verify the final files after
-        # cleanup, while rollback is still armed and root is still open.
+        # Unlink changes ctime. Recheck after cleanup, before disarming rollback.
         for pending, inode, _, _ in staged.values():
             check(samestat(os.lstat(pending, dir_fd=source), inode), "Changed staged file")
         cleanup.close()
@@ -489,8 +469,7 @@ def download(s3, bucket, prefix, tmp):
     verify_destination(bucket, prefix)
     name, exact = env["ARTIFACT_NAME"], env["ARTIFACT_ID"]
     pattern = env["ARTIFACT_PATTERN"]
-    if not name and not pattern and not exact:
-        raise ValueError("An artifact name, key or explicit pattern is required")
+    check(name or pattern or exact, "An artifact name, key or explicit pattern is required")
     if exact:
         scope.original_attempt(exact, prefix, env["GITHUB_RUN_ATTEMPT"])
     dest = scope.local_path(env["ARTIFACT_PATH"])
@@ -519,9 +498,9 @@ def download(s3, bucket, prefix, tmp):
                 if staging is None:
                     root = scope.directory_fd(handles, dest, create=True)
                     # Reserve rollback space before exposing any output.
-                    private, holding, owner = private_dir(handles, root)
+                    private, holding, owner = scope.private_dir(handles, root)
                     guard.callback(remove_empty, root, private, owner)
-                    tmp_name, source, info = private_dir(handles, root)
+                    tmp_name, source, info = scope.private_dir(handles, root)
                     staging = dest / tmp_name
                     cleanup.callback(discard_staging, root, tmp_name, info, holding, True)
                 stage_archive(archive, dest if flat else dest / label, (staging, dest / private),
@@ -565,7 +544,7 @@ def main():
     if env["ARTIFACT_OP"] == "upload":
         from boto3.exceptions import S3UploadFailedError
         wrapped = S3UploadFailedError
-    # A truncated PUT response can follow a committed write.
+    # A truncated PUT response is uncertain.
     errors = TRANSPORT_ERRORS + (ConnectionClosedError, ReadTimeoutError, ConnectTimeoutError,
                                  EndpointConnectionError, ResponseStreamingError, IncompleteReadError)
     run(storage(client, wrapped), errors, errors)
@@ -589,7 +568,7 @@ RELEASE_IO = ("release-upload", "release-stage", "release-recover", "release-dow
 def storage(client, wrapped=()):
     op = env["ARTIFACT_OP"]
     if op == "upload":
-        # No SDK retries for writes. confirm_upload bounds all GET attempts.
+        # Disable SDK write retries.
         store = client(1)
         protect_writes(store)
 
