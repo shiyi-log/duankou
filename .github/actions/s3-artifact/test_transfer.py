@@ -249,10 +249,14 @@ class Transfer(Workflow):
                 self.assertEqual(target.samefile(original), linked)
 
     def test_extract_discards_partial_file_before_retry(self):
+        (self.source / "a").write_bytes(b"first")
         (self.source / "file").write_bytes(b"complete")
         self.send()
 
         def interrupt(src, dst):
+            if src.name == "a":
+                dst.write(src.read())
+                return
             dst.write(src.read(1))
             raise OSError("write interrupted")
 
@@ -260,6 +264,7 @@ class Transfer(Workflow):
             self.receive()
         self.assertEqual(list(self.dest.iterdir()), [])
         self.receive()
+        self.assertEqual((self.dest / "a").read_bytes(), b"first")
         self.assertEqual((self.dest / "file").read_bytes(), b"complete")
 
     def test_glob_roots_and_metadata(self):

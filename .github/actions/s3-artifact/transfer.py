@@ -1,4 +1,5 @@
 """Run-scoped private artifact transport. Credentials exist only in this step."""
+from contextlib import ExitStack
 import fnmatch
 import glob
 import hashlib
@@ -144,22 +145,26 @@ def extract(archive, root, written):
     if root.is_symlink():
         raise ValueError("Refusing symlink extraction root")
     root = root.resolve()
-    with zipfile.ZipFile(archive) as z:
+    staged = {}
+    with ExitStack() as cleanup, zipfile.ZipFile(archive) as z:
         for entry in z.infolist():
             # Producers write regular file entries only.
             if entry.is_dir() or (entry.external_attr >> 16) & 0o170000 == 0o120000:
                 raise ValueError("Unexpected archive entry type")
             parts = member_parts(entry.filename)
             target = root.joinpath(*parts)
-            if target.resolve() != target or target in written:
+            if target.resolve() != target or target in written or target in staged:
                 raise ValueError("Linked or duplicate output path")
+            if target.exists():
+                raise FileExistsError("Artifact output already exists")
             target.parent.mkdir(parents=True, exist_ok=True)
-            # Publish a complete file only. link() fails atomically if any entry already exists.
-            with tempfile.TemporaryDirectory(dir=target.parent) as staging:
-                pending = Path(staging) / "partial"
-                with z.open(entry) as src, pending.open("xb") as dst:
-                    shutil.copyfileobj(src, dst)
-                os.link(pending, target)
+            staging = cleanup.enter_context(tempfile.TemporaryDirectory(dir=target.parent))
+            staged[target] = Path(staging) / "partial"
+            with z.open(entry) as src, staged[target].open("xb") as dst:
+                shutil.copyfileobj(src, dst)
+        # Finish all reads and CRC checks first. link() also refuses late collisions.
+        for target, pending in staged.items():
+            os.link(pending, target)
             written.add(target)
 
 
