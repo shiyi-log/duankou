@@ -833,7 +833,8 @@ class VerifyCodexTests(unittest.TestCase):
         return stub("call", counted)
 
     def noisy(self, route, count):
-        return (self.rows + [dict(context=str(i)) for i in range(count)])[self.page(route)]
+        other = [dict(context=str(i)) for i in range(count)]
+        return (self.rows[:-1] + other + self.rows[-1:])[self.page(route)]
 
     def page(self, route):
         start = (int(route.partition("&page=")[2] or 1) - 1) * 100
@@ -881,7 +882,13 @@ class VerifyCodexTests(unittest.TestCase):
             history.assert_called_once_with(self.pr, 1)
         self.single(OK)
 
-    def test_retire_only_own_prior_head(self):
+    def test_external_revocation(self):
+        self.pr["user"] = dict(OWNER, id=1)
+        self.seed(candidate=OTHER_PR)
+        self.scan(0, self.budgeted(self.github, noise=500))
+        self.withdrawn()
+
+    def test_prior_owner(self):
         former = MOVED.head
         old = dict(oid=former, status=None)
         tip = dict(oid="9" * 40, status=dict(contexts=[dict(context=gate.CONTEXT, state="PENDING")]))
@@ -1047,8 +1054,7 @@ class VerifyCodexTests(unittest.TestCase):
                 n = payload["variables"]["number"]
                 self.past["headRefOid"] = self.data[f"/pulls/{n}"]["head"]["sha"]
             if STATUSES in route:
-                rows = self.rows[:-1] + [dict(context=str(i)) for i in range(300)] + self.rows[-1:]
-                return rows[self.page(route)]
+                return self.noisy(route, 300)
             if "/issues/7/comments" in route:
                 return [dict(user=OWNER, id=len(calls))] * 100
             return dispatch(route, payload)
@@ -1568,7 +1574,7 @@ class VerifyCodexTests(unittest.TestCase):
     def force_push(self, target):
         self.timeline["lastForce"]["nodes"] = [dict(createdAt=CUTOFF, afterCommit=target)]
 
-    def test_timeline_detects_round_trip(self):
+    def test_timeline_switch(self):
         self.fresh(when=EARLY)
         self.timeline_event()
         self.expect(WAIT)
@@ -1736,7 +1742,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.completed()
         return marker
 
-    def test_unconfirmed_detail_keeps_renewal(self):
+    def test_unconfirmed_detail(self):
         self.after_renewal()
         unknown = dict(self.pr, **UNCONFIRMED)
         for _ in range(2):
@@ -1744,7 +1750,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.idle()
         self.expect()
 
-    def test_unconfirmed_switch_keeps_renewal(self):
+    def test_unconfirmed_switch(self):
         marker = self.after_renewal()
         self.scan(1, override(self.pr, UNCONFIRMED), times=2)
         self.idle()
@@ -1759,14 +1765,14 @@ class VerifyCodexTests(unittest.TestCase):
         self.still(LATE)
 
     @cases(conflict_at=(1, 2, 3))
-    def test_list_glitch_keeps_review_time(self, conflict_at):
+    def test_list_glitch(self, conflict_at):
         self.after_renewal()
         self.scan(1, read_once(PULLS, conflict_at, [self.alternate]))
         self.pending()
         self.excludes(C.status(WAIT, renew=True), self.writes)
         self.expect()
 
-    def test_unstable_list_preserves_review_time(self):
+    def test_unstable_list(self):
         self.rows.append(renewal())
         for _ in range(3):
             self.scan(1, replies({PULLS: cycle(([self.alternate], DEFAULT))}))
@@ -1942,7 +1948,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.after_switch(new)
 
     @cases(turn=range(1, 5), prior=(OK, WAIT))
-    def test_return_keeps_candidate_switch(self, turn, prior):
+    def test_return_switch(self, turn, prior):
         self.reset(prior, renew=prior == WAIT, created_at=NOON)
         self.scan_revoke(1, self.stale_listing(), read_once(DETAIL, turn, self.alternate))
         self.early()
@@ -1950,7 +1956,7 @@ class VerifyCodexTests(unittest.TestCase):
 
     @cases(case=((False, True, {}), (True, True, {}), (True, False, {}),
                  (True, False, dict(mergeable=None)), (True, False, MISSING_MERGE)), findings=BOOL)
-    def test_replacement_rejects_stale_summary(self, case, findings):
+    def test_stale_replacement(self, case, findings):
         draft, moved, change = case
         self.restore_sha()
         self.reset()
@@ -1963,7 +1969,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.eq(self.writes, [shared_pending(C.head), new.status(WAIT, renew=True)])
         self.check_late_summary()
 
-    def test_replacement_survives_status_error(self):
+    def test_replacement_error(self):
         self.scan(1, self.stale_listing(missing=True))
         self.rebound()
 

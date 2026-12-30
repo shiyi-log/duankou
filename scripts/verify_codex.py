@@ -1280,7 +1280,7 @@ def main():
         def hold(total, cap):
             fair = total * later // (later + 1)
             if index < len(outside):
-                return max(fair, total - cap)
+                return fair
             return min(cap * later, total // 3 if index == len(outside) else fair)
 
         with hold_back(hold(remaining, 16), hold(max(0, deadline - monotonic()), 14)):
