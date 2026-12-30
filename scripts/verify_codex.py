@@ -292,6 +292,17 @@ def history(c):
             yield dict(s, context=CONTEXT)
 
 
+def full_history(c):
+    start, when = remaining, monotonic()
+    rows = iter(history(c))
+    top = next(rows, None)
+    if not top:
+        return []
+    # 预留异常撤销路径中四次重查的翻页成本。
+    with hold_back(4 * (start - remaining), 4 * (monotonic() - when)):
+        return [top, *rows]
+
+
 def latest(c):
     return next(history(c), None)
 
@@ -477,6 +488,7 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), guard=
                 require(remaining > 5 and monotonic() + delay + 20 < deadline, "撤销预算不足")
                 sleep(delay)
             try:
+                start, when = remaining, monotonic()
                 rows = history(c)
                 top = next(rows, None)
                 if retry:
@@ -491,7 +503,7 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), guard=
                 if (pre and top and top["state"] == OK and desired["state"] == WAIT
                         and (undo or expected is None and last == top)):
                     try:
-                        with hold_back(4, 15):
+                        with hold_back(3 + start - remaining, 15 + monotonic() - when):
                             return [top, *rows]
                     except Exception:
                         if not undo:
@@ -557,7 +569,7 @@ def reconcile(n, expected_head, *, observed=None):
     require(c.number == n and c.head == expected_head, "PR 列表与候选不一致")
     verify_base(c)
     start = remaining
-    records = list(history(c))
+    records = full_history(c)
     pages = max(0, start - remaining - 1)
     # 外层预留异常撤销，内层保护回写后的回滚。
     with hold_back(5 * pages, 0):
@@ -955,7 +967,7 @@ def retire_previous(pr, outer):
     tips = list(dict.fromkeys(tip for _, tip in events))
     start = remaining
     try:
-        markers = list(history(key)) if heads or tips else []
+        markers = full_history(key) if heads or tips else []
         for row in markers:
             suffix = batch_suffix(row)
             if suffix and actions(row) and row["state"] == WAIT:
