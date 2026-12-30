@@ -383,7 +383,10 @@ class VerifyCodexTests(unittest.TestCase):
         self.seed(writer=OWNER)
         self.set_report(summary(dict(CLEAN, has_unresolved_findings=True)))
         self.assertOutcome("failure")
-        self.assertOnlyStatus("failure")
+        expected = C.status("failure")
+        expected["target_url"] += "#since-0"
+        self.assertEqual(self.writes, [expected])
+        self.assertOutcome("blocked")
 
     def test_candidate_and_list_must_be_complete(self):
         for obj, change in [(self.delta, dict(status="diverged")), (self.merge, dict(parents=[])),
@@ -528,7 +531,7 @@ class VerifyCodexTests(unittest.TestCase):
     def test_success_ack_lost_after_newer_candidate(self):
         self.early_review()
         marker = renewal(candidate=ALTERNATE)
-        self.assertScan(1, self.race_success(marker, lost=True))
+        self.assertScan(1, self.race_post(marker, lost=True))
         self.assertEqual(self.writes[0], C.status("success"))
         self.assertIn(marker, self.statuses)
         self.assertRenewal()
@@ -783,6 +786,32 @@ class VerifyCodexTests(unittest.TestCase):
             self.assertOutcome("success")
         self.assertFalse(self.writes)
 
+    def budgeted(self, respond, *, commits=None, pushes=None, enforce=True, calls=None):
+        def counted(route, payload=None):
+            if enforce and review.remaining <= 0:
+                raise ValueError("exhausted")
+            review.remaining -= 1
+            if calls is not None:
+                calls.append(route)
+            if route == "graphql" and "beforeCommit" in payload["query"]:
+                for field, nodes, size in (("commits", commits, 100), ("pushes", pushes, 20)):
+                    if nodes is not None:
+                        self.past[field] = page_for(nodes, payload["variables"], field, size)
+            return respond(route, payload)
+
+        return mock_calls(counted)
+
+    def rest_page(self, route):
+        start = (int(route.partition("&page=")[2] or 1) - 1) * 100
+        return slice(start, start+100)
+
+    def comparison(self, commits, total=None):
+        count = len(commits) if total is None else total
+        return dict(base_commit=dict(sha=C.base), commits=commits, total_commits=count)
+
+    def compare_path(self, tip):
+        return f"/compare/{C.base}...{tip}?per_page=100&page=1"
+
     def test_many_comment_pages_need_post_write_reserve(self):
         # A 20-page receipt must be read again after writing success.
         for page in range(1, 20):
@@ -790,15 +819,7 @@ class VerifyCodexTests(unittest.TestCase):
             self.data[path] = [dict(user=OWNER, id=page)] * 100
         self.data[COMMENTS + "&page=20"] = [self.report]
         requests = []
-
-        def counted(route, payload=None):
-            if not review.remaining:
-                raise ValueError("exhausted")
-            review.remaining -= 1
-            requests.append(route)
-            return self.github(route, payload)
-
-        with mock_calls(counted), patch.object(review, "remaining", 220):
+        with self.budgeted(self.github, calls=requests), patch.object(review, "remaining", 220):
             self.assertOutcome("success")
             before_post = requests.index(f"repos/{review.ORG}/statuses/{C.head}")
             self.assertGreater(len(requests) - before_post, 25)
@@ -822,30 +843,27 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertOnlyStatus("success")
 
     def test_retire_only_own_prior_head(self):
-        former = "e" * 40
+        former = MOVED.head
         old = dict(oid=former, status=None)
         tip = dict(oid="9" * 40, status=dict(contexts=[dict(context=review.CONTEXT, state="PENDING")]))
         for field, node in (("commits", dict(commit=old)), ("pushes", dict(id="force", beforeCommit=old)),
                             ("pushes", dict(id="force", beforeCommit=tip))):
+            def api(route, payload=None):
+                if "/compare/" in route and "per_page=100" in route:
+                    heads = [former, tip["oid"]] if node["beforeCommit"] == tip else [former]
+                    return self.comparison([dict(sha=h) for h in heads])
+                if route == "graphql" and "beforeCommit" in payload["query"]:
+                    cursor = payload["variables"].get(field)
+                    if not cursor:
+                        page = history_page([], "more")
+                        return {"data": {"repository": {"pullRequest": {**self.past, field: page}}}}
+                    self.assertEqual(cursor, "more")
+                return self.github(route, payload)
+
             for number, state in ((7, "success"), (8, "success"), (7, "failure")):
                 with self.subTest(field=field, number=number, state=state):
-                    binding = review.Candidate(number, C.base, former, "f" * 40)
+                    binding = MOVED if number == 7 else OTHER_MOVED
                     records = [saved(state, candidate=binding)]
-
-                    def api(route, payload=None):
-                        if "/compare/" in route and "per_page=100" in route:
-                            before = node["beforeCommit"]
-                            commits = [old, tip] if before == tip else [old]
-                            return dict(base_commit=dict(sha=C.base), commits=[dict(sha=c["oid"]) for c in commits],
-                                        total_commits=len(commits))
-                        if route == "graphql" and "beforeCommit" in payload["query"]:
-                            cursor = payload["variables"].get(field)
-                            if not cursor:
-                                page = history_page([], "more")
-                                return {"data": {"repository": {"pullRequest": {**self.past, field: page}}}}
-                            self.assertEqual(cursor, "more")
-                        return self.github(route, payload)
-
                     page = history_page([node])
                     tracking = self.track_heads({former: records}, post_id=88)
                     with patch.dict(self.past, {field: page}), mock_calls(api), tracking as posts:
@@ -856,9 +874,8 @@ class VerifyCodexTests(unittest.TestCase):
     def test_ancestor_timeout_allows_revocation(self):
         self.past["pushes"] = history_page([dict(id="force", beforeCommit=dict(oid=MOVED.head))])
         first = dict(base_commit=dict(sha=C.base), total_commits=3, commits=[dict(sha="1" * 40)])
-        records = {c: [saved("success")] for c in [MOVED.head, "1" * 40]}
-        path = f"/compare/{C.base}...{MOVED.head}?per_page=100&page="
-        with self.track_heads(records) as posts, self.routes({path+"1": first}):
+        records = {c: [saved()] for c in [MOVED.head, "1" * 40]}
+        with self.track_heads(records) as posts, self.routes({self.compare_path(MOVED.head): first}):
             self.assertScan(1)
         self.assertRevoked(posts, *records)
 
@@ -868,38 +885,24 @@ class VerifyCodexTests(unittest.TestCase):
 
     def test_force_push_history_resumes_with_real_budget(self):
         tips = [f"{i:040x}" for i in range(130)]
-        covered = set()
+        calls = []
         for tip in tips:
-            commits = [dict(sha=tip)]
-            if tip == tips[-1]:
-                commits.insert(0, dict(sha=MOVED.head))
-            path = f"/compare/{C.base}...{tip}?per_page=100&page=1"
-            self.data[path] = dict(base_commit=dict(sha=C.base), commits=commits, total_commits=len(commits))
+            heads = [MOVED.head, tip] if tip == tips[-1] else [tip]
+            self.data[self.compare_path(tip)] = self.comparison([dict(sha=h) for h in heads])
             self.data[status_path(tip)] = []
 
         nodes = [dict(id=h, beforeCommit=dict(oid=h)) for h in tips]
-
-        def counted(route, payload=None):
-            if not review.remaining:
-                raise ValueError("exhausted")
-            review.remaining -= 1
-            if route == "graphql" and "beforeCommit" in payload["query"]:
-                self.past["pushes"] = page_for(nodes, payload["variables"], "pushes", 20)
-            if "/compare/" in route and "per_page=100" in route:
-                covered.add(route.split("...")[1][:40])
-            return dispatch(route, payload)
-
-        with self.track_heads({MOVED.head: [saved()]}) as posts:
-            dispatch = review.call
-            with mock_calls(counted):
-                for run in range(1, 13):
-                    with patch.dict(os.environ, GITHUB_RUN_NUMBER=str(run)):
-                        if review.main() == 0:
-                            break
-                    self.assertPending()
-                self.assertEqual(covered, set(tips))
-                self.assertRevoked(posts, MOVED.head)
-                self.assertLastStatus("success")
+        tracking = self.track_heads({MOVED.head: [saved()]})
+        with tracking as posts, self.budgeted(review.call, pushes=nodes, calls=calls):
+            for run in range(1, 13):
+                with patch.dict(os.environ, GITHUB_RUN_NUMBER=str(run)):
+                    if review.main() == 0:
+                        break
+                self.assertPending()
+            covered = {r.split("...")[1][:40] for r in calls if "/compare/" in r and "per_page=100" in r}
+            self.assertEqual(covered, set(tips))
+            self.assertRevoked(posts, MOVED.head)
+            self.assertLastStatus("success")
 
     def test_draft_refreshes_success_after_checkpoint(self):
         head = MOVED.head
@@ -908,16 +911,14 @@ class VerifyCodexTests(unittest.TestCase):
         old = dict(oid=head, status=dict(contexts=[clue]))
         self.past["commits"] = history_page([dict(commit=old)])
 
-        def counted(route, payload=None):
-            review.remaining -= 1
+        def statuses(route, payload):
             if status_path(head) in route:
-                start = (int(route.partition("&page=")[2] or 1) - 1) * 100
-                return rows[start:start+100]
+                return rows[self.rest_page(route)]
             return dispatch(route, payload)
 
         with patch.dict(self.pr, draft=True), self.track_heads({head: rows}) as posts:
             dispatch = review.call
-            with mock_calls(counted):
+            with self.budgeted(statuses, enforce=False):
                 self.assertScan(1)
                 self.assertRevoked(posts, head)
                 self.assertTrue(review.batch_suffix(self.statuses[0]))
@@ -926,10 +927,9 @@ class VerifyCodexTests(unittest.TestCase):
                 self.assertEqual(posts[head], [review.shared_pending(head)] * 2)
 
     def test_repeated_foreign_successes_leave_budget_for_batches(self):
-        for count in (4, 22, 32):
-            self.reset_history()
-            self.foreign_history(0, count)
-        for size, count in product((16, 101), (100, 130, 136, 160, 165, 169, 300)):
+        small = product([0], (4, 22, 32))
+        large = product((16, 101), (100, 130, 136, 160, 165, 169, 300))
+        for size, count in chain(small, large):
             self.reset_history()
             self.foreign_history(size, count)
 
@@ -944,12 +944,7 @@ class VerifyCodexTests(unittest.TestCase):
             nodes.append(dict(commit=dict(oid=head, status=dict(contexts=[clue]))))
             self.data[status_path(head)] = [record.copy()]
 
-        def counted(route, payload=None):
-            if review.remaining <= 0:
-                raise ValueError("exhausted")
-            review.remaining -= 1
-            if route == "graphql" and "beforeCommit" in payload["query"]:
-                self.past["commits"] = page_for(nodes, payload["variables"], "commits", 100)
+        def crowded(route, payload):
             if count in (4, 22, 32, 100) and "/statuses?" in route and status_path(C.head) not in route:
                 path, _, page = route.partition("&page=")
                 if page == ("40" if count == 4 else "5"):
@@ -960,15 +955,16 @@ class VerifyCodexTests(unittest.TestCase):
                     return [self.report]
                 return [dict(user=OWNER, id=route)] * 100
             if count == 130 and status_path(C.head) in route:
-                start = (int(route.partition("&page=")[2] or 1) - 1) * 100
-                return (self.statuses + [dict(context=str(i)) for i in range(400)])[start:start+100]
+                rows = self.statuses + [dict(context=str(i)) for i in range(400)]
+                return rows[self.rest_page(route)]
             return self.github(route, payload)
 
+        counted = self.budgeted(crowded, commits=nodes)
         if explicit:
-            self.assertScan(0, mock_calls(counted))
+            self.assertScan(0, counted)
             self.assertOnlyStatus("success")
             return
-        with mock_calls(counted):
+        with counted:
             for _ in range(30):
                 if review.main() == 0:
                     break
@@ -986,22 +982,17 @@ class VerifyCodexTests(unittest.TestCase):
         self.data["/pulls/8"] = other
         calls = []
 
-        def crowded(route, payload=None):
-            if review.remaining <= 0:
-                raise ValueError("exhausted")
-            review.remaining -= 1
-            calls.append(route)
+        def crowded(route, payload):
             if status_path(C.head) in route:
-                start = (int(route.partition("&page=")[2] or 1) - 1) * 100
                 rows = self.statuses[:-1] + [dict(context=str(i)) for i in range(300)] + self.statuses[-1:]
-                return rows[start:start+100]
+                return rows[self.rest_page(route)]
             if "/issues/7/comments" in route:
                 return [dict(user=OWNER, id=len(calls))] * 100
             return dispatch(route, payload)
 
         with self.track_heads({MOVED.head: [saved(candidate=OTHER_MOVED)]}) as posts:
             dispatch = review.call
-            self.assertScan(1, mock_calls(crowded))
+            self.assertScan(1, self.budgeted(crowded, calls=calls))
         self.assertLessEqual(len(calls), review.REQUESTS)
         self.assertRevoked(posts, MOVED.head)
         self.assertEqual(self.writes[-1]["state"], "pending")
@@ -1011,7 +1002,7 @@ class VerifyCodexTests(unittest.TestCase):
         tip = MOVED.head
         self.past["pushes"] = history_page([dict(id="f", beforeCommit=dict(oid=tip))])
         for page in ({}, dict(total_commits=None)):
-            self.data[f"/compare/{C.base}...{tip}?per_page=100&page=1"] = page
+            self.data[self.compare_path(tip)] = page
             with self.track_heads({tip: [saved()]}) as posts:
                 self.assertScan(1)
                 self.assertRevoked(posts, tip)
@@ -1022,65 +1013,64 @@ class VerifyCodexTests(unittest.TestCase):
                  (32, 500, 300, False, 1), (1, 1186, 45, False, 1),
                  (1, 2601, 180, False, 1), (1, 4401, 145, False, 1), (1, 267, 12, False, 1),
                  (1, 14001, 280, False, 1), (1, 26, 32, True, 1), (1, 26, 8, False, 1), (1, 10, 8, False, 1)]
-        for total, count, rounds, blocked, peers in cases:
-            tips = [f"{i:040x}" for i in range(total)]
-            status = dict(contexts=[dict(context=review.CONTEXT, state="PENDING")])
-            nodes = [dict(id=h, beforeCommit=dict(oid=h, status=status)) for h in tips]
-            seen, ids, clues = set(), {}, {}
-            self.reset_history("failure" if blocked else None)
+        for case in cases:
+            self.nested_rotation(*case)
 
-            def api(route, payload=None):
-                review.remaining -= 1
-                if route == "graphql":
-                    v = payload["variables"]
-                    if "ids" in v:
-                        self.assertLessEqual(len(v["ids"]), 100)
-                        return dict(data=dict(nodes=[dict(oid=h, status=clues.get(h)) for h in v["ids"]]))
-                    if "beforeCommit" in payload["query"]:
-                        self.past["pushes"] = page_for(nodes, v, "pushes", 20)
-                if "/compare/" in route and "per_page=100" in route:
-                    tip = route.split("...")[1][:40]
-                    start = 100 * (int(route.split("=")[-1])-1)
-                    page = [dict(sha=h, node_id=h) for h in ids[tip][start:start+100]]
-                    return dict(base_commit=dict(sha=C.base), commits=page, total_commits=count)
-                if not blocked and status_path(C.head) in route:
-                    start = (int(route.split("&page=")[1])-1)*100 if "&page=" in route else 0
-                    return [dict(r, id=len(self.writes)-i, creator=WRITER)
-                            for i, r in enumerate(reversed(self.writes)) if start <= i < start+100]
-                if "/statuses?" in route:
-                    h = route.split("/")[-2]
-                    if count in (10, 26) and h in clues:
-                        path, _, page = route.partition("&page=")
-                        if page != ("20" if count == 10 else "9"):
-                            return [dict(context=page or "other")] * 100
-                        route = path
-                    seen.add(h)
-                return dispatch(route, payload)
+    def nested_rotation(self, total, count, rounds, blocked, peers):
+        tips = [f"{i:040x}" for i in range(total)]
+        status = dict(contexts=[dict(context=review.CONTEXT, state="PENDING")])
+        nodes = [dict(id=h, beforeCommit=dict(oid=h, status=status)) for h in tips]
+        seen, ids, clues = set(), {}, {}
+        self.reset_history("failure" if blocked else None)
 
-            for i, tip in enumerate(tips):
-                ids[tip] = [f"{1000+i*count+j:040x}" for j in range(count-1)] + [tip]
-                for head in ids[tip]:
-                    self.data[status_path(head)] = []
-            if count in (267, 26, 10):
-                for h in ids[tips[0]][:165 if count == 267 else count-2]:
-                    clues[h] = dict(contexts=[dict(context=review.CONTEXT, state="SUCCESS", targetUrl=None)])
-                    self.data[status_path(h)] = [saved(candidate=OTHER_PR)]
-            lost = ids[tips[-1]][-2]
-            with self.track_heads({lost: [saved()]}) as posts:
-                dispatch = review.call
-                # 后续四个 PR 各留 16 次请求。
-                budget = 176 if count in (1186, 2601) else 240
-                pulls = [self.pr, self.pr_at(MOVED.head, number=8)][:peers]
-                with mock_calls(api), patch.object(review, "REQUESTS", budget), self.routes({PULLS: pulls}):
-                    # 仅首位有足够额度，按实际排首位的序号核验。
-                    for run in range(1, rounds+1, peers):
-                        with patch.dict(os.environ, GITHUB_RUN_NUMBER=str(run)):
-                            if not review.main() and not blocked:
-                                break
-                        self.assertGreaterEqual(review.remaining, 0)
-                self.assertRevoked(posts, lost)
-                self.assertTrue(all(set(group[:-1]) <= seen for group in ids.values()))
-                self.assertEqual(self.statuses[0]["state"], "failure" if blocked else "success")
+        def api(route, payload):
+            if route == "graphql" and "ids" in payload["variables"]:
+                batch = payload["variables"]["ids"]
+                self.assertLessEqual(len(batch), 100)
+                return dict(data=dict(nodes=[dict(oid=h, status=clues.get(h)) for h in batch]))
+            if "/compare/" in route and "per_page=100" in route:
+                tip = route.split("...")[1][:40]
+                page = [dict(sha=h, node_id=h) for h in ids[tip][self.rest_page(route)]]
+                return self.comparison(page, count)
+            if not blocked and status_path(C.head) in route:
+                page = self.rest_page(route)
+                return [dict(r, id=len(self.writes)-i, creator=WRITER)
+                        for i, r in enumerate(reversed(self.writes)) if page.start <= i < page.stop]
+            if "/statuses?" in route:
+                h = route.split("/")[-2]
+                if count in (10, 26) and h in clues:
+                    path, _, page = route.partition("&page=")
+                    if page != ("20" if count == 10 else "9"):
+                        return [dict(context=page or "other")] * 100
+                    route = path
+                seen.add(h)
+            return dispatch(route, payload)
+
+        for i, tip in enumerate(tips):
+            ids[tip] = [f"{1000+i*count+j:040x}" for j in range(count-1)] + [tip]
+            for head in ids[tip]:
+                self.data[status_path(head)] = []
+        if count in (267, 26, 10):
+            for h in ids[tips[0]][:165 if count == 267 else count-2]:
+                clues[h] = dict(contexts=[dict(context=review.CONTEXT, state="SUCCESS", targetUrl=None)])
+                self.data[status_path(h)] = [saved(candidate=OTHER_PR)]
+        lost = ids[tips[-1]][-2]
+        with self.track_heads({lost: [saved()]}) as posts:
+            dispatch = review.call
+            # 后续四个 PR 各留 16 次请求。
+            budget = 176 if count in (1186, 2601) else 240
+            pulls = [self.pr, self.pr_at(MOVED.head, number=8)][:peers]
+            history = self.budgeted(api, pushes=nodes, enforce=False)
+            with history, patch.object(review, "REQUESTS", budget), self.routes({PULLS: pulls}):
+                # 仅首位有足够额度，按实际排首位的序号核验。
+                for run in range(1, rounds+1, peers):
+                    with patch.dict(os.environ, GITHUB_RUN_NUMBER=str(run)):
+                        if not review.main() and not blocked:
+                            break
+                    self.assertGreaterEqual(review.remaining, 0)
+            self.assertRevoked(posts, lost)
+            self.assertTrue(all(set(group[:-1]) <= seen for group in ids.values()))
+            self.assertEqual(self.statuses[0]["state"], "failure" if blocked else "success")
 
     def test_timeout_after_write_and_source_move(self):
         moved = self.pr_at(MOVED.head)
@@ -1129,7 +1119,7 @@ class VerifyCodexTests(unittest.TestCase):
     def test_racing_renewal_survives_failed_withdrawal(self):
         for lost in (False, True):
             self.reset_history()
-            self.assertScan(1, self.race_success(renewal(LATE, id=44), lost=lost), timeout_on("withdraw"))
+            self.assertScan(1, self.race_post(renewal(LATE, id=44), lost=lost), timeout_on("withdraw"))
             self.assertRenewal()
 
     def test_unknown_history_blocks_approval(self):
@@ -1424,27 +1414,42 @@ class VerifyCodexTests(unittest.TestCase):
         details = iter([moved, moved, self.other])
         self.check_withdrawal(1, self.routes({PULLS: [self.other]}), scripted_reads({"/pulls/8": details}))
 
-    def race_success(self, competing, *, lost=False):
+    def race_post(self, competing=None, *, lost=False, state="success", advance=None):
         def post(route, payload=None):
-            success = payload and payload.get("state") == "success"
-            if success:
+            first = payload and payload.get("state") == state and not self.writes
+            if first and competing:
                 self.statuses.insert(0, competing.copy())
             result = self.github(route, payload)
-            if success and lost:
+            if self.writes and (advance == "post" and first or advance == route):
+                self.data["/git/ref/heads/main"]["object"]["sha"] = self.pr["base"]["sha"] = "d" * 40
+            if first and lost:
                 raise TimeoutError
             return result
 
         return mock_calls(post)
 
+    @cases(initial=None, prior=(C, ALTERNATE, OTHER_PR), lost=(True, False))
+    def test_racing_renewal_invalidates_stale_failure(self, prior, lost):
+        self.early_review(True)
+        self.assertScan(1, self.race_post(renewal(id=44, candidate=prior), lost=lost, state="failure"))
+        self.assertRenewal()
+        self.check_replayed_summaries()
+
+    @cases(initial=None, advance=("post", "graphql"), lost=(False, True))
+    def test_withdraw_after_main_moves(self, advance, lost):
+        self.data["/git/ref/heads/main"]["object"]["sha"] = self.pr["base"]["sha"] = C.base
+        self.assertScan(1, self.race_post(renewal(id=44) if lost else None, lost=lost, advance=advance))
+        self.assertRenewal()
+
     @cases(initial=None, writer=(OWNER, WRITER), lost=(False, True))
     def test_concurrent_failure_wins(self, writer, lost):
-        self.assertScan(1, self.race_success(saved("failure", writer, id=44), lost=lost))
+        self.assertScan(1, self.race_post(saved("failure", writer, id=44), lost=lost))
         self.assertStates("success", "failure")
         self.assertOutcomeIn("local", "blocked")
 
     def test_concurrent_renewal_cannot_be_hidden_by_success(self):
         self.completed()
-        self.assertScan(1, self.race_success(renewal(LATE, id=44)))
+        self.assertScan(1, self.race_post(renewal(LATE, id=44)))
         self.assertRenewal()
         self.assertOutcome("unchanged")
 

@@ -17,6 +17,7 @@ SOURCE, FORK, OWNER = 1503368162, 1447253309, 304774077
 BOT, APP, ACTIONS = 199175422, 1144995, 41898282
 CONNECTOR = "chatgpt-codex-connector"
 CONTEXT = "Independent Codex Review"
+SHA = re.compile("[0-9a-f]{40}")
 HEADER = "<!-- codex-pull-request-review-summary -->"
 PRIOR = """query($number:Int!, $commits:String, $pushes:String){
  repository(owner:"shiyi-work",name:"duankou"){
@@ -143,11 +144,15 @@ class Candidate:
                     target_url=f"https://github.com/{ORG}/pull/{self.number}/files")
 
 
+def refs(pr):
+    return pr["number"], pr["base"]["sha"], pr["head"]["sha"]
+
+
 def listed_candidate(pr):
     # 列表中的合并 SHA 仅用于发现变化，不能据此放行。
     merge = pr.get("merge_commit_sha")
-    if isinstance(merge, str) and re.fullmatch("[a-f0-9]{40}", merge):
-        return Candidate(pr["number"], pr["base"]["sha"], pr["head"]["sha"], merge)
+    if isinstance(merge, str) and SHA.fullmatch(merge):
+        return Candidate(*refs(pr), merge)
     return None
 
 
@@ -169,7 +174,7 @@ def candidate(n):
         raise CandidateChanged("PR 归属已变")
     if pr.get("mergeable") is not True or not c:
         raise UnconfirmedCandidate(pr, detail=True)
-    require(c and all(re.fullmatch("[a-f0-9]{40}", sha or "") for sha in (c.base, c.head)), "提交格式异常")
+    require(c and all(SHA.fullmatch(sha or "") for sha in (c.base, c.head)), "提交格式异常")
     return c
 
 
@@ -309,8 +314,12 @@ def actions(status):
     return actor(status["creator"], ACTIONS, "github-actions[bot]")
 
 
+def written(status, expected):
+    return actions(status) and all(status.get(k) == v for k, v in expected.items())
+
+
 def needs_new_review(c, status):
-    return actions(status) and all(status.get(k) == v for k, v in c.status("pending", renew=True).items())
+    return written(status, c.status("pending", renew=True))
 
 
 def fresh_code_review(c, evidence, threshold):
@@ -380,7 +389,7 @@ def check_source(view, n, base, head, track):
     moved = view.get("headRefOid")
     if moved != head:
         change = UnclearBinding("源提交已变")
-        if track and re.fullmatch("[a-f0-9]{40}", moved or ""):
+        if track and SHA.fullmatch(moved or ""):
             change.detail = Candidate(n, base, moved, "")
         raise change
 
@@ -410,13 +419,29 @@ def confirm_candidate(c):
     verify_base(c)
 
 
+def cutoff(c, records):
+    for item in records:
+        if needs_new_review(c, item):
+            return item, False
+        if not matches(c, item):
+            return None, True
+    return None, False
+
+
 def blocker(c, records):
-    failures = [s for s in records if s["state"] == "failure"]
-    if any(owner(s) for s in failures):
+    if any(s["state"] == "failure" and owner(s) for s in records):
         return "local"
-    for failure in failures:
-        old = previous_candidate(c.head, c.base, failure, ("failure",))
+    for i, s in enumerate(records):
+        if s["state"] != "failure":
+            continue
+        url, tagged, since = (s.get("target_url") or "").partition("#since-")
+        old = previous_candidate(c.head, c.base, dict(s, target_url=url), ("failure",))
         if old and old.number == c.number and old.base == c.base:
+            if tagged:
+                # 只忽略落盘时已错过重审的这条失败，继续查更早的阻断。
+                marker, changed = cutoff(old, records[i + 1:])
+                if changed or since != str(marker["id"] if marker else 0):
+                    continue
             return "blocked"
     return None
 
@@ -441,25 +466,27 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0)):
     try:
         saved = call(route, desired)
     except Exception:
-        if desired["state"] != "success":
+        if desired["state"] == "pending":
             raise
         saved = latest(c)
         if not saved:
             raise
         lost = True
     after = list(history(c))
-    require(all(saved.get(k) == v for k, v in desired.items()) and actions(saved)
-            and after and after[0]["id"] == saved["id"], "无法确认回写结果")
+    require(written(saved, desired) and after and written(after[0], desired)
+            and after[0]["id"] == saved["id"], "无法确认回写结果")
     if lost or after[1:] != before:
         blocked = blocker(c, after)
-        if desired["state"] == "success" or (blocked and desired["state"] != "failure"):
+        if desired["state"] != ("failure" if blocked else "pending"):
             restore = failure if blocked else c.status("pending", renew=True)
-            verify_base(c)
+            if desired["state"] != "success":
+                verify_base(c)
             require(latest(c) == after[0], "恢复阻断前状态已变")
             restored = call(route, restore)
-            require(actions(restored) and all(restored.get(k) == v for k, v in restore.items())
+            require(written(restored, restore)
                     and latest(c)["id"] == restored["id"], "无法恢复并发阻断")
         raise CandidateChanged("回写期间审查历史已变")
+    return after[0]
 
 
 def reconcile(n, expected_head, *, observed=None):
@@ -480,15 +507,7 @@ def decide(c, records):
     if blocked and prior["state"] == "failure":
         return blocked
     verify_tree(c)
-    # 从新到旧找可信重审时间，跳过延迟的成功或普通待定。
-    marker, changed = None, False
-    for item in records:
-        if needs_new_review(c, item):
-            marker = item
-            break
-        if not matches(c, item):
-            changed = True
-            break
+    marker, changed = cutoff(c, records)
     result = receipt(c)
     state, evidence = result
     returned = needs_return_marker(c, evidence, marker)
@@ -500,7 +519,9 @@ def decide(c, records):
     # 轮询或撤销不重置重审时间。
     renew = changed or returned or (marker is not None and marker is prior)
     desired = c.status(state, renew=renew and state == "pending")
-    unchanged = (prior and actions(prior) and all(prior.get(k) == v for k, v in desired.items())
+    if state == "failure" and not blocked:
+        desired["target_url"] += "#since-" + str(marker["id"] if marker else 0)
+    unchanged = (prior and written(prior, desired)
                  and not (returned and state == "pending"))
     # 沿用和新写成功均须二次核验。
     before, started = remaining, monotonic()
@@ -511,11 +532,16 @@ def decide(c, records):
         require(list(history(c)) == records and receipt(c) == result, "复核时状态已变")
     if unchanged:
         return "unchanged"
-    write_status(c, desired, prior, records, recheck_cost=(before - remaining, monotonic() - started))
-    confirm_candidate(c)
-    if state == "success":
-        require_unique(unique_head(c))
-        require(receipt(c) == result, "回写后审查摘要已变")
+    saved = write_status(c, desired, prior, records, recheck_cost=(before - remaining, monotonic() - started))
+    try:
+        confirm_candidate(c)
+        if state == "success":
+            require_unique(unique_head(c))
+            require(receipt(c) == result, "回写后审查摘要已变")
+    finally:
+        if state == "success" and read("/git/ref/heads/main")["object"]["sha"] != c.base:
+            write_status(c, c.status("pending", renew=True), saved)
+            raise CandidateChanged("回写后基线已变")
     return state
 
 
@@ -542,7 +568,7 @@ def suspended(n, head, base, last):
 
 
 def revocation_view(pr):
-    n, head, base = pr["number"], pr["head"]["sha"], pr["base"]["sha"]
+    n, base, head = refs(pr)
     try:
         return read(f"/pulls/{n}"), False
     except Exception:
@@ -570,7 +596,7 @@ def revoke(key, current, last, desired):
 
 def detail_key(pr):
     if eligible(pr):
-        return listed_candidate(pr) or Candidate(pr["number"], pr["base"]["sha"], pr["head"]["sha"], "")
+        return listed_candidate(pr) or Candidate(*refs(pr), "")
 
 
 def confirmed_candidate(pr):
@@ -596,8 +622,8 @@ def retire_replacement(key, current, from_list, last, old, observations):
 
 def retire(pr, observed=None, *, replacement=None, confirmed=(), moves=0, views=None):
     # 无可信记录也要核对各 PR 的新源。
-    n, head, base = pr["number"], pr["head"]["sha"], pr["base"]["sha"]
-    require(type(n) is int and n > 0 and re.fullmatch("[0-9a-f]{40}", head), "无效提交")
+    n, base, head = refs(pr)
+    require(type(n) is int and n > 0 and SHA.fullmatch(head), "无效提交")
     key = Candidate(n, base, head, "")
     previous = confirmed_candidate(replacement)
     try:
@@ -642,7 +668,7 @@ def withdraw(pr, observed=None, *, rechecked=None, transient=None, intermediate=
                 if not c or c.number != n or c.base != base or c.head in done:
                     continue
                 try:
-                    require(re.fullmatch("[a-f0-9]{40}", c.head), "无效提交")
+                    require(SHA.fullmatch(c.head), "无效提交")
                     done.add(c.head)
                     last = latest(c)
                     old = previous_candidate(c.head, base, last)
@@ -657,7 +683,7 @@ def withdraw_current(views, pr, observed, *, hint=None, switched=False, shared=F
                      intermediate=()):
     # 异常也记录首次候选，网络故障不算代码缺陷。
     n, head = pr["number"], pr["head"]["sha"]
-    require(type(n) is int and n > 0 and re.fullmatch("[0-9a-f]{40}", head), "无效提交")
+    require(type(n) is int and n > 0 and SHA.fullmatch(head), "无效提交")
     current, from_list = revocation_view(pr)
     shared = shared or from_list
     require(current["number"] == n, "PR 已变")
@@ -702,9 +728,9 @@ def withdraw_current(views, pr, observed, *, hint=None, switched=False, shared=F
             shared = True
     if shared:
         status = shared_pending(head)
-        if last and actions(last) and all(last.get(k) == v for k, v in status.items()):
+        if last and written(last, status):
             return
-    elif current.get("mergeable") is True and re.fullmatch("[0-9a-f]{40}", merge or ""):
+    elif current.get("mergeable") is True and SHA.fullmatch(merge or ""):
         c = Candidate(n, base, head, merge)
         # 首次比较两次观测，异常切换也要记录。
         same = (not unconfirmed and observed == c) if not last else matches(c, last) and seen in (None, c)
@@ -721,7 +747,7 @@ def withdraw_current(views, pr, observed, *, hint=None, switched=False, shared=F
         # 切回旧候选也须重审。
         changed = switched or any(c and c.merge and not matches(c, last) for c in (seen, key))
         status = suspended(n, head, base, {} if changed or not last else last)
-        if last and actions(last) and all(last.get(k) == v for k, v in status.items()):
+        if last and written(last, status):
             return
     require(read("/git/ref/heads/main")["object"]["sha"] == os.environ["GITHUB_SHA"] == base
             and latest(key) == last, "回写前基线或状态已变")
@@ -769,7 +795,7 @@ class HistoryPending(ValueError):
 
 
 def previous_heads(pr, events):
-    n, base, source = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
+    n, base, source = refs(pr)
     cursors = {"commits": None, "pushes": None}
     while cursors:
         if any(cursors.values()):
@@ -823,8 +849,8 @@ def ancestors(base, tip, first, segment):
 
 
 def retire_previous(pr, outer):
-    n, base, source = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
-    require(re.fullmatch("[0-9a-f]{40}", source), "无效提交")
+    n, base, source = refs(pr)
+    require(SHA.fullmatch(source), "无效提交")
     observed = unconfirmed = change = None
     incomplete = False
     heads, events, intermediate = {}, [], []
@@ -832,7 +858,7 @@ def retire_previous(pr, outer):
     def collect(rows):
         nonlocal incomplete
         for commit in rows:
-            if not commit or not re.fullmatch("[a-f0-9]{40}", commit["oid"]):
+            if not commit or not SHA.fullmatch(commit["oid"]):
                 incomplete = True
             elif commit["oid"] != source and (commit.get("status") or commit["oid"] not in heads):
                 heads[commit["oid"]] = commit
