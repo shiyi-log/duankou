@@ -136,7 +136,7 @@ class VerifyCodexTests(unittest.TestCase):
         for stub in (mock_calls(self.github), patch("builtins.print"),
                      patch.dict(os.environ, GITHUB_REPOSITORY=review.ORG, GITHUB_REF="refs/heads/main",
                                 GITHUB_REPOSITORY_ID="1503368162", GITHUB_SHA=C.base,
-                                GITHUB_EVENT_NAME="issue_comment", GH_TOKEN="offline")):
+                                GITHUB_EVENT_NAME="issue_comment", GITHUB_RUN_NUMBER="1", GH_TOKEN="offline")):
             stub.start()
             self.addCleanup(stub.stop)
 
@@ -702,6 +702,7 @@ class VerifyCodexTests(unittest.TestCase):
                         self.assertScan(1)
                 self.assertTrue(posts[head])
             self.assertFalse(self.writes)
+        self.assertEqual(review.offset(3), 0)
 
     def test_unbounded_fallback_stops_without_approval(self):
         nodes = self.long_history()
@@ -792,8 +793,9 @@ class VerifyCodexTests(unittest.TestCase):
         for head in records:
             self.assertEqual(posts[head], [review.shared_pending(head)])
 
-        with patch.object(review, "remaining", 90):
-            self.assertRaises(ValueError, next, review.previous_heads(self.pr, []))
+        with patch.object(review, "remaining", 90), patch.object(review, "read") as read:
+            list(review.previous_heads(self.pr, []))
+            read.assert_not_called()
 
     def test_racing_renewal_survives_failed_withdrawal(self):
         with self.race_success(renewal(LATE, id=44)), patch.object(review, "withdraw", side_effect=TimeoutError):

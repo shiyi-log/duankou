@@ -708,11 +708,12 @@ def reserve():
     require(remaining > 110 and monotonic() + 100 < deadline, "预留撤销额度")
 
 
+def offset(count):
+    return (int(os.environ.get("GITHUB_RUN_NUMBER", "1")) - 1) % (count or 1)
+
+
 def rotate(items):
-    if not items:
-        return []
-    run = int(os.environ.get("GITHUB_RUN_NUMBER", "1"))
-    start = (run - 1) % ((len(items) + 31) // 32) * 32
+    start = offset((len(items) + 31) // 32) * 32
     return items[start:start + 32]
 
 
@@ -721,7 +722,8 @@ def previous_heads(pr, events):
     tips = set()
     cursors = {"commits": None, "pushes": None}
     while cursors:
-        reserve()
+        if any(cursors.values()):
+            reserve()
         data = call("graphql", {"query": PRIOR, "variables": dict(cursors, number=n)})
         require(not data.get("errors"), "无法查询旧提交")
         snapshot = data["data"]["repository"]["pullRequest"]
@@ -926,7 +928,8 @@ def main():
         print(f"无法列出 PR ({type(error).__name__})", file=sys.stderr)
         withdraw_after_list_error()
         return 1
-    for pr in sorted(pulls, key=lambda p: not eligible(p)):
+    i = offset(len(pulls))
+    for pr in sorted(pulls[i:] + pulls[:i], key=lambda p: not eligible(p)):
         n = pr["number"]
         try:
             # 外部作者从未具备本项目成功绑定的资格，但其当前提交仍须检查复用。
