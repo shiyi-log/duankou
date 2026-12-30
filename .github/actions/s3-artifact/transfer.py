@@ -154,8 +154,12 @@ def extract(archive, root, written):
             if target.resolve() != target or target in written:
                 raise ValueError("Linked or duplicate output path")
             target.parent.mkdir(parents=True, exist_ok=True)
-            with z.open(entry) as src, target.open("wb") as dst:
-                shutil.copyfileobj(src, dst)
+            # Publish a complete file only. link() fails atomically if any entry already exists.
+            with tempfile.TemporaryDirectory(dir=target.parent) as staging:
+                pending = Path(staging) / "partial"
+                with z.open(entry) as src, pending.open("xb") as dst:
+                    shutil.copyfileobj(src, dst)
+                os.link(pending, target)
             written.add(target)
 
 
@@ -193,7 +197,7 @@ def main():
     sys.path.insert(0, env["ARTIFACT_LIB"])
     import boto3
     from botocore.config import Config
-    from botocore.exceptions import ConnectionClosedError, ReadTimeoutError, ResponseStreamingError
+    from botocore.exceptions import ConnectionClosedError, IncompleteReadError, ReadTimeoutError, ResponseStreamingError
     if not all(env.get(k) for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")):
         raise ValueError("Missing temporary AWS credentials")
 
@@ -202,7 +206,8 @@ def main():
         return boto3.client("s3", region_name=env["ARTIFACT_REGION"], config=Config(retries=retries))
 
     uncertain = (ConnectionClosedError, ReadTimeoutError, TimeoutError, ConnectionError)
-    run(storage(client), uncertain, uncertain + (ResponseStreamingError,))
+    # StreamingBody reports early EOF separately from a protocol interruption.
+    run(storage(client), uncertain, uncertain + (ResponseStreamingError, IncompleteReadError))
 
 
 def storage(client):

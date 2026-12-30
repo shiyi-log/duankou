@@ -228,6 +228,40 @@ class Transfer(Workflow):
             with self.assertRaises(ValueError):
                 transfer.extract(archive, self.dest, set())
 
+    def test_extract_never_overwrites_files_or_hard_links(self):
+        (self.source / "file").write_bytes(b"new")
+        self.send()
+        original = self.folder / "original"
+        original.write_bytes(b"keep")
+        for linked in (False, True):
+            with self.subTest(linked=linked):
+                self.dest = self.folder / ("hardlink" if linked else "existing")
+                self.dest.mkdir()
+                target = self.dest / "file"
+                if linked:
+                    os.link(original, target)
+                else:
+                    target.write_bytes(b"keep")
+                with self.assertRaises(FileExistsError):
+                    self.receive()
+                self.assertEqual(target.read_bytes(), b"keep")
+                self.assertEqual(original.read_bytes(), b"keep")
+                self.assertEqual(target.samefile(original), linked)
+
+    def test_extract_discards_partial_file_before_retry(self):
+        (self.source / "file").write_bytes(b"complete")
+        self.send()
+
+        def interrupt(src, dst):
+            dst.write(src.read(1))
+            raise OSError("write interrupted")
+
+        with patch.object(transfer.shutil, "copyfileobj", interrupt), self.assertRaisesRegex(OSError, "interrupted"):
+            self.receive()
+        self.assertEqual(list(self.dest.iterdir()), [])
+        self.receive()
+        self.assertEqual((self.dest / "file").read_bytes(), b"complete")
+
     def test_glob_roots_and_metadata(self):
         for name in ("a.txt", "b.txt", "ignore.log"):
             (self.source / name).write_text("ok")

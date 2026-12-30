@@ -3,6 +3,8 @@
 import hashlib
 import io
 import json
+import sys
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
@@ -155,7 +157,7 @@ class Recovery(Workflow):
                 self.assertEqual(len(self.store.puts), 1)
                 self.assertFalse(self.store.reads or self.outputs.exists())
 
-    def test_interrupted_stream_reopens_only_the_exact_object_and_closes_each_body(self):
+    def check_interrupted_stream(self, error, upload):
         get = self.store.get_object
         streams = []
 
@@ -165,7 +167,7 @@ class Recovery(Workflow):
             streams.append(body)
             if len(streams) <= failures:
                 body.read(2)
-                body.read = Mock(side_effect=ConnectionResetError)
+                body.read = Mock(side_effect=error)
             return response
 
         for failures in (3, 1):
@@ -173,16 +175,38 @@ class Recovery(Workflow):
             self.store.puts.clear()
             self.store.reads.clear()
             streams.clear()
+            self.sleep.reset_mock()
             with self.subTest(failures=failures), patch.object(self.store, "get_object", interrupted):
                 if failures == 3:
-                    with self.assertRaises(ConnectionResetError):
-                        self.execute("upload")
+                    with self.assertRaises(error):
+                        upload()
                     self.assertFalse(self.outputs.exists())
                 else:
-                    self.upload()
+                    upload()
+                    self.assertIn("artifact-sha256=" + sha(self.store.objects[KEY][0]), self.outputs.read_text())
                 self.assertEqual(self.store.reads, [KEY] * min(3, failures + 1))
+                self.assertEqual(self.sleep.call_count, min(2, failures))
                 self.assertTrue(all(body.closed for body in streams))
                 self.assertEqual(len(self.store.puts), 1)
+
+    def test_interrupted_stream_reopens_only_the_exact_object_and_closes_each_body(self):
+        self.check_interrupted_stream(ConnectionResetError, self.upload)
+
+    def test_sdk_incomplete_read_retries_only_get(self):
+        # botocore raises a distinct exception on EOF before Content-Length.
+        class IncompleteReadError(Exception):
+            pass
+
+        errors = SimpleNamespace(ConnectionClosedError=ConnectionError, ReadTimeoutError=TimeoutError,
+                                 ResponseStreamingError=OSError, IncompleteReadError=IncompleteReadError)
+        sdk = {"boto3": Mock(), "botocore.config": Mock(), "botocore.exceptions": errors}
+        sdk["boto3"].client.return_value = self.store
+        self.env.update(ARTIFACT_LIB="offline", ARTIFACT_OP="release-upload",
+                        AWS_ACCESS_KEY_ID="mock", AWS_SECRET_ACCESS_KEY="mock", AWS_SESSION_TOKEN="mock")
+        with patch.dict(sys.modules, sdk), patch.object(sys, "path", sys.path[:]):
+            self.check_interrupted_stream(IncompleteReadError, transfer.main)
+        configs = sdk["botocore.config"].Config.call_args_list
+        self.assertEqual([c.kwargs["retries"]["total_max_attempts"] for c in configs], [5, 1, 5, 1])
 
     def test_validation_error_never_retries_or_emits_a_receipt(self):
         get = self.store.get_object
