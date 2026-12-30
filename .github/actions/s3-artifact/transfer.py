@@ -301,7 +301,23 @@ def remove_empty(root, name, info):
     os.rmdir(name, dir_fd=root)
 
 
-def undo_output(parent, name, identity, quarantine, directory=False):
+def verify(parent, name, item, handles, links=1):
+    _, identity, size, expected = item
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    handles.callback(os.close, fd)
+    before = os.fstat(fd)
+    if not os.path.samestat(before, identity) or before.st_size != size or before.st_nlink != links:
+        raise ValueError("Changed output file")
+    checksum = hashlib.sha256()
+    while chunk := os.read(fd, min(size + 1, 1024 * 1024)):
+        checksum.update(chunk)
+        size -= len(chunk)
+    if size or checksum.digest() != expected or os.fstat(fd).st_ctime_ns != before.st_ctime_ns:
+        raise ValueError("Changed output contents")
+    return before
+
+
+def undo_output(parent, name, identity, quarantine, directory=False, item=None):
     held = secrets.token_hex(16)
     try:
         if not os.path.samestat(os.stat(name, dir_fd=parent, follow_symlinks=False), identity):
@@ -319,7 +335,12 @@ def undo_output(parent, name, identity, quarantine, directory=False):
         return
     removed = False
     try:
-        if os.path.samestat(os.stat(held, dir_fd=quarantine, follow_symlinks=False), identity):
+        info = os.lstat(held, dir_fd=quarantine)
+        if os.path.samestat(info, identity):
+            # An in-place edit keeps the inode. Restore it on any uncertainty.
+            if item:
+                with ExitStack() as handles:
+                    verify(quarantine, held, item, handles, info.st_nlink)
             (os.rmdir if directory else os.unlink)(held, dir_fd=quarantine)
             removed = True
     except OSError as error:
@@ -399,24 +420,9 @@ def commit_download(dest, root, source, staged, cleanup, staging, private, quara
                 return
             raise
         try:
-            undo_output(fd, path.name, identity, quarantine, directory)
+            undo_output(fd, path.name, identity, quarantine, directory, staged.get(dest / path))
         finally:
             os.close(fd)
-
-    def verify(parent, name, item, handles, links=1):
-        _, identity, size, expected = item
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        handles.callback(os.close, fd)
-        before = os.fstat(fd)
-        if not os.path.samestat(before, identity) or before.st_size != size or before.st_nlink != links:
-            raise ValueError("Changed output file")
-        checksum = hashlib.sha256()
-        while chunk := os.read(fd, min(size + 1, 1024 * 1024)):
-            checksum.update(chunk)
-            size -= len(chunk)
-        if size or checksum.digest() != expected or os.fstat(fd).st_ctime_ns != before.st_ctime_ns:
-            raise ValueError("Changed output contents")
-        return before
 
     with ExitStack() as rollback:
         for target, item in staged.items():
@@ -438,7 +444,8 @@ def commit_download(dest, root, source, staged, cleanup, staging, private, quara
                             linked = current
                     except OSError:
                         pass
-                    undo_output(fd, target.name, linked, quarantine)
+                    undo_output(fd, target.name, linked, quarantine,
+                                item=item if os.path.samestat(linked, identity) else None)
 
                 try:
                     os.link(pending, target.name, src_dir_fd=source, dst_dir_fd=fd, follow_symlinks=False)

@@ -1,4 +1,6 @@
 """Shared offline workflow context and paginated in-memory object inventory."""
+from contextlib import contextmanager
+from itertools import product
 from pathlib import Path
 import tempfile
 import unittest
@@ -54,7 +56,7 @@ class Inventory:
             yield page
 
 
-class Workflow(unittest.TestCase):
+class ArtifactTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -70,20 +72,54 @@ class Workflow(unittest.TestCase):
             GITHUB_REF="refs/heads/main", GITHUB_EVENT_NAME="push", GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1",
             RUNNER_TEMP=str(self.folder), ARTIFACT_BUCKET=BUCKET, ARTIFACT_REGION="ap-southeast-1", ARTIFACT_DAYS="7",
             ARTIFACT_PATH=str(self.source))
-        context = patch.object(transfer, "env", self.env)
-        context.start()
-        self.addCleanup(context.stop)
+        self.install(transfer, env=self.env)
+        self.sleep = Mock()
+
+    def install(self, target, **changes):
+        patcher = patch.multiple(target, **changes)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def intercept(self, method, effect):
+        return patch.object(self.store, method, wraps=getattr(self.store, method), side_effect=effect)
+
+    def reader(self, effect=None):
+        return self.intercept("get_object", effect)
+
+    def alter_read(self, change):
+        get = self.store.get_object
+
+        def changed(**kw):
+            result = get(**kw)
+            change(result)
+            return result
+
+        return self.reader(changed)
+
+    def assertNoReceipt(self):
+        self.assertFalse(self.outputs.exists())
+
+    def expect_error(self, error, reason=None):
+        return self.assertRaisesRegex(error, reason) if reason else self.assertRaises(error)
+
+    def mock_pages(self, pages):
+        return patch.object(self.store, "paginate", return_value=pages)
+
+    @contextmanager
+    def rejected_before_request(self, error=ValueError, reason=None, *, store=None):
+        if store is None:
+            store = Mock(spec=type(self.store))
+        with patch.object(self, "store", store), self.expect_error(error, reason):
+            yield store
+        self.assertEqual(store.mock_calls, [])
 
     def check_scope(self, *operations):
         changes = dict(ARTIFACT_BUCKET="legacy-bucket", ARTIFACT_REGION="us-east-1",
                        GITHUB_REPOSITORY="shiyi-log/duankou", GITHUB_REPOSITORY_ID="1447253309",
                        GITHUB_REF="refs/heads/other", GITHUB_EVENT_NAME="pull_request",
                        GITHUB_RUN_ID="../456", GITHUB_RUN_ATTEMPT="0", GITHUB_SHA="a" * 39)
-        for op in operations:
-            for k, value in changes.items():
-                with self.subTest(op=op, field=k), patch.dict(self.env, {k: value, "ARTIFACT_OP": op}):
-                    store = Mock()
-                    with self.assertRaises(ValueError):
-                        transfer.run(store)
-                    self.assertEqual(store.mock_calls, [])
-        self.assertFalse(self.outputs.exists())
+        for op, (field, value) in product(operations, changes.items()):
+            with self.subTest(op=op, field=field), patch.dict(self.env, {field: value, "ARTIFACT_OP": op}):
+                with self.rejected_before_request(store=Mock()) as store:
+                    transfer.run(store)
+        self.assertNoReceipt()

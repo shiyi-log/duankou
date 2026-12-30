@@ -1,9 +1,9 @@
 """Offline, independent build and recovery steps."""
 from itertools import chain, product, repeat
 from pathlib import Path
-from unittest.mock import DEFAULT, patch
+from unittest.mock import DEFAULT
 
-from test_recovery import ClientError, KEY, OTHER_RUN, OTHER_ATTEMPT, OTHER_SHA, ReleaseTest, sha
+from test_recovery import ClientError, KEY, OTHER_RUN, OTHER_ATTEMPT, OTHER_SHA, ReleaseTest, sha, variants
 
 
 class Preparation(ReleaseTest):
@@ -39,10 +39,6 @@ class Preparation(ReleaseTest):
             self.consume_receipt(self.env["EXPECTED_SHA256"])
         self.assertOnePut(reads=2)
 
-    def assertConflict(self, op):
-        with patch.dict(self.store.objects, {OTHER_RUN: None}):
-            self.rejected(op, "冲突")
-
     def test_preflight_retry_does_not_consume_write(self):
         self.assertTimeout("paginate", "stage")
         self.assertConflict("stage")
@@ -60,10 +56,9 @@ class Preparation(ReleaseTest):
         write = dict(GITHUB_RUN_ATTEMPT=["2"], ARTIFACT_DAYS=["7"])
         read = dict(WRITE_STATE=["", "failure", "skipped", "accepted", "uncertain"])
         for op, extra in (("stage", write), ("upload", write), ("recover", read)):
-            for field, values in (cases | extra).items():
-                for value in values:
-                    with self.subTest(op=op, field=field):
-                        self.rejected(op, error=(RuntimeError, ValueError), **{"WRITE_STATE": "success", field: value})
+            for field, value in variants(cases | extra):
+                with self.subTest(op=op, field=field):
+                    self.rejected(op, error=(RuntimeError, ValueError), **{"WRITE_STATE": "success", field: value})
         self.assertNoWrite()
 
     def test_prepared_zip_is_exclusive_and_immutable(self):

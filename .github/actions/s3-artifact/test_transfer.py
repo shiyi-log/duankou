@@ -751,27 +751,39 @@ class Transfer(ArtifactTest):
         self.assertEqual(list(first.parent.iterdir()), [first])
         self.assertEqual(list(first.parent.parent.iterdir()), [first.parent])
 
+    def keep_edit(self, path, data):
+        with self.assertRaises(FileExistsError):
+            self.receive()
+        self.assertEqual(path.read_bytes(), data)
+        path.rename(self.folder / (self.dest.name + ".saved"))
+
     def test_cleanup_failure_rolls_back_batch(self):
         self.put_zip("one", "two")
         move, remove = transfer.scope.rename_exclusive, os.rmdir
-        for case in ("link", "directory", "replace", "edit", "extra", "final-lost", "final-edit", "final-replace"):
+        for case in ("link", "directory", "replace", "edit", "extra", "final-lost", "final-edit", "final-replace",
+                     "rollback-edit"):
             self.fresh_destination(case)
             final, _, mode = case.rpartition("-")
             first, second = self.dest / "one", self.dest / "two"
             triggered = False
 
+            def change():
+                if mode == "edit":
+                    first.write_bytes(b"bad")
+                elif mode == "replace":
+                    self.source_file(b"keep").replace(first)
+
             def interrupt(src, name, dst, held):
                 nonlocal triggered
+                if final == "rollback" and name == "one":
+                    change()
                 target = name == "1" if mode == "link" else len(name) == 32
                 if not final and target and not triggered and first.exists() and second.exists():
                     triggered = True
-                    if mode == "replace":
-                        self.source_file(b"keep").replace(first)
+                    change()
                     if mode == "extra":
                         (self.dest / name / "concurrent").write_bytes(b"keep")
-                    elif mode == "edit":
-                        first.write_bytes(b"bad")
-                    else:
+                    elif mode != "edit":
                         raise OSError("cleanup")
                 move(src, name, dst, held)
 
@@ -780,16 +792,13 @@ class Transfer(ArtifactTest):
                 remove(name, dir_fd=dir_fd)
                 if final and not triggered and os.path.samestat(os.fstat(dir_fd), self.dest.stat()):
                     triggered = True
-                    if mode == "lost":
+                    if mode == "lost" or final == "rollback":
                         raise TimeoutError("removed")
-                    if mode == "edit":
-                        first.write_bytes(b"bad")
-                    else:
-                        self.source_file(b"keep").replace(first)
+                    change()
 
             with self.subTest(case=case):
-                error = ValueError if case in ("edit", "extra", "final-edit", "final-replace") else OSError
-                if case == "final-lost":
+                error = ValueError if final or mode in ("edit", "extra") else OSError
+                if mode == "lost":
                     error = TimeoutError
                 with patch("transfer.scope.rename_exclusive", interrupt), patch("os.rmdir", finish), \
                         patch("builtins.print") as log:
@@ -799,18 +808,17 @@ class Transfer(ArtifactTest):
                 self.assertTrue(triggered)
                 self.assertFalse(second.exists())
                 if mode == "replace":
-                    with self.assertRaises(FileExistsError):
-                        self.receive()
-                    self.assertEqual(first.read_bytes(), b"keep")
                     self.assertPaths(first)
-                elif mode == "extra":
+                    self.keep_edit(first, b"keep")
+                if mode == "extra":
                     self.assertFalse(first.exists())
                     kept, = self.dest.glob("*/concurrent")
                     self.assertEqual(kept.read_bytes(), b"keep")
-                    self.retry_files("one", "two")
                 else:
+                    if mode == "edit":
+                        self.keep_edit(first, b"bad")
                     self.assertPaths()
-                    self.retry_files("one", "two")
+                self.retry_files("one", "two")
 
     def test_replacement_after_rollback_stat_survives(self):
         original = os.stat
@@ -851,6 +859,8 @@ class Transfer(ArtifactTest):
                 with self.assertRaises(ValueError):
                     self.receive()
                 self.assertEqual(calls.call_count, count)
+                if when == "after":
+                    self.keep_edit(self.dest / "one", b"bad")
                 self.assertFalse((self.dest / "one").exists() or (self.dest / "two").exists())
                 if when == "second":
                     kept, = self.dest.glob("*/0")
@@ -955,7 +965,8 @@ class Transfer(ArtifactTest):
                 if replace:
                     self.assertEqual(first.read_bytes(), b"other")
                 else:
-                    self.assertPaths()
+                    self.keep_edit(first, b"x" * len(NESTED[0]))
+                    self.assertEqual(set(self.dest.rglob("*")), {first.parent, first.parent.parent})
                     self.retry_files(*NESTED)
 
     def test_merge_second_failure_allows_clean_retry(self):
