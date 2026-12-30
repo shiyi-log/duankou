@@ -842,6 +842,7 @@ def retire_previous(pr, outer):
     key = Candidate(n, base, source, "")
     checkpoint, verified = None, set()
     tips = list(dict.fromkeys(tip for _, tip in events))
+    start = remaining
     try:
         markers = list(history(key)) if tips or len(heads) > 16 or remaining < 100 else []
         for row in markers:
@@ -852,6 +853,7 @@ def retire_previous(pr, outer):
                     verified.add(suffix)
     except Exception:
         incomplete, markers = True, []
+    pages_cost = max(0, start - remaining - 1)
     blocked = markers and markers[0]["state"] == "failure"
     # 完成所有强推批次前只能写待定。完成后轮查历史，处理延迟回写。
     completed, span = [], outer
@@ -901,37 +903,15 @@ def retire_previous(pr, outer):
             break
     if final_batch or len(scanned) < len(tips):
         checkpoint = stamp("tips", scanned)
-    # 优先回查明确成功，超额线索按实际状态分批核验。
-    known, unknown, cached = [], [], []
-    for head, item in heads.items():
-        urgent = priority(item, n)
-        if urgent is not None:
-            (known if urgent else unknown).append(head)
-    # 优先保证已知成功及本轮核验有额度，缩小新批次与回查批次。
-    cost = (sum("node" in heads[h] for h in unknown) + 99) // 100
-    if len(known) + cost > remaining - 80:
-        known, unknown = [], known + unknown
-    available = remaining - len(known) - cost
-    width = 64 if available >= 160 else 32 if available >= 128 else min(16, max(1, available - 54))
-    refresh = min(width, 32, max(1, available - 80))
-    while len(unknown) > width:
-        group = unknown[:width]
-        mark = stamp("states", [heads[h] for h in group])
-        if mark not in verified:
-            # 已有失败时不能用进度覆盖它。按工作流序号轮查后批，仅做撤销。
-            if blocked:
-                group.extend(rotate(unknown[width:], refresh, span))
-            checkpoint, unknown = mark, group
-            break
-        cached.extend(group)
-        unknown = unknown[width:]
     # compare 没有状态。回查按节点分页，与新批次宽度无关。
-    nodes = [h for h in cached if "node" in heads[h]]
+    known, unknown, cached = [], [], []
+    clues = {}
+    nodes = [h for h in heads if heads[h].get("node")]
     for i in range(0, len(nodes), 100):
         extra = nodes[i:i+100]
         try:
             query = "query($ids:[ID!]!){nodes(ids:$ids){... on Commit{oid status{contexts{context state targetUrl}}}}}"
-            reserve(20 + len(known))
+            reserve(20)
             ids = [heads[h]["node"] for h in extra]
             data = call("graphql", dict(query=query, variables=dict(ids=ids)))
             rows = data["data"]["nodes"]
@@ -941,10 +921,38 @@ def retire_previous(pr, outer):
                     items = row["status"]["contexts"]
                     require(type(items) is list and all(isinstance(s["context"], str) and s["context"]
                             and isinstance(s["state"], str) and s["state"] for s in items), "状态缺失")
-            known.extend([r["oid"] for r in rows if priority(r, n)])
+            clues.update((r["oid"], r) for r in rows if priority(r, n))
         except Exception:
             known.extend(extra)
             incomplete = True
+    # 优先回查明确成功，超额线索按实际状态分批核验。
+    for head, item in heads.items():
+        urgent = priority(item, n)
+        if urgent is not None:
+            (known if urgent else unknown).append(head)
+    # 优先保证已知成功及本轮核验有额度，缩小新批次与回查批次。
+    if len(known) + len(clues) + 10 * pages_cost > remaining - 80:
+        heads.update(clues)
+        known, unknown = [], known + unknown
+    else:
+        known.extend(clues)
+    available = remaining - len(known)
+    width = 64 if available >= 160 else 32 if available >= 128 else min(16, max(1, available - 54))
+    # 每多一页，核验、写入前复查及保留的撤销额度合计多十次请求。
+    budget = available - 60 - 10 * pages_cost
+    width = min(width, max(1, budget))
+    refresh = min(width, 32, max(1, budget - width))
+    while len(unknown) > width:
+        group = unknown[:width]
+        mark = stamp("states", [heads[h] if priority(heads[h], n) else h for h in group])
+        if mark not in verified:
+            # 已有失败时不能用进度覆盖它。按工作流序号轮查后批，仅做撤销。
+            if blocked:
+                group.extend(rotate(unknown[width:], refresh, span))
+            checkpoint, unknown = mark, group
+            break
+        cached.extend(group)
+        unknown = unknown[width:]
     # 若成功线索过多，逐轮改变检查起点，仍须在全部验证后才能放行。
     first = 32 * offset((len(known) + 31) // 32, span)
     for head in dict.fromkeys(known[first:] + known[:first] + unknown + rotate(cached, refresh, span)):

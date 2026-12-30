@@ -868,7 +868,7 @@ class VerifyCodexTests(unittest.TestCase):
                 self.assertLastStatus("success")
 
     def test_repeated_foreign_successes_leave_budget_for_batches(self):
-        for size, count in product((16, 101), (160, 165, 169, 300)):
+        for size, count in product((16, 101), (130, 160, 165, 169, 300)):
             self.reset_history()
             self.foreign_history(size, count)
 
@@ -887,6 +887,9 @@ class VerifyCodexTests(unittest.TestCase):
             review.remaining -= 1
             if route == "graphql" and "beforeCommit" in payload["query"]:
                 self.past["commits"] = page_for(nodes, payload["variables"], "commits", 100)
+            if count == 130 and status_path(C.head) in route:
+                start = (int(route.partition("&page=")[2] or 1) - 1) * 100
+                return (self.statuses + [dict(context=str(i)) for i in range(400)])[start:start+100]
             return self.github(route, payload)
 
         with mock_calls(counted):
@@ -955,12 +958,12 @@ class VerifyCodexTests(unittest.TestCase):
     def test_nested_rotation_and_costly_tips(self):
         cases = [(64, 5, 4, True, 1), (64, 5, 8, True, 2), (32, 500, 448, True, 1),
                  (32, 500, 300, False, 1), (1, 1186, 45, False, 1),
-                 (1, 2601, 180, False, 1), (1, 4401, 145, False, 1)]
+                 (1, 2601, 180, False, 1), (1, 4401, 145, False, 1), (1, 267, 12, False, 1)]
         for total, count, rounds, blocked, peers in cases:
             tips = [f"{i:040x}" for i in range(total)]
             status = dict(contexts=[dict(context=review.CONTEXT, state="PENDING")])
             nodes = [dict(id=h, beforeCommit=dict(oid=h, status=status)) for h in tips]
-            seen, ids = set(), {}
+            seen, ids, clues = set(), {}, {}
             self.reset_history("failure" if blocked else None)
 
             def api(route, payload=None):
@@ -969,7 +972,7 @@ class VerifyCodexTests(unittest.TestCase):
                     v = payload["variables"]
                     if "ids" in v:
                         self.assertLessEqual(len(v["ids"]), 100)
-                        return dict(data=dict(nodes=[dict(oid=h, status=None) for h in v["ids"]]))
+                        return dict(data=dict(nodes=[dict(oid=h, status=clues.get(h)) for h in v["ids"]]))
                     if "beforeCommit" in payload["query"]:
                         self.past["pushes"] = page_for(nodes, v, "pushes", 20)
                 if "/compare/" in route and "per_page=100" in route:
@@ -989,6 +992,10 @@ class VerifyCodexTests(unittest.TestCase):
                 ids[tip] = [f"{1000+i*count+j:040x}" for j in range(count-1)] + [tip]
                 for head in ids[tip]:
                     self.data[status_path(head)] = []
+            if count == 267:
+                for h in ids[tips[0]][:165]:
+                    clues[h] = dict(contexts=[dict(context=review.CONTEXT, state="SUCCESS", targetUrl=None)])
+                    self.data[status_path(h)] = [saved(candidate=OTHER_PR)]
             lost = ids[tips[-1]][-2]
             with self.track_heads({lost: [saved()]}) as posts:
                 dispatch = review.call
