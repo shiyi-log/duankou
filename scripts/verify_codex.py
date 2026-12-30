@@ -337,7 +337,7 @@ def unique_head(c, prior=None, *, check_merge=True):
     for pr in pages("/pulls?state=open&base=main"):
         if pr["head"]["sha"] != c.head:
             if pr["number"] == c.number:
-                return False
+                raise UnclearBinding("PR 列表中的源提交已变")
             continue
         if pr["number"] != c.number or found or not eligible(pr):
             return False
@@ -580,6 +580,17 @@ def withdraw(pr, observed=None, *, hint=None, switched=False, shared=False, unco
     if not shared:
         try:
             shared = not unique_head(key, last, check_merge=not keep_marker)
+        except UnclearBinding:
+            # 列表仅提示换源。详情无法确认时，仍撤销原提交的放行。
+            try:
+                fresh = read(f"/pulls/{n}")
+                moved = fresh["number"] == n and fresh["head"]["sha"] != head
+            except Exception:
+                moved = False
+            if moved:
+                retire(pr, seen, replacement=fresh, confirmed=(observed, rechecked))
+                return
+            shared = True
         except Exception:
             # 无法确认唯一归属时只记录重审要求，包括首次核验和已有待定。
             shared = True
@@ -613,14 +624,15 @@ def withdraw(pr, observed=None, *, hint=None, switched=False, shared=False, unco
 
 def retire_previous(pr):
     # 两轮之间的快进和强制更新。GraphQL 仅筛选线索，撤销前重读可信的完整绑定。
-    n, base = pr["number"], pr["base"]["sha"]
+    n, base, source = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
+    require(re.fullmatch("[0-9a-f]{40}", source), "无效提交")
     cursors = {"commits": None, "pushes": None}
     checked = set()
     for _ in range(1000):
         data = call("graphql", {"query": PRIOR, "variables": dict(cursors, number=n)})
         require(not data.get("errors"), "无法查询旧提交")
         snapshot = data["data"]["repository"]["pullRequest"]
-        require(snapshot["baseRefOid"] == base, "主线已变")
+        require(snapshot["baseRefOid"] == base and snapshot.get("headRefOid") == source, "历史查询期间 PR 已变")
         for field, cursor in list(cursors.items()):
             page = snapshot[field]
             for node in page["nodes"]:
@@ -628,7 +640,7 @@ def retire_previous(pr):
                 if not commit or not commit["status"]:
                     continue
                 head = commit["oid"]
-                if head == snapshot["headRefOid"] or head in checked:
+                if head == source or head in checked:
                     continue
                 checked.add(head)
                 if not any(s["context"].lower() == CONTEXT.lower() and s["state"] == "SUCCESS"
@@ -640,7 +652,7 @@ def retire_previous(pr):
                 old = previous_candidate(head, base, last)
                 if old and old.number == n and last["state"] == "success":
                     current, _ = revocation_view(pr)
-                    require(current["head"]["sha"] == snapshot["headRefOid"], "撤销期间源提交已变")
+                    require(current["head"]["sha"] == source, "撤销期间源提交已变")
                     revoke(key, current, last, shared_pending(head))
             info = page["pageInfo"]
             if info["hasNextPage"]:
