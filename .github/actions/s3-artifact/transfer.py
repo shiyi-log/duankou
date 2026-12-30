@@ -582,6 +582,9 @@ def storage(client, wrapped=()):
                 yield
             except store.exceptions.ClientError as exc:
                 if exc.operation_name == operation:
+                    if operation == "PutObject" and service_code(exc) in (
+                            (409, "ConditionalRequestConflict"), (412, "PreconditionFailed")):
+                        raise release_handoff.Contended from exc
                     if transient(exc):
                         raise ConnectionError(operation) from exc
                     if operation == "GetObject" and service_code(exc) == (404, "NoSuchKey"):

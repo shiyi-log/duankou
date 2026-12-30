@@ -57,7 +57,7 @@ class Preparation(ReleaseTest):
         read = dict(WRITE_STATE=["", "failure", "skipped", "accepted", "uncertain"])
         for op, extra in (("stage", write), ("upload", write), ("recover", read)):
             for field, value in variants(cases | extra):
-                with self.case(op=op, field=field):
+                with self.case((op, field)):
                     self.reject(op, error=(RuntimeError, ValueError), **{"WRITE_STATE": "success", field: value})
         self.no_write()
 
@@ -74,10 +74,33 @@ class Preparation(ReleaseTest):
                 (412, "PreconditionFailed"), (503, "Unknown")]:
             self.prepare()
             with self.watch("put_object", ClientError(code, name)):
-                self.reject("stage", error=ClientError)
+                if code in (409, 412):
+                    self.reject("stage", "缺失")
+                else:
+                    self.reject("stage", error=ClientError)
             self.silent()
             self.reject("recover", "状态")
         self.false(self.s3.reads)
+
+    def test_contended(self):
+        self.s3.put_error = ClientError(412, "PreconditionFailed")
+        self.op("stage")
+        self.wrote(1)
+        self.silent()
+        self.op("recover", WRITE_STATE="success")
+        self.consume(self.s3.digest)
+        self.wrote(2)
+
+    def test_wrong_bytes(self):
+        self.s3.put_error = ClientError(409, "ConditionalRequestConflict")
+
+        def corrupt(r):
+            r["Body"].getbuffer()[0] = 0
+
+        with self.alter(corrupt):
+            self.reject("stage", "摘要")
+        self.wrote(1)
+        self.silent()
 
     def test_read_conflict(self):
         self.stage()
@@ -120,7 +143,7 @@ class Preparation(ReleaseTest):
                 name = "SlowDown" if code == 503 else "AccessDenied"
                 errors = (ClientError(code, name, api) for _ in range(failures))
                 fault = self.watch(method, chain(errors, repeat(DEFAULT)))
-                with self.case(op=op, method=method, code=code, failures=failures), fault as calls:
+                with self.case((op, method, code, failures)), fault as calls:
                     if expected:
                         self.reject(op, error=expected, ARTIFACT_PATH=str(dest))
                         self.calls(calls, failures)

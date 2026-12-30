@@ -14,7 +14,7 @@ import transfer
 from transfer import scope, release_handoff as handoff
 from artifact_fixture import BAD_SUFFIXES, BUCKET, PREFIX, SHA, Inventory, ArtifactTest, listing, missing_scope
 
-UPLOAD, DOWNLOAD = "upload", "download"
+PUT, GET = "upload", "download"
 
 
 TAG = "v1.3.1"
@@ -61,7 +61,7 @@ def offline_sdk(env, client, operation, *, connect=TimeoutError, stream=OSError)
             ConnectionClosedError=ConnectionError, ReadTimeoutError=TimeoutError,
             ResponseStreamingError=stream, IncompleteReadError=IncompleteReadError)
     sdk = {"boto3": Mock(), "botocore.config": Mock(), "botocore.exceptions": errors}
-    if operation == UPLOAD:
+    if operation == PUT:
         sdk["boto3.exceptions"] = SimpleNamespace(S3UploadFailedError=RuntimeError)
     sdk["boto3"].client.return_value = client
     env.update(ARTIFACT_LIB="offline", ARTIFACT_OP=operation,
@@ -163,16 +163,16 @@ class ReleaseTest(ArtifactTest):
             if op == "prepare":
                 return transfer.main()
             if self.single_job or op == "check":
-                if op != UPLOAD:
+                if op != PUT:
                     return transfer.run(self.s3)
                 self.prepare()
             store = transfer.storage(lambda _: self.s3)
-            if op in ("recover", DOWNLOAD):
+            if op in ("recover", GET):
                 self.false(hasattr(store, "put_object"))
             transfer.run(store)
 
     def upload(self):
-        self.op(UPLOAD)
+        self.op(PUT)
         self.eq(self.pin(self.out), {"artifact-id": KEY, "artifact-sha256": self.s3.digest})
         self.env["ARTIFACT_PATH"] = str(self.dest)
         return self.objects[KEY]
@@ -209,18 +209,18 @@ class Recovery(ReleaseTest):
         self.s3.put_error = TimeoutError()
         self.upload()
         self.src.rename(self.root / "gone")
-        self.op(DOWNLOAD, GITHUB_RUN_ATTEMPT="2")
+        self.op(GET, GITHUB_RUN_ATTEMPT="2")
         self.check_assets()
         self.false(any(self.root.glob(".duankou-*")))
         self.wrote(2)
         self.reject("check", "冲突", GITHUB_RUN_ATTEMPT="2")
 
     def test_rejected_put(self):
-        for error in (TimeoutError(), ConnectionError(), FileExistsError(), PermissionError(),
-                ClientError(403, "AccessDenied"), ClientError(412, "PreconditionFailed")):
+        errors = [TimeoutError(), ConnectionError(), ClientError(412, "PreconditionFailed"),
+                  FileExistsError(), PermissionError(), ClientError(403, "AccessDenied")]
+        for i, error in enumerate(errors):
             with self.case(error), self.watch("put_object", error) as put:
-                expected = RuntimeError if isinstance(error, (TimeoutError, ConnectionError)) else type(error)
-                self.reject(UPLOAD, error=expected)
+                self.reject(PUT, error=RuntimeError if i < 3 else type(error))
                 self.calls(put, 1)
                 self.false(self.out.exists() or self.s3.reads)
 
@@ -231,7 +231,7 @@ class Recovery(ReleaseTest):
             raise error
 
         with self.watch("put_object", disconnect) as put:
-            self.reject(UPLOAD, "元数据")
+            self.reject(PUT, "元数据")
         self.calls(put, 1)
         self.silent()
 
@@ -252,7 +252,7 @@ class Recovery(ReleaseTest):
         self.eq(self.s3.reads, [KEY])
 
     def test_no_build_on_retry(self):
-        for op in ("check", UPLOAD):
+        for op in ("check", PUT):
             with self.case(op):
                 self.reject(op, GITHUB_RUN_ATTEMPT="2")
         self.false(self.s3.puts or self.s3.listed or self.out.exists())
@@ -281,7 +281,7 @@ class Recovery(ReleaseTest):
             store = self.s3 = Store()
             self.sleep.reset_mock()
             with self.case(case), self.watch("put_object", lost):
-                self.reject(UPLOAD)
+                self.reject(PUT)
                 self.calls(self.sleep, 3 if case == "missing" else 0)
                 self.wrote()
                 self.false(store.reads or self.out.exists())
@@ -342,7 +342,7 @@ class Recovery(ReleaseTest):
 
     def test_stop_on_mismatch(self):
         with self.alter(lambda r: r["Metadata"].update(revision=OTHER_SHA)):
-            self.reject(UPLOAD, "元数据")
+            self.reject(PUT, "元数据")
         self.wrote(1)
         self.calls(self.sleep, 0)
         self.silent()
@@ -376,11 +376,11 @@ class Recovery(ReleaseTest):
         self.s3 = Store(TimeoutError())
         self.sleep.reset_mock()
         with self.reader(error) as get:
-            self.reject(UPLOAD, error=expected)
+            self.reject(PUT, error=expected)
         self.calls(get, count)
         self.calls(self.sleep, count - 1)
         self.silent()
-        for op in ("check", UPLOAD):
+        for op in ("check", PUT):
             self.reject(op, "冲突", GITHUB_RUN_ATTEMPT="2")
         self.wrote()
 
@@ -429,7 +429,7 @@ class Recovery(ReleaseTest):
             raise ConnectionResetError
 
         with self.watch("paginate", lambda **kw: partial() if self.s3.reads else DEFAULT) as pages:
-            self.reject(UPLOAD, error=ConnectionResetError)
+            self.reject(PUT, error=ConnectionResetError)
         self.calls(pages, 5)
         self.calls(self.sleep, 2)
         self.silent()
@@ -442,7 +442,7 @@ class Recovery(ReleaseTest):
     def test_version(self):
         self.upload()
         self.version.write_text("1.3.2")
-        for op, path in (("check", self.src), (UPLOAD, self.src), (DOWNLOAD, self.dest)):
+        for op, path in (("check", self.src), (PUT, self.src), (GET, self.dest)):
             with self.case(op), self.offline(RuntimeError, "版本"):
                 self.op(op, ARTIFACT_PATH=str(path))
 
@@ -457,7 +457,7 @@ class Recovery(ReleaseTest):
         for error, cases in ((RuntimeError, stale), (ValueError, invalid)):
             for k, value in variants(cases):
                 with self.case((k, value)), self.offline(error):
-                    self.op(DOWNLOAD, **{k: value})
+                    self.op(GET, **{k: value})
         self.absent(self.dest)
 
     def test_replaced_download_directory(self):
@@ -478,7 +478,7 @@ class Recovery(ReleaseTest):
 
         for race, error in (("open", OSError), ("short", RuntimeError), ("swap", FileExistsError)):
             with patch.object(scope, "new_file", fail):
-                self.reject(DOWNLOAD, error=error)
+                self.reject(GET, error=error)
             self.false(list(self.dest.iterdir()) if race == "swap" else self.dest.exists())
             self.false(any(self.root.glob(".duankou-*")))
 
@@ -540,7 +540,7 @@ class Recovery(ReleaseTest):
             self.env["ARTIFACT_PATH"] = str(dest)
             with patch("os.open", wraps=os.open, side_effect=fail), patch.object(scope, "rename_exclusive", rename), \
                     patch("secrets.token_hex", return_value="fixed"):
-                self.reject(DOWNLOAD, reason, error=error)
+                self.reject(GET, reason, error=error)
             if race in ("read", "move", "swap"):
                 self.eq((dest / "keep").read_bytes(), b"new")
                 continue
@@ -561,7 +561,7 @@ class Recovery(ReleaseTest):
                 self.eq((vault / "bundle" / first).read_bytes(), edit)
             else:
                 self.false(list(root.iterdir()), race)
-            self.op(DOWNLOAD)
+            self.op(GET)
             self.check_assets()
         self.wrote()
 
@@ -574,7 +574,7 @@ class Recovery(ReleaseTest):
                 del changed[k]
             self.objects[KEY] = data, changed
             with self.case((k, missing)):
-                self.reject(DOWNLOAD, "元数据")
+                self.reject(GET, "元数据")
             self.absent(self.dest)
 
     def test_unrelated(self):
@@ -583,20 +583,20 @@ class Recovery(ReleaseTest):
         self.objects.update(dict.fromkeys(unrelated))
         self.op("check")
         self.upload()
-        self.op(DOWNLOAD)
+        self.op(GET)
         self.wrote(2)
 
     def test_reject_conflicts(self):
         for conflict in (KEY, OTHER_ATTEMPT, OTHER_RUN, OTHER_RUN.replace(SHA, OTHER_SHA),
                 KEY.replace(TAG, "v1.3.2"), KEY.replace(SHA, OTHER_SHA)):
             with self.case(key=conflict):
-                self.conflict("check", UPLOAD, key=conflict)
+                self.conflict("check", PUT, key=conflict)
         self.false(self.s3.puts)
         self.silent()
 
     def test_readback_race(self):
         with self.alter(lambda _: self.objects.update({OTHER_RUN: None})):
-            self.reject(UPLOAD, "冲突")
+            self.reject(PUT, "冲突")
         self.silent()
         self.wrote()
 
@@ -610,7 +610,7 @@ class Recovery(ReleaseTest):
         cases.extend([end | {k: v}] for k, v in variants(bad))
         keys = ["0/1/other.zip"] + ["456/" + suffix for suffix in BAD_SUFFIXES]
         cases.extend(two_pages(PREFIX + "122/1/other.zip", PREFIX + key) for key in keys)
-        for pages, op in product(cases, ("check", UPLOAD)):
+        for pages, op in product(cases, ("check", PUT)):
             self.s3 = Store()
             with self.case((op, pages)), self.pages(pages):
                 self.reject(op)
@@ -620,21 +620,21 @@ class Recovery(ReleaseTest):
         self.upload()
         for key in OUTSIDE:
             with self.case(key), self.pages(two_pages(KEY, key)):
-                self.reject(DOWNLOAD, "范围", GITHUB_RUN_ATTEMPT="2")
+                self.reject(GET, "范围", GITHUB_RUN_ATTEMPT="2")
         self.wrote(1)
         self.absent(self.dest)
 
     def test_digest_and_path(self):
         data, meta = self.upload()
         self.objects[KEY] = data + b"changed", meta
-        self.reject(DOWNLOAD, "摘要")
+        self.reject(GET, "摘要")
         self.objects[KEY] = data, meta
-        self.reject(DOWNLOAD, "元数据", EXPECTED_SHA256="0" * 64)
+        self.reject(GET, "元数据", EXPECTED_SHA256="0" * 64)
         self.absent(self.dest)
         self.dest.mkdir()
         path = self.dest / "manifest.json"
         path.write_bytes(b"keep")
-        self.reject(DOWNLOAD, error=FileExistsError)
+        self.reject(GET, error=FileExistsError)
         self.eq(path.read_bytes(), b"keep")
         self.wrote()
 
@@ -650,35 +650,35 @@ class Recovery(ReleaseTest):
             raw = bundle.getvalue()
             self.s3.replace(raw, meta)
             with self.case(name):
-                self.reject(DOWNLOAD, EXPECTED_SHA256=sha(raw))
+                self.reject(GET, EXPECTED_SHA256=sha(raw))
             self.absent(self.dest)
 
-    def no_upload(self, reason=None):
-        self.reject(UPLOAD, reason)
+    def no_put(self, reason=None):
+        self.reject(PUT, reason)
         self.false(self.s3.puts)
 
     def test_build_proof(self):
         for proof in ("", "a" * 63, OTHER_SHA, "f" * 64):
             with patch.dict(self.env, BUILD_ASSETS_SHA256=proof), self.case(proof):
-                self.no_upload("构建摘要")
+                self.no_put("构建摘要")
         name = "duankou-v1.3.1-source.zip"
         (self.src / name).write_bytes(b"other")
         (self.src / (name + ".sha256")).write_text(f"{sha(b'other')}  {name}\n")
-        self.no_upload("构建摘要")
+        self.no_put("构建摘要")
         for name, content in assets(b"replacement").items():
             (self.src / name).write_bytes(content)
-        self.no_upload("构建摘要")
+        self.no_put("构建摘要")
         self.false(self.s3.listed or self.out.exists())
 
     def test_manifest_fields(self):
         path = self.src / "manifest.json"
         path.write_text(json.dumps(dict(json.loads(path.read_bytes()), extra="fixture")))
-        self.no_upload("清单")
+        self.no_put("清单")
 
     def test_duplicate_fields(self):
         path = self.src / "manifest.json"
         path.write_text('{"revision":"' + OTHER_SHA + '",' + path.read_text()[1:])
-        self.no_upload("重复字段")
+        self.no_put("重复字段")
 
     def test_put_conflict(self):
         def competing_write(**kw):
@@ -686,7 +686,7 @@ class Recovery(ReleaseTest):
             return DEFAULT
 
         with self.watch("put_object", competing_write):
-            self.reject(UPLOAD, error=FileExistsError)
+            self.reject(PUT, error=FileExistsError)
         self.eq(self.objects[KEY], (b"keep", {}))
         self.wrote()
         self.silent()
@@ -694,22 +694,22 @@ class Recovery(ReleaseTest):
 
     def test_bundle_limits(self):
         with patch.object(scope, "MAX_BYTES", 8):
-            self.no_upload()
+            self.no_put()
         data, _ = self.upload()
         with patch.object(scope, "MAX_BYTES", len(data) - 1):
-            self.reject(DOWNLOAD, error=ValueError)
+            self.reject(GET, error=ValueError)
         with patch.object(scope, "MAX_BYTES", 8), self.raises(ValueError):
             handoff.unpack(data, SimpleNamespace(tag=TAG))
-        self.op(DOWNLOAD)
+        self.op(GET)
         self.check_assets()
         self.wrote()
 
     def test_bad_read(self):
         self.upload()
         with self.alter(lambda r: r.update(ContentLength=r["ContentLength"] + 1)):
-            self.reject(DOWNLOAD)
+            self.reject(GET)
         self.objects.clear()
-        self.reject(DOWNLOAD, "缺失")
+        self.reject(GET, "缺失")
         self.absent(self.dest)
         self.wrote()
 
@@ -720,7 +720,7 @@ class Recovery(ReleaseTest):
 
     def test_links(self):
         os.link(self.src / "SHA256SUMS", self.root / "other")
-        self.reject(UPLOAD)
+        self.reject(PUT)
         self.false(self.s3.puts or self.out.exists())
 
     def test_extra_files(self):
@@ -733,8 +733,8 @@ class Recovery(ReleaseTest):
 
         with patch("os.open", wraps=os.open, side_effect=directory_only), \
                 patch.object(type(self.src), "read_bytes", side_effect=AssertionError("unapproved read")):
-            self.no_upload()
+            self.no_put()
 
     def test_missing(self):
         (self.src / "SHA256SUMS").unlink()
-        self.no_upload()
+        self.no_put()

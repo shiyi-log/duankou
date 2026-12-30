@@ -317,6 +317,10 @@ def publish_directory(directory, files):
             raise
 
 
+class Contended(Exception):
+    pass
+
+
 def run(store, env, uncertain, interrupted):
     bundle = identity(env)
     op = env["ARTIFACT_OP"]
@@ -339,15 +343,17 @@ def run(store, env, uncertain, interrupted):
     if op in ("release-check", "release-prepare"):
         return
     expected = env["EXPECTED_SHA256"]
-    settling = False
+    settling = verify_now = False
     try:
         store.put_object(Bucket=scope.BUCKET, Key=bundle.key, Body=data, IfNoneMatch="*",
                          Metadata=bundle.metadata(expected), Tagging="retention=30",
                          ServerSideEncryption="AES256", ChecksumAlgorithm="SHA256")
+    except Contended:
+        settling = verify_now = True
     except uncertain + interrupted:
         settling = True
         print("只读核验原对象")
-    if op == "release-stage":
-        return
-    read_back(store, bundle, expected, interrupted, settling=settling)
-    evidence(env, bundle, expected)
+    if verify_now or op == "release-upload":
+        read_back(store, bundle, expected, interrupted, settling=settling)
+    if op == "release-upload":
+        evidence(env, bundle, expected)

@@ -8,13 +8,13 @@ from unittest.mock import Mock, patch
 from zipfile import ZipFile, ZipInfo
 
 import transfer as api
-from artifact_fixture import BAD_SUFFIXES, BUCKET, PREFIX, RUN_PREFIX, Inventory, listing, missing_scope
-from test_recovery import UPLOAD, DOWNLOAD, scope, ArtifactTest, ClientError, IncompleteReadError, KEY, NAME, offline_sdk, sha
+from artifact_fixture import BAD_SUFFIXES, BUCKET, PREFIX, RUN_PREFIX as RUN, Inventory, listing, missing_scope
+from test_recovery import PUT, GET, scope, ArtifactTest, ClientError, IncompleteReadError, KEY, NAME, offline_sdk, sha
 
 
 APPROVAL = "APPROVED_INPUTS"
-APP = RUN_PREFIX + "1/app.zip"
-RETRY_APP = RUN_PREFIX + "2/app.zip"
+APP = RUN + "1/app.zip"
+RETRY_APP = RUN + "2/app.zip"
 LEGACY = APP.removeprefix("duankou/")
 FOREIGN = APP.replace("duankou/", "other/")
 OTHER_ID = APP.replace("/1503368162/", "/43/")
@@ -26,7 +26,7 @@ METADATA = "repository run attempt version revision sha256 upload".split()
 
 
 def check_key(bucket, key):
-    assert bucket == BUCKET and key.startswith(RUN_PREFIX)
+    assert bucket == BUCKET and key.startswith(RUN)
 
 
 class Store(Inventory):
@@ -72,7 +72,7 @@ class Transfer(ArtifactTest):
         self.env.update(ARTIFACT_LEVEL="0", ARTIFACT_MISSING="error", ARTIFACT_NAME="app",
                 ARTIFACT_MERGE="false", ARTIFACT_PATTERN="", ARTIFACT_ID="")
 
-    def input(self, data=b"original", name="file"):
+    def file(self, data=b"original", name="file"):
         self.env[APPROVAL] = f"{sha(data)}  build/{name}"
         path = self.src / name
         path.write_bytes(data)
@@ -94,19 +94,23 @@ class Transfer(ArtifactTest):
             self.send(**opts)
 
     def upload(self, store, **errors):
-        api.upload(store, BUCKET, RUN_PREFIX, self.root, **errors)
+        api.upload(store, BUCKET, RUN, self.root, **errors)
 
     def get(self, **opts):
         self.env.update(ARTIFACT_PATH=str(self.dest), **opts)
-        api.download(self.s3, BUCKET, RUN_PREFIX, self.root)
+        api.download(self.s3, BUCKET, RUN, self.root)
 
     def op(self, op, *, attempt=None, **opts):
-        if op == DOWNLOAD:
+        if op == GET:
             self.env["ARTIFACT_PATH"] = str(self.dest)
         if attempt:
             self.env["GITHUB_RUN_ATTEMPT"] = attempt
         self.env.update(ARTIFACT_OP=op, **opts)
         api.run(self.s3)
+
+    @property
+    def blob(self):
+        return self.data[APP][0]
 
     def mkdir(self, name):
         self.dest = self.root / name
@@ -126,7 +130,7 @@ class Transfer(ArtifactTest):
         for name in names:
             self.eq((self.dest / name).read_text(), name)
 
-    def receipt(self, key):
+    def receipt(self, key=APP):
         digest = sha(self.data[key][0])
         self.eq(self.out.read_text(), f"artifact-id={key}\nartifact-sha256={digest}\n")
 
@@ -134,11 +138,11 @@ class Transfer(ArtifactTest):
         call.assert_called_once_with(Bucket=BUCKET, Key=key)
 
     def test_safe_logs(self):
-        self.input()
+        self.file()
         with patch("sys.stdout", StringIO()) as log:
             self.send()
             self.get()
-        self.receipt(APP)
+        self.receipt()
         self.eq(log.getvalue().splitlines(), ["Upload verified", "Downloaded and verified: 1"])
 
     def test_redacted_errors(self):
@@ -146,7 +150,7 @@ class Transfer(ArtifactTest):
         client.upload_fileobj.side_effect = TimeoutError("f" * 64)
         client.get_object.side_effect = FileNotFoundError(APP)
         log = StringIO()
-        with offline_sdk(self.env, client, UPLOAD), patch.multiple("sys", stdout=log, stderr=log):
+        with offline_sdk(self.env, client, PUT), patch.multiple("sys", stdout=log, stderr=log):
             self.eq(api.cli(), 1)
         self.eq(log.getvalue(), "Artifact transfer failed\n")
         self.calls(client.upload_fileobj, 1)
@@ -154,7 +158,7 @@ class Transfer(ArtifactTest):
         self.silent()
 
     def test_pinned_download(self):
-        self.input()
+        self.file()
         self.send()
         self.no_get(ValueError, "checksum", ARTIFACT_ID=APP, EXPECTED_SHA256="0" * 64)
         stage = api.stage_archive
@@ -165,7 +169,7 @@ class Transfer(ArtifactTest):
             return stage(*args)
 
         with patch("transfer.stage_archive", replace):
-            self.get(EXPECTED_SHA256=sha(self.data[APP][0]))
+            self.get(EXPECTED_SHA256=sha(self.blob))
         self.absent(self.dest / "other")
         self.output("file", b"original")
 
@@ -174,7 +178,7 @@ class Transfer(ArtifactTest):
             with self.offline():
                 self.send(**opts)
 
-        file = self.input(b"\x00\xff")
+        file = self.file(b"\x00\xff")
         approved = self.env[APPROVAL]
         other = approved + ".copy"
         for value in ("", approved[:40], approved + "\n" + approved, other, approved + "\n" + other):
@@ -189,21 +193,21 @@ class Transfer(ArtifactTest):
         reject()
         file.write_bytes(b"\x00\xff")
         self.send()
-        self.receipt(APP)
+        self.receipt()
 
     def test_private_batch(self):
-        self.input()
+        self.file()
         first = self.env[APPROVAL]
         for name in ("id_ecdsa", "identity.PEM", "credentials", "build.log", "local.conf", "config.ini"):
             with self.case(name):
-                path = self.input(b"fixture", name)
+                path = self.file(b"fixture", name)
                 inputs = first + "\n" + self.env[APPROVAL]
                 self.no_put(message="private artifact", APPROVED_INPUTS=inputs)
                 path.unlink()
         self.check_marker(5, b"CERTIFICATE-----")
 
     def check_marker(self, before, suffix, message=None):
-        self.input(b"." * (1024 * 1024 - before) + MARKER + suffix)
+        self.file(b"." * (1024 * 1024 - before) + MARKER + suffix)
         self.no_put(message=message)
         self.no_upload()
 
@@ -213,7 +217,7 @@ class Transfer(ArtifactTest):
                 self.check_marker(before, b"fixture", "armored input")
 
     def test_input_swap(self):
-        src = self.input()
+        src = self.file()
         other = self.root / "other"
         other.write_bytes(b"unselected")
         files = api.files
@@ -229,34 +233,34 @@ class Transfer(ArtifactTest):
         self.no_upload()
 
     def test_skip_temp(self):
-        self.input(b"ok")
+        self.file(b"ok")
         for level in ("0", "6"):
-            self.op(UPLOAD, ARTIFACT_LEVEL=level, RUNNER_TEMP=str(self.src))
-            with ZipFile(BytesIO(self.data[APP][0])) as z:
+            self.op(PUT, ARTIFACT_LEVEL=level, RUNNER_TEMP=str(self.src))
+            with ZipFile(BytesIO(self.blob)) as z:
                 self.eq(z.namelist(), ["file"])
 
     def test_digest_tail(self):
         data = b"x" * (2 * 1024 * 1024) + b"tail"
-        path = self.input(data, "large")
+        path = self.file(data, "large")
         with path.open("rb") as stream:
             self.eq(api.hash_stream(stream), sha(data))
 
     def test_local_scope(self):
-        self.input()
-        self.check_scope("check-new", UPLOAD, DOWNLOAD)
+        self.file()
+        self.check_scope("check-new", PUT, GET)
 
     def test_fixed_destination(self):
-        self.input()
-        cases = (("legacy-bucket", RUN_PREFIX), (BUCKET, RUN_PREFIX.removeprefix("duankou/")),
-                (BUCKET, "other/" + RUN_PREFIX), (BUCKET, PREFIX + "456/"))
+        self.file()
+        cases = (("legacy-bucket", RUN), (BUCKET, RUN.removeprefix("duankou/")),
+                (BUCKET, "other/" + RUN), (BUCKET, PREFIX + "456/"))
         for (bucket, prefix), op in product(cases, (api.upload, api.download)):
             with self.case((op.__name__, bucket, prefix)), self.offline() as store:
                 op(store, bucket, prefix, self.root)
 
     def test_invalid_key(self):
-        for bad in (LEGACY, FOREIGN, OTHER_ID, OTHER_RUN, RETRY_APP, RUN_PREFIX + "1/../app.zip"):
+        for bad in (LEGACY, FOREIGN, OTHER_ID, OTHER_RUN, RETRY_APP, RUN + "1/../app.zip"):
             with self.case(bad), self.offline():
-                self.op(DOWNLOAD, ARTIFACT_NAME="", ARTIFACT_ID=bad)
+                self.op(GET, ARTIFACT_NAME="", ARTIFACT_ID=bad)
         self.absent(self.dest)
 
     def block(self, message=None, error=RuntimeError, **opts):
@@ -264,7 +268,7 @@ class Transfer(ArtifactTest):
             self.op("check-new", **opts)
 
     def test_repeat_run(self):
-        self.data.update(dict.fromkeys([LEGACY, FOREIGN, OTHER_ID, RUN_PREFIX + "1/other.zip"]))
+        self.data.update(dict.fromkeys([LEGACY, FOREIGN, OTHER_ID, RUN + "1/other.zip"]))
         self.op("check-new", attempt="2")
         self.eq(self.s3.listed, [PREFIX])
         for run, key in (("123", APP), ("456", OTHER_RUN)):
@@ -284,11 +288,11 @@ class Transfer(ArtifactTest):
         self.false(self.data)
 
     def test_list_first(self):
-        self.put_zip("first")
-        first = listing(RUN_PREFIX, APP, more="next")
-        endings = [[], [dict(first)], [dict(listing(RUN_PREFIX), KeyCount=1)]]
-        for other in (LEGACY, FOREIGN, OTHER_RUN, *(RUN_PREFIX + suffix for suffix in BAD_SUFFIXES)):
-            endings.append([listing(RUN_PREFIX, other)])
+        self.zip("first")
+        first = listing(RUN, APP, more="next")
+        endings = [[], [dict(first)], [dict(listing(RUN), KeyCount=1)]]
+        for other in (LEGACY, FOREIGN, OTHER_RUN, *(RUN + suffix for suffix in BAD_SUFFIXES)):
+            endings.append([listing(RUN, other)])
         for i, ending in enumerate(endings):
             self.dest = self.root / str(i)
             if ending:
@@ -296,19 +300,19 @@ class Transfer(ArtifactTest):
             with self.case(ending), self.pages([first] + ending):
                 self.no_get(RuntimeError)
 
-    def no_get(self, error, message=None, *, empty=False, **opts):
+    def no_get(self, error=ValueError, message=None, *, empty=False, **opts):
         with self.expect(error, message):
-            self.op(DOWNLOAD, **opts)
+            self.op(GET, **opts)
         if empty:
             self.paths()
         else:
             self.absent(self.dest)
 
     def test_failed_upload(self):
-        self.input()
+        self.file()
         self.s3.upload_failure = "before"
         with self.reader() as read, self.raises(TimeoutError):
-            self.op(UPLOAD)
+            self.op(PUT)
         self.silent()
         self.calls(read, 3)
         self.calls(self.sleep, 2)
@@ -316,12 +320,12 @@ class Transfer(ArtifactTest):
         self.no_get(FileNotFoundError)
 
     def test_lost_reply(self):
-        self.input()
+        self.file()
         self.s3.upload_failure = "after"
         with self.writer() as put:
-            self.op(UPLOAD)
+            self.op(PUT)
             self.calls(put, 1)
-        self.receipt(APP)
+        self.receipt()
         self.get(ARTIFACT_ID=APP)
         self.output("file", b"original")
         self.eq(list(self.data), [APP])
@@ -341,16 +345,16 @@ class Transfer(ArtifactTest):
         return disconnect
 
     def test_pinned_receipt(self):
-        self.input()
+        self.file()
         fault = self.lost_put(ConnectionResetError, GITHUB_RUN_ID="456", GITHUB_RUN_ATTEMPT="3",
                 GITHUB_SHA="b" * 40, ARTIFACT_NAME="other", GITHUB_REPOSITORY_ID="43")
         with self.reader() as read, fault as write, patch.dict(self.env):
-            self.op(UPLOAD, attempt="2")
+            self.op(PUT, attempt="2")
         self.calls(write, 1)
         self.read(read, RETRY_APP)
         data, opts = self.data[RETRY_APP]
         metadata = opts["Metadata"].copy()
-        self.assertRegex(metadata.pop(UPLOAD), r"^[a-f0-9]{32}$")
+        self.assertRegex(metadata.pop(PUT), r"^[a-f0-9]{32}$")
         version = (Path(__file__).resolve().parents[3] / "VERSION").read_text().strip()
         self.eq(metadata, dict(repository="1503368162", run="123", attempt="2", version=version,
                 revision=self.env["GITHUB_SHA"], sha256=sha(data)))
@@ -358,7 +362,7 @@ class Transfer(ArtifactTest):
         self.false(self.s3.listed)
 
     def test_upload_version(self):
-        self.input()
+        self.file()
         version = self.root / "VERSION"
         with patch("transfer.scope.VERSION_FILE", version):
             self.no_put(FileNotFoundError)
@@ -367,12 +371,12 @@ class Transfer(ArtifactTest):
                 with self.case(value):
                     self.no_put()
             version.unlink()
-            version.symlink_to(self.input(b"1.0.0"))
+            version.symlink_to(self.file(b"1.0.0"))
             self.no_put()
         self.no_upload()
 
     def test_deny_conflict_recovery(self):
-        self.input()
+        self.file()
         for error in (PermissionError(), FileExistsError(), ClientError(403, "AccessDenied"),
                 ClientError(409, "ConditionalRequestConflict"), ClientError(412, "PreconditionFailed")):
             with self.case(error), self.lost_put(error) as write, self.reader() as read:
@@ -382,7 +386,7 @@ class Transfer(ArtifactTest):
                 self.silent()
 
     def bad_read(self, change):
-        self.input()
+        self.file()
         streams = []
 
         def replace(response):
@@ -419,7 +423,7 @@ class Transfer(ArtifactTest):
                     self.bad_read(replace_body)
 
     def test_never_retry_write(self):
-        self.input()
+        self.file()
         self.s3.upload_failure = "after"
         for error, attempts in ((TimeoutError, 3), (PermissionError, 1)):
             with self.case(error), self.writer() as put:
@@ -430,8 +434,8 @@ class Transfer(ArtifactTest):
                 self.silent()
 
     def client(self, missing=FileNotFoundError):
-        self.input()
-        self.env["ARTIFACT_OP"] = UPLOAD
+        self.file()
+        self.env["ARTIFACT_OP"] = PUT
         return Mock(exceptions=SimpleNamespace(ClientError=ClientError, NoSuchKey=missing))
 
     def test_wrapped_errors(self):
@@ -455,7 +459,7 @@ class Transfer(ArtifactTest):
                 store = api.storage(lambda _: client, Wrapped)
                 if status in (400, 500, 503) and op != "UploadPart":
                     self.upload(store)
-                    self.receipt(APP)
+                    self.receipt()
                     self.out.unlink()
                     self.read(client.get_object)
                 else:
@@ -475,7 +479,7 @@ class Transfer(ArtifactTest):
 
         client.get_object.side_effect = read
         api.run(api.storage(lambda _: client))
-        self.receipt(APP)
+        self.receipt()
         self.calls(client.upload_fileobj, 1)
         self.calls(client.get_object, 2)
 
@@ -483,7 +487,7 @@ class Transfer(ArtifactTest):
         class ResponseStreamingError(Exception):
             pass
 
-        self.input()
+        self.file()
         interrupted = ResponseStreamingError, IncompleteReadError
         for failure in (*interrupted, PermissionError, FileExistsError):
             fault = self.lost_put(failure) if failure in interrupted else self.writer(failure)
@@ -491,7 +495,7 @@ class Transfer(ArtifactTest):
                 if failure in interrupted:
                     self.upload(self.s3, uncertain=interrupted)
                     self.read(read)
-                    self.receipt(APP)
+                    self.receipt()
                     self.out.unlink()
                 else:
                     with self.raises(failure):
@@ -511,7 +515,7 @@ class Transfer(ArtifactTest):
                 self.calls(send, 2)
 
     def test_hashed_stream(self):
-        self.input()
+        self.file()
         path = self.root / "artifact.zip"
         write = self.s3.upload_fileobj
 
@@ -521,8 +525,8 @@ class Transfer(ArtifactTest):
 
         with self.writer(swap):
             self.send()
-        self.receipt(APP)
-        with ZipFile(BytesIO(self.data[APP][0])) as z:
+        self.receipt()
+        with ZipFile(BytesIO(self.blob)) as z:
             self.eq(z.read("file"), b"original")
 
     def test_retry_key(self):
@@ -547,7 +551,7 @@ class Transfer(ArtifactTest):
 
         client.upload_fileobj.side_effect = self.disconnect(ConnectTimeoutError)
         client.get_object.side_effect = read
-        with offline_sdk(self.env, client, UPLOAD, connect=ConnectTimeoutError, stream=ConnectionError) as config:
+        with offline_sdk(self.env, client, PUT, connect=ConnectTimeoutError, stream=ConnectionError) as config:
             api.main()
         config.assert_called_once_with(retries=dict(mode="standard", total_max_attempts=1))
         client.meta.events.register_first.assert_called_once_with("needs-retry.s3", api.reject_redirect)
@@ -557,18 +561,18 @@ class Transfer(ArtifactTest):
         self.eq(requests, [dict(Bucket=BUCKET, Key=APP)] * 3)
         self.eq([call.args[0] for call in self.sleep.call_args_list], [1, 2])
         self.true(all(body.closed for body in streams))
-        self.receipt(APP)
+        self.receipt()
 
     def partial(self, key, error=TimeoutError):
         return patch.multiple(self.s3, partial_key=key, interrupt=error is TimeoutError)
 
     def test_publish_retry(self):
-        source = self.input(name="manifest.json")
+        source = self.file(name="manifest.json")
         for name in (NAME, "duankou-v10.20.30-" + "0" * 40):
             with self.offline():
-                self.op(UPLOAD, ARTIFACT_NAME=name)
+                self.op(PUT, ARTIFACT_NAME=name)
         key = KEY.replace(NAME, NAME + "-logs")
-        self.op(UPLOAD, ARTIFACT_DAYS="30", ARTIFACT_LEVEL="6", ARTIFACT_NAME=NAME + "-logs")
+        self.op(PUT, ARTIFACT_DAYS="30", ARTIFACT_LEVEL="6", ARTIFACT_NAME=NAME + "-logs")
         self.eq(self.data[key][1]["Tagging"], "retention=30")
         source.unlink()
         with self.partial(key):
@@ -578,47 +582,47 @@ class Transfer(ArtifactTest):
         self.no_get(FileNotFoundError, ARTIFACT_NAME=NAME)
         self.no_get(FileNotFoundError, ARTIFACT_NAME="", ARTIFACT_ID=KEY)
         with self.writer(AssertionError("unexpected upload")):
-            self.op(DOWNLOAD, attempt="2", ARTIFACT_ID="", ARTIFACT_PATTERN="*", ARTIFACT_MERGE="true")
+            self.op(GET, attempt="2", ARTIFACT_ID="", ARTIFACT_PATTERN="*", ARTIFACT_MERGE="true")
         self.output("manifest.json", b"original")
         self.eq(list(self.data), [key, KEY])
-        self.eq(self.s3.listed, [RUN_PREFIX] * 4)
+        self.eq(self.s3.listed, [RUN] * 4)
 
     def test_wrong_attempt(self):
-        self.data.update(dict.fromkeys([OTHER_RUN, RUN_PREFIX + "3/app.zip"]))
+        self.data.update(dict.fromkeys([OTHER_RUN, RUN + "3/app.zip"]))
         self.no_get(FileNotFoundError, attempt="2")
 
     def test_corrupt_retry(self):
-        self.input(b"old")
-        self.op(UPLOAD)
+        self.file(b"old")
+        self.op(PUT)
         meta = dict(self.meta, attempt="2")
         self.data[RETRY_APP] = (b"corrupt", dict(Metadata=meta))
         self.no_get(ValueError, "checksum", attempt="3")
 
     def test_retry_retention(self):
-        self.input(b"ok")
+        self.file(b"ok")
         (self.src / ".hidden").write_bytes(b"ignore")
-        self.op(UPLOAD)
-        self.receipt(APP)
+        self.op(PUT)
+        self.receipt()
         self.eq(self.data[APP][1]["Tagging"], "retention=7")
-        self.op(DOWNLOAD, attempt="2", ARTIFACT_NAME="", ARTIFACT_ID=APP)
+        self.op(GET, attempt="2", ARTIFACT_NAME="", ARTIFACT_ID=APP)
         self.output("file", b"ok")
         self.absent(self.dest / ".hidden")
 
     def test_scope_and_retry(self):
-        objects = [LEGACY, PREFIX + "124/1/app.zip", RUN_PREFIX + "3/app.zip", APP, RETRY_APP]
-        actual = api.select(objects, RUN_PREFIX, 2, "app", "", "")
+        objects = [LEGACY, PREFIX + "124/1/app.zip", RUN + "3/app.zip", APP, RETRY_APP]
+        actual = api.select(objects, RUN, 2, "app", "", "")
         self.eq(actual["app"], RETRY_APP)
         with self.raises(FileNotFoundError):
-            api.select(objects, RUN_PREFIX, 2, "", "", objects[0])
+            api.select(objects, RUN, 2, "", "", objects[0])
 
     def test_batch_limits(self):
         chunk = b"x" * 2048
-        self.input(chunk)
+        self.file(chunk)
         with patch.object(scope, "MAX_BYTES", 1024):
             self.no_put(ARTIFACT_LEVEL="6")
         self.no_upload()
         for label in "ab":
-            self.send(ARTIFACT_NAME="bin-" + label, ARTIFACT_PATH=str(self.input(chunk, label)))
+            self.send(ARTIFACT_NAME="bin-" + label, ARTIFACT_PATH=str(self.file(chunk, label)))
         for bound in (dict(MAX_BYTES=4095), dict(MAX_FILES=1), dict(MAX_BYTES=200)):
             with patch.multiple(scope, **bound):
                 self.no_get(ValueError, "limit", empty=True, **MERGE_BINS)
@@ -629,14 +633,14 @@ class Transfer(ArtifactTest):
 
     def test_glob_and_merge(self):
         for arch in ("amd64", "arm64"):
-            path = self.input(arch.encode(), arch)
+            path = self.file(arch.encode(), arch)
             self.send(ARTIFACT_NAME="bin-" + arch, ARTIFACT_PATH=str(path))
         self.get(**MERGE_BINS)
         self.eq(sorted(f.name for f in self.dest.iterdir()), ["amd64", "arm64"])
 
     def test_missing_and_mismatch(self):
         self.no_put(FileNotFoundError)
-        self.input(b"fixture", "test")
+        self.file(b"fixture", "test")
         self.send()
         meta = self.meta
         for key, missing in product(METADATA, (True, False)):
@@ -644,27 +648,27 @@ class Transfer(ArtifactTest):
                 if missing:
                     del meta[key]
                 with self.watch("download_fileobj", AssertionError):
-                    self.no_get(ValueError, ARTIFACT_ID=APP, attempt="2")
+                    self.no_get(ARTIFACT_ID=APP, attempt="2")
 
     def test_reject_paths(self):
         for name in ("../x", "/x", "x/../y", "x\\y", "c:bad"):
-            self.put_zip(name)
-            self.no_get(ValueError, empty=True)
-        self.put_zip("a!b", nul=True)
-        self.no_get(ValueError, empty=True)
+            self.zip(name)
+            self.no_get(empty=True)
+        self.zip("a!b", nul=True)
+        self.no_get(empty=True)
 
     def test_dos_attributes(self):
         entry = ZipInfo("file")
         entry.create_system = 0
         for attr in (0x08, 0x10, 0x20):
             entry.external_attr = attr
-            self.put_zip(entry)
+            self.zip(entry)
             if attr == 0x20:
                 self.retry("file")
             else:
-                self.no_get(ValueError, empty=True)
+                self.no_get(empty=True)
 
-    def put_zip(self, *names, label="app", nul=False):
+    def zip(self, *names, label="app", nul=False):
         stream = BytesIO()
         with ZipFile(stream, "w") as archive:
             for name in names:
@@ -672,16 +676,16 @@ class Transfer(ArtifactTest):
         data = stream.getvalue()
         if nul:
             data = data.replace(b"a!b", b"a\0b")
-        key = RUN_PREFIX + f"1/{label}.zip"
+        key = RUN + f"1/{label}.zip"
         metadata = dict(sha256=sha(data), revision=self.env["GITHUB_SHA"], version=scope.project_version(),
                 run="123", attempt="1", repository="1503368162", upload="c" * 32)
         self.data[key] = (data, dict(Metadata=metadata))
         return key
 
     def test_empty_zip(self):
-        self.put_zip()
-        self.put_zip("first", label="bin-a")
-        self.put_zip(label="bin-b")
+        self.zip()
+        self.zip("first", label="bin-a")
+        self.zip(label="bin-b")
         for opts in ({}, MERGE_BINS):
             with self.case(options=opts), patch("builtins.print") as log:
                 self.no_get(ValueError, "Empty", empty=True, **opts)
@@ -691,7 +695,7 @@ class Transfer(ArtifactTest):
         self.dest.mkdir()
         path = self.dest / "a"
         path.write_text("keep")
-        self.put_zip("first", "a/b")
+        self.zip("first", "a/b")
         with patch("transfer.commit_download", side_effect=AssertionError):
             self.deny(NotADirectoryError)
         self.eq(path.read_text(), "keep")
@@ -701,7 +705,7 @@ class Transfer(ArtifactTest):
         self.dest.write_bytes(b"keep")
         for target in (self.dest, self.dest / "child"):
             with self.case(target), self.raises(NotADirectoryError):
-                self.op(DOWNLOAD, ARTIFACT_PATH=str(target))
+                self.op(GET, ARTIFACT_PATH=str(target))
         self.false(self.s3.listed)
         self.eq(self.dest.read_bytes(), b"keep")
 
@@ -709,18 +713,18 @@ class Transfer(ArtifactTest):
         for names in (("a", "a/b"), ("a/b", "a")):
             with self.case(names):
                 self.mkdir("parent-first" if names[0] == "a" else "child-first")
-                self.put_zip("first", *names)
+                self.zip("first", *names)
                 with patch("transfer.commit_download", side_effect=AssertionError):
                     self.no_get((ValueError, FileExistsError), empty=True)
-                    self.put_zip(names[0], label="bin-a")
-                    self.put_zip(names[1], label="bin-b")
+                    self.zip(names[0], label="bin-a")
+                    self.zip(names[1], label="bin-b")
                     with patch.dict(self.env, MERGE_BINS):
-                        self.no_get(ValueError, empty=True)
-                self.put_zip("first", "a")
+                        self.no_get(empty=True)
+                self.zip("first", "a")
                 self.retry("first", "a")
 
     def fail_link(self, replace_first=False, linked=False, mode="link interrupted"):
-        self.put_zip(*NESTED)
+        self.zip(*NESTED)
         link, verify, move = os.link, api.verify, scope.rename_exclusive
         first = self.dest / NESTED[0]
 
@@ -744,7 +748,7 @@ class Transfer(ArtifactTest):
             if linked:
                 link(*args, **kw)
             if replace_first:
-                self.input(b"other", "replacement").replace(first)
+                self.file(b"other", "replacement").replace(first)
             raise OSError("link interrupted")
 
         with patch("os.link", interrupted), patch("os.mkdir", wraps=os.mkdir) as mkdir, \
@@ -763,7 +767,7 @@ class Transfer(ArtifactTest):
 
         for name in ("file", "sub/file"):
             self.mkdir("root" if name == "file" else "nested")
-            self.put_zip(name)
+            self.zip(name)
             parent = (self.dest / name).parent
             moved = parent.with_suffix(".moved")
             with self.case(name), patch("os.link", swap):
@@ -836,7 +840,7 @@ class Transfer(ArtifactTest):
         self.true(path.is_dir())
 
     def test_cleanup_rollback(self):
-        self.put_zip("one", "two")
+        self.zip("one", "two")
         move, remove = scope.rename_exclusive, os.rmdir
         for case in ("link", "directory", "replace", "edit", "extra", "final-lost", "final-edit", "final-replace",
                 "rollback-edit"):
@@ -849,7 +853,7 @@ class Transfer(ArtifactTest):
                 if mode == "edit":
                     first.write_bytes(b"bad")
                 elif mode == "replace":
-                    self.input(b"keep").replace(first)
+                    self.file(b"keep").replace(first)
 
             def interrupt(src, name, dst, held):
                 nonlocal triggered
@@ -903,7 +907,7 @@ class Transfer(ArtifactTest):
         def replace(name, *args, **kw):
             info = original(name, *args, **kw)
             if name == victim and "dir_fd" in kw:
-                os.replace(self.input(b"other"), name, dst_dir_fd=kw["dir_fd"])
+                os.replace(self.file(b"other"), name, dst_dir_fd=kw["dir_fd"])
             return info
 
         for victim in ("first", "0"):
@@ -914,7 +918,7 @@ class Transfer(ArtifactTest):
                 self.eq([path.read_bytes() for path in paths], [b"other"])
 
     def test_each_link(self):
-        self.put_zip("one", "two")
+        self.zip("one", "two")
         link, commit = os.link, api.commit_download
         for count, when in enumerate(("before", "after", "second")):
             self.mkdir(when)
@@ -926,7 +930,7 @@ class Transfer(ArtifactTest):
 
             def change(src, dst, **kw):
                 if when == "second" and dst == "two":
-                    os.replace(self.input(b"keep"), "0", dst_dir_fd=kw["src_dir_fd"])
+                    os.replace(self.file(b"keep"), "0", dst_dir_fd=kw["src_dir_fd"])
                 link(src, dst, **kw)
                 if when == "after":
                     (self.dest / dst).write_bytes(b"bad")
@@ -945,10 +949,10 @@ class Transfer(ArtifactTest):
 
     def test_link_swap(self):
         link = os.link
-        self.put_zip("one", "two")
+        self.zip("one", "two")
         for symlink, replace, lost in product((False, True), repeat=3):
             self.mkdir(f"out-{symlink}-{replace}-{lost}")
-            original = self.input(b"keep")
+            original = self.file(b"keep")
 
             def swap(pending, name, **opts):
                 if name == "two":
@@ -960,7 +964,7 @@ class Transfer(ArtifactTest):
                     os.replace(replacement, pending, dst_dir_fd=opts["src_dir_fd"])
                 link(pending, name, **opts)
                 if name == "two" and replace:
-                    os.replace(self.input(b"other", "concurrent"), name, dst_dir_fd=opts["dst_dir_fd"])
+                    os.replace(self.file(b"other", "concurrent"), name, dst_dir_fd=opts["dst_dir_fd"])
                 if name == "two" and lost:
                     raise TimeoutError("link receipt")
 
@@ -977,7 +981,7 @@ class Transfer(ArtifactTest):
                     self.retry("one", "two")
 
     def test_swap_before_open(self):
-        self.put_zip("first", "sub/item")
+        self.zip("first", "sub/item")
         publish = scope.rename_exclusive
 
         def swap(src, old, dst, name):
@@ -997,9 +1001,9 @@ class Transfer(ArtifactTest):
         deep = "d/" * 64
         self.dest /= deep
         (self.src / deep).mkdir(parents=True)
-        self.input(name=deep + "item")
+        self.file(name=deep + "item")
         names = [f"folder{i}/item" for i in range(100)] + ["nested/" * 60 + "last"]
-        self.put_zip(*names)
+        self.zip(*names)
         link = os.link
 
         def interrupt(source, name, **opts):
@@ -1015,12 +1019,12 @@ class Transfer(ArtifactTest):
             self.paths()
             self.retry(*names)
             self.send(ARTIFACT_PATH=str(self.src / deep), ARTIFACT_NAME="deep")
-            self.receipt(RUN_PREFIX + "1/deep.zip")
+            self.receipt(RUN + "1/deep.zip")
         finally:
             resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
     def test_recheck_batch(self):
-        self.put_zip(*NESTED)
+        self.zip(*NESTED)
         link = os.link
         for action in ("replace", "edit", "move"):
             self.mkdir(action)
@@ -1034,7 +1038,7 @@ class Transfer(ArtifactTest):
                         first.parent.mkdir()
                         first.write_bytes(b"keep")
                     elif action == "replace":
-                        self.input(b"other").replace(first)
+                        self.file(b"other").replace(first)
                     else:
                         first.write_bytes(b"x" * len(NESTED[0]))
 
@@ -1053,8 +1057,8 @@ class Transfer(ArtifactTest):
                     self.retry(*NESTED)
 
     def test_failed_merge_retry(self):
-        self.put_zip("first", label="bin-a")
-        second = self.put_zip("second", label="bin-b")
+        self.zip("first", label="bin-a")
+        second = self.zip("second", label="bin-b")
         self.env.update(MERGE_BINS)
         for error, message in ((TimeoutError, "interrupted"), (ValueError, "checksum")):
             with self.case(message):
@@ -1064,7 +1068,7 @@ class Transfer(ArtifactTest):
                 self.retry("first", "second")
 
     def test_no_overwrite(self):
-        self.input(b"new")
+        self.file(b"new")
         self.send()
         original = self.root / "original"
         original.write_bytes(b"keep")
@@ -1082,9 +1086,9 @@ class Transfer(ArtifactTest):
                 self.eq(target.samefile(original), linked)
 
     def test_partial_extract(self):
-        self.input(b"first", "a")
+        self.file(b"first", "a")
         first = self.env[APPROVAL]
-        self.input(b"complete")
+        self.file(b"complete")
         self.send(APPROVED_INPUTS=first + "\n" + self.env[APPROVAL])
 
         def interrupt(src, dst):
@@ -1101,17 +1105,17 @@ class Transfer(ArtifactTest):
 
     def test_glob_metadata(self):
         for name in ("a.txt", "b.txt", "ignore.log"):
-            self.input(b"ok", name)
+            self.file(b"ok", name)
         inputs = "\n".join(f"{sha(b'ok')}  build/{name}.txt" for name in "ab")
         self.send(ARTIFACT_PATH=str(self.src / "*.txt"), APPROVED_INPUTS=inputs)
         del self.data[APP][1]["Metadata"]
         with self.expect(ValueError, "metadata"):
             self.get()
-        with ZipFile(BytesIO(self.data[APP][0])) as z:
+        with ZipFile(BytesIO(self.blob)) as z:
             self.eq(sorted(z.namelist()), ["a.txt", "b.txt"])
 
     def test_unreadable_input(self):
-        self.input()
+        self.file()
         sub = self.src / "sub"
         sub.mkdir()
         iterdir = Path.iterdir
@@ -1131,14 +1135,14 @@ class Transfer(ArtifactTest):
             with self.raises(ValueError):
                 api.member_parts(name)
         if os.name != "nt":
-            self.input()
+            self.file()
             link = self.root / "link"
             link.symlink_to(self.src, target_is_directory=True)
             for path in (link, link / "*", link / "file", link / "sub" / "*", link / ".." / "build"):
                 with self.case(path):
                     self.no_put(ARTIFACT_PATH=str(path))
             self.dest = link / "out"
-            self.no_get(ValueError)
+            self.no_get()
             (self.src / "link").symlink_to(link, target_is_directory=True)
             self.no_put(ARTIFACT_PATH=str(self.src))
             self.false(self.data)
@@ -1168,17 +1172,17 @@ class Transfer(ArtifactTest):
         if os.name == "nt":
             self.skipTest("Windows rejects these filenames")
         for name in ("report:latest", "report\\data"):
-            path = self.input(b"test", name)
+            path = self.file(b"test", name)
             self.no_put()
             self.false(self.data)
             path.unlink()
 
     def test_corrupt_retention(self):
-        self.input(b"ok", "binary")
+        self.file(b"ok", "binary")
         for days in (1, 3, 7, 14, 30, 90):
             label = f"app-{days}"
             self.send(ARTIFACT_NAME=label, ARTIFACT_DAYS=str(days))
-            key = RUN_PREFIX + f"1/{label}.zip"
+            key = RUN + f"1/{label}.zip"
             self.eq(self.data[key][1]["Tagging"], f"retention={days}")
         self.data[key] = (b"corrupted", self.data[key][1])
         self.no_get(ValueError, "checksum")
