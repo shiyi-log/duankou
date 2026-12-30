@@ -298,6 +298,8 @@ def matches(c, status):
         legacy = f"Codex {status['state']} on PR #{c.number}, candidate {c.merge}"
         if status.get("description") == legacy:
             expected["description"] = legacy
+    elif status["state"] == "pending":
+        expected["target_url"] += batch_suffix(status)
     return all(status.get(k) == v for k, v in expected.items())
 
 
@@ -417,7 +419,7 @@ def blocker(c, records):
     return None
 
 
-def write_status(c, desired, last, expected=None):
+def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0)):
     # 状态不能条件写入，前后均核对完整历史。
     before = list(history(c))
     require((before[0] if before else None) == last and (expected is None or before == expected),
@@ -429,7 +431,10 @@ def write_status(c, desired, last, expected=None):
     if blocker(c, before):
         desired = failure
     if desired["state"] == "success":
-        require(remaining >= 25 and monotonic() + 60 < deadline, "无复核余量")
+        # 复用上一轮实测开销。额外留出提交、撤销和分页增长的余量。
+        requests, seconds = recheck_cost
+        require(remaining >= 25 + 2 * requests and monotonic() + 60 + 2 * seconds < deadline,
+                "无复核及撤销余量")
     saved = call(route, desired)
     after = list(history(c))
     require(all(saved.get(k) == v for k, v in desired.items()) and actions(saved)
@@ -480,6 +485,7 @@ def reconcile(n, expected_head, *, observed=None):
     unchanged = (prior and actions(prior) and all(prior.get(k) == v for k, v in desired.items())
                  and not (returned and state == "pending"))
     # 沿用和新写成功均须二次核验。
+    before, started = remaining, monotonic()
     if not unchanged or state == "success":
         require_unique(unique_head(c))
         confirm_candidate(c)
@@ -487,7 +493,7 @@ def reconcile(n, expected_head, *, observed=None):
         require(list(history(c)) == records and receipt(c) == result, "复核时状态已变")
     if unchanged:
         return "unchanged"
-    write_status(c, desired, prior, records)
+    write_status(c, desired, prior, records, recheck_cost=(before - remaining, monotonic() - started))
     confirm_candidate(c)
     if state == "success":
         require_unique(unique_head(c))
@@ -713,14 +719,26 @@ def offset(count):
     return (int(os.environ.get("GITHUB_RUN_NUMBER", "1")) - 1) % (count or 1)
 
 
-def rotate(items):
-    start = offset((len(items) + 31) // 32) * 32
-    return items[start:start + 32]
+def rotate(items, size=32):
+    start = offset((len(items) + size - 1) // size) * size
+    return items[start:start + size]
+
+
+def batch_suffix(status):
+    suffix = re.search(r"#history-[0-9a-f]{64}\Z", status.get("target_url") or "")
+    return suffix[0] if suffix else ""
+
+
+class HistoryPending(ValueError):
+    """本轮只写普通待定，后续轮次可保留已确认的同一候选。"""
+
+    def __init__(self, candidate):
+        super().__init__("等待下批历史核验")
+        self.candidate = candidate
 
 
 def previous_heads(pr, events):
     n, base, source = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
-    tips = set()
     cursors = {"commits": None, "pushes": None}
     while cursors:
         if any(cursors.values()):
@@ -737,35 +755,8 @@ def previous_heads(pr, events):
                     continue
                 commit = node["beforeCommit"]
                 yield commit
-                events.append(node["id"])
-                if not commit or commit["oid"] in tips:
-                    continue
-                tip = commit["oid"]
-                tips.add(tip)
-                # 后页失败也要撤销已知源。
-                try:
-                    require(re.fullmatch("[0-9a-f]{40}", tip), "旧提交无效")
-                    seen, total = set(), None
-                    for number in range(1, 1001):
-                        reserve()
-                        part = read(f"/compare/{base}...{tip}?per_page=100&page={number}")
-                        require(part["base_commit"]["sha"] == base, "祖先基线不符")
-                        count = part["total_commits"]
-                        require(type(count) is int and total in (None, count), "祖先数量已变")
-                        total = count
-                        if total == 0 and part["status"] in ("identical", "behind"):
-                            break
-                        require(part["commits"], "祖先记录缺失")
-                        for row in part["commits"]:
-                            require(row["sha"] not in seen, "祖先页重复")
-                            seen.add(row["sha"])
-                            yield dict(oid=row["sha"], node=row.get("node_id"))
-                        if len(seen) == part["total_commits"] and tip in seen:
-                            break
-                    else:
-                        yield None
-                except Exception:
-                    yield None
+                if commit:
+                    events.append((node["id"], commit["oid"]))
             info = page["pageInfo"]
             if info["hasNextPage"] is False:
                 del cursors[field]
@@ -774,43 +765,98 @@ def previous_heads(pr, events):
                 cursors[field] = info["endCursor"]
 
 
+def ancestors(base, tip):
+    require(re.fullmatch("[0-9a-f]{40}", tip), "旧提交无效")
+    seen, total = set(), None
+    for number in range(1, 1001):
+        reserve()
+        part = read(f"/compare/{base}...{tip}?per_page=100&page={number}")
+        require(part["base_commit"]["sha"] == base, "祖先基线不符")
+        count = part["total_commits"]
+        require(type(count) is int and total in (None, count), "祖先数量已变")
+        total = count
+        if total == 0 and part["status"] in ("identical", "behind"):
+            return
+        require(part["commits"], "祖先记录缺失")
+        for row in part["commits"]:
+            require(row["sha"] not in seen, "祖先页重复")
+            seen.add(row["sha"])
+            yield dict(oid=row["sha"], node=row.get("node_id"))
+        if len(seen) == total and tip in seen:
+            return
+    raise ValueError("祖先超限")
+
+
 def retire_previous(pr):
     n, base, source = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
     require(re.fullmatch("[0-9a-f]{40}", source), "无效提交")
-    observed = unconfirmed = None
+    observed = unconfirmed = change = None
     incomplete = False
     heads, events = {}, []
-    try:
-        for commit in previous_heads(pr, events):
+
+    def collect(rows):
+        nonlocal incomplete
+        for commit in rows:
             if not commit or not re.fullmatch("[a-f0-9]{40}", commit["oid"]):
                 incomplete = True
-            elif commit["oid"] != source:
-                if commit.get("status") or commit["oid"] not in heads:
-                    heads[commit["oid"]] = commit
-    except UnclearBinding:
-        raise
+            elif commit["oid"] != source and (commit.get("status") or commit["oid"] not in heads):
+                heads[commit["oid"]] = commit
+
+    def stamp(kind, group):
+        batch = json.dumps([n, base, source, events, kind, group])
+        return "#history-" + hashlib.sha256(batch.encode()).hexdigest()
+
+    try:
+        collect(previous_heads(pr, events))
+    except UnclearBinding as error:
+        change = error
     except Exception:
         incomplete = True
-    # 成功线索始终回查绑定。
     key = Candidate(n, base, source, "")
+    checkpoint, verified = None, set()
+    tips = list(dict.fromkeys(tip for _, tip in events))
+    try:
+        markers = list(history(key)) if tips or len(heads) > 16 else []
+        for row in markers:
+            suffix = batch_suffix(row)
+            if suffix and actions(row) and row["state"] == "pending":
+                plain = dict(row, target_url=row["target_url"][:-len(suffix)])
+                if previous_candidate(source, base, plain) or shared_pending(source).items() <= plain.items():
+                    verified.add(suffix)
+    except Exception:
+        incomplete, markers = True, []
+    blocked = markers and markers[0]["state"] == "failure"
+    # 完成所有强推批次前只能写待定。完成后轮查历史，处理延迟回写。
+    if len(tips) > 32:
+        groups = [tips[i:i+32] for i in range(0, len(tips), 32)]
+        pending = [g for g in groups if stamp("tips", g) not in verified]
+        if pending:
+            tips = pending[offset(len(pending)) if blocked else 0]
+            checkpoint = stamp("tips", tips)
+        else:
+            tips = rotate(tips)
+    for tip in tips:
+        try:
+            collect(ancestors(base, tip))
+        except Exception:
+            incomplete = True
+    # 成功线索始终回查绑定。
     known, unknown, cached = [], [], []
     for head, item in heads.items():
         urgent = priority(item)
         if urgent is not None:
             (known if urgent else unknown).append(head)
-    checkpoint = None
-    try:
-        markers = list(history(key)) if len(unknown) > 64 else []
-    except Exception:
-        incomplete, markers = True, []
-    while len(unknown) > 64:
-        group = unknown[:64]
-        stamp = hashlib.sha256(json.dumps([n, base, source, events, group]).encode()).hexdigest()
-        mark = dict(shared_pending(source), description=f"PR #{n} verified history batch {stamp}")
-        if not any(actions(s) and all(s.get(k) == v for k, v in mark.items()) for s in markers):
+    # 优先保证已知成功及本轮核验有额度，缩小新批次与回查批次。
+    available = remaining - len(known)
+    width = 64 if available >= 160 else 32 if available >= 128 else 16
+    refresh = min(width, 32)
+    while len(unknown) > width:
+        group = unknown[:width]
+        mark = stamp("states", group)
+        if mark not in verified:
             # 已有失败时不能用进度覆盖它。按工作流序号轮查后批，仅做撤销。
-            if markers and markers[0]["state"] == "failure":
-                group.extend(rotate(unknown[64:]))
+            if blocked:
+                group.extend(rotate(unknown[width:], refresh))
             checkpoint, unknown = mark, group
             break
         # compare 没有状态，复用旧进度前批量回查这些祖先。
@@ -833,8 +879,8 @@ def retire_previous(pr):
                 known.extend(extra)
                 incomplete = True
         cached.extend(group)
-        unknown = unknown[64:]
-    for head in dict.fromkeys(known + unknown + rotate(cached)):
+        unknown = unknown[width:]
+    for head in dict.fromkeys(known + unknown + rotate(cached, refresh)):
         if remaining < 20 or monotonic() + 45 >= deadline:
             incomplete = True
             break
@@ -852,14 +898,11 @@ def retire_previous(pr):
                 incomplete = True
                 continue
             if current["head"]["sha"] != source:
-                change = CandidateChanged("撤销期间源提交已变", confirmed_candidate(current))
-                change.detail = detail_key(current)
-                try:
-                    if current["head"]["sha"] != head:
-                        revoke(key, current, last, shared_pending(head))
-                except Exception as error:
-                    raise change from error
-                raise change
+                if not change:
+                    change = CandidateChanged("撤销期间源提交已变", confirmed_candidate(current))
+                    change.detail = detail_key(current)
+                if current["head"]["sha"] == head:
+                    continue
             try:
                 revoke(key, current, last, shared_pending(head))
             except Exception:
@@ -872,6 +915,8 @@ def retire_previous(pr):
                 if observed and listed_candidate(current) not in (None, observed):
                     incomplete = True
                 unconfirmed = unconfirmed or current
+    if change:
+        raise change
     require(not incomplete, "旧状态不完整")
     if checkpoint:
         key = Candidate(n, base, source, "")
@@ -885,7 +930,13 @@ def retire_previous(pr):
         key = confirmed_candidate(current) or key
         if last and last["state"] == "failure":
             require(actions(last) and key.merge and not blocker(key, markers), "保留旧阻断")
-        revoke(key, current, last, checkpoint)
+        same = (key.merge and observed in (None, key) and unconfirmed is None
+                and listed_candidate(pr) in (None, key) and (not last or matches(key, last)) and unique_head(key))
+        status = key.status("pending") if same else shared_pending(source)
+        status["target_url"] += checkpoint
+        revoke(key, current, last, status)
+        if same:
+            raise HistoryPending(key)
         raise ValueError("等待下批历史核验")
     return observed, unconfirmed
 
@@ -939,7 +990,8 @@ def main():
             failed = True
             print(f"PR #{n} 无法确认旧提交 ({type(error).__name__})", file=sys.stderr)
             try:
-                withdraw(pr, shared=True, rechecked=getattr(error, "observed", None),
+                progress = error.candidate if isinstance(error, HistoryPending) else None
+                withdraw(pr, progress, shared=progress is None, rechecked=getattr(error, "observed", None),
                          transient=getattr(error, "detail", None))
             except Exception:
                 print(f"PR #{n} 请人工复核现有状态", file=sys.stderr)

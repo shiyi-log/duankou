@@ -737,6 +737,31 @@ class VerifyCodexTests(unittest.TestCase):
             self.assertOutcome("success")
         self.assertFalse(self.writes)
 
+    def test_many_comment_pages_need_post_write_reserve(self):
+        # A 20-page receipt must be read again after writing success.
+        for page in range(1, 20):
+            path = COMMENTS if page == 1 else f"{COMMENTS}&page={page}"
+            self.data[path] = [dict(user=OWNER, id=page)] * 100
+        self.data[COMMENTS + "&page=20"] = [self.report]
+        requests = []
+
+        def counted(route, payload=None):
+            if not review.remaining:
+                raise ValueError("exhausted")
+            review.remaining -= 1
+            requests.append(route)
+            return self.github(route, payload)
+
+        with mock_calls(counted), patch.object(review, "remaining", 220):
+            self.assertOutcome("success")
+            before_post = requests.index(f"repos/{review.ORG}/statuses/{C.head}")
+            self.assertGreater(len(requests) - before_post, 25)
+            self.reset_history()
+            review.remaining = before_post + 25
+            with self.assertRaises(ValueError):
+                self.assertOutcome("success")
+            self.assertFalse(self.writes)
+
     def test_external_pulls_never_consume_history_budget(self):
         pulls = []
         for n in range(10, 40):
@@ -795,6 +820,82 @@ class VerifyCodexTests(unittest.TestCase):
         with patch.object(review, "remaining", 90), patch.object(review, "read") as read:
             list(review.previous_heads(self.pr, []))
             read.assert_not_called()
+
+    def test_force_push_history_resumes_with_real_budget(self):
+        tips = [f"{i:040x}" for i in range(130)]
+        covered = set()
+        for tip in tips:
+            commits = [dict(sha=tip)]
+            if tip == tips[-1]:
+                commits.insert(0, dict(sha=MOVED.head))
+            path = f"/compare/{C.base}...{tip}?per_page=100&page=1"
+            self.data[path] = dict(base_commit=dict(sha=C.base), commits=commits, total_commits=len(commits))
+            self.data[status_path(tip)] = []
+
+        def counted(route, payload=None):
+            if not review.remaining:
+                raise ValueError("exhausted")
+            review.remaining -= 1
+            if route == "graphql" and "beforeCommit" in payload["query"]:
+                start = int(payload["variables"].get("pushes") or 0)
+                nodes = [dict(id=h, beforeCommit=dict(oid=h)) for h in tips[start:start+20]]
+                info = dict(hasNextPage=start+20 < len(tips), endCursor=str(start+20))
+                self.past["pushes"] = dict(nodes=nodes, pageInfo=info)
+            if "/compare/" in route and "per_page=100" in route:
+                covered.add(route.split("...")[1][:40])
+            return dispatch(route, payload)
+
+        with self.track_heads({MOVED.head: [saved()]}) as posts:
+            dispatch = review.call
+            with mock_calls(counted):
+                for run in range(1, 13):
+                    with patch.dict(os.environ, GITHUB_RUN_NUMBER=str(run)):
+                        if review.main() == 0:
+                            break
+                    self.assertEqual(self.statuses[0]["state"], "pending")
+                self.assertEqual(covered, set(tips))
+                self.assertEqual(posts[MOVED.head], [review.shared_pending(MOVED.head)])
+                self.assertEqual(self.writes[-1], C.status("success"))
+
+    def test_repeated_foreign_successes_leave_budget_for_batches(self):
+        nodes = self.long_history()
+        for i in range(140):
+            head = f"{i+1000:040x}"
+            status = dict(contexts=[dict(context=review.CONTEXT, state="SUCCESS")])
+            nodes.append(dict(commit=dict(oid=head, status=status)))
+            self.data[status_path(head)] = [saved(candidate=OTHER_PR)]
+
+        def counted(route, payload=None):
+            review.remaining -= 1
+            return self.github(route, payload)
+
+        with mock_calls(counted):
+            for _ in range(10):
+                if review.main() == 0:
+                    break
+                self.assertEqual(self.statuses[0]["state"], "pending")
+            self.assertEqual(self.writes[-1], C.status("success"))
+            self.assertGreater(review.remaining, 0)
+
+    def test_source_moves_on_second_history_page(self):
+        old = "9" * 40
+        self.seed()
+        self.data[DETAIL] = self.pr_at(MOVED.head, merge_commit_sha=MOVED.merge)
+        page = dict(nodes=[dict(commit=dict(oid=old))], pageInfo=dict(hasNextPage=True, endCursor="more"))
+
+        def moving(route, payload=None):
+            if route == "graphql" and "beforeCommit" in payload["query"]:
+                self.past["commits"] = page
+                if payload["variables"]["commits"]:
+                    self.past["headRefOid"] = MOVED.head
+            return self.github(route, payload)
+
+        records = {old: [saved()], MOVED.head: [saved(candidate=MOVED)]}
+        with mock_calls(moving), self.track_heads(records) as posts:
+            self.assertScan(1)
+        self.assertEqual(posts[old], [review.shared_pending(old)])
+        self.assertWithdrawn()
+        self.assertEqual(posts[MOVED.head][-1]["state"], "pending")
 
     def test_racing_renewal_survives_failed_withdrawal(self):
         with self.race_success(renewal(LATE, id=44)), patch.object(review, "withdraw", side_effect=TimeoutError):
