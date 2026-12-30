@@ -285,9 +285,23 @@ def stage_archive(archive, root, staging, source, staged, folders, cleanup):
 
 
 def undo_output(parent, name, identity, directory=False, *, quarantine=None):
-    # Never unlink the public name. Recheck the entry captured by the move.
+    # Unlink files only in a private runner directory, never in an output
+    # parent. The runner and processes with its UID are trusted.
     if quarantine is None:
-        quarantine = parent
+        tmp = secrets.token_hex(16)
+        os.mkdir(tmp, 0o700, dir_fd=parent)
+        with ExitStack() as handles:
+            fd = scope.directory_fd(handles, Path(tmp), parent)
+            owned = os.fstat(fd)
+            if owned.st_uid != os.getuid() or owned.st_mode & 0o077:
+                raise ValueError("Unexpected quarantine owner or mode")
+            try:
+                undo_output(parent, name, identity, directory, quarantine=fd)
+            finally:
+                if not os.path.samestat(os.lstat(tmp, dir_fd=parent), owned):
+                    raise ValueError("Quarantine changed")
+                os.rmdir(tmp, dir_fd=parent)  # Never recursively remove unexpected files.
+        return
     held = secrets.token_hex(16)
     try:
         if not os.path.samestat(os.stat(name, dir_fd=parent, follow_symlinks=False), identity):
@@ -310,10 +324,10 @@ def undo_output(parent, name, identity, directory=False, *, quarantine=None):
 
 def discard_staging(parent, name, identity, directory=False):
     try:
-        undo_output(parent, name, identity, directory)
+        undo_output(parent, name, identity, directory, quarantine=None if directory else parent)
     except OSError:
         # One identity-checked cleanup retry. The original failure still aborts the batch.
-        undo_output(parent, name, identity, directory)
+        undo_output(parent, name, identity, directory, quarantine=None if directory else parent)
         raise
 
 
@@ -338,7 +352,7 @@ def commit_download(dest, root, source, staged, cleanup, staging):
                         try:
                             scope.rename_exclusive(source, tmp, fd, part)
                         except BaseException:
-                            undo_output(source, tmp, info, True)
+                            undo_output(source, tmp, info, True, quarantine=source)
                             raise
                         folders[folder] = info
                         rollback.callback(undo, folder, info, True)
@@ -363,7 +377,6 @@ def commit_download(dest, root, source, staged, cleanup, staging):
                 return
             raise
         try:
-            # Staging may already be gone. Quarantine in the verified parent.
             undo_output(fd, path.name, identity, directory)
         finally:
             os.close(fd)
@@ -392,8 +405,14 @@ def commit_download(dest, root, source, staged, cleanup, staging):
                 handles.callback(os.close, fd)
                 # Pin the expected inode through link and immediate rollback.
                 verify(source, pending, item, handles)
-                os.link(pending, target.name, src_dir_fd=source, dst_dir_fd=fd, follow_symlinks=False)
                 linked = identity
+                try:
+                    os.link(pending, target.name, src_dir_fd=source, dst_dir_fd=fd, follow_symlinks=False)
+                except FileExistsError:
+                    raise
+                except BaseException:
+                    undo_output(fd, target.name, identity, quarantine=source)
+                    raise
                 try:
                     current = os.lstat(pending, dir_fd=source)
                     if not os.path.samestat(current, identity):

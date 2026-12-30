@@ -1,16 +1,14 @@
 """Offline artifact tests."""
-from contextlib import contextmanager
 from io import BytesIO
 import os
 from pathlib import Path
-import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 import transfer
-from artifact_fixture import BAD_SUFFIXES, BUCKET, PREFIX, RUN_PREFIX, Inventory, Workflow, listing, missing_scope
-from test_recovery import ClientError, KEY, NAME, sha
+from artifact_fixture import BAD_SUFFIXES, BUCKET, PREFIX, RUN_PREFIX, Inventory, listing, missing_scope
+from test_recovery import ArtifactTest, ClientError, IncompleteReadError, KEY, NAME, offline_sdk, sha
 
 
 APP = RUN_PREFIX + "1/app.zip"
@@ -56,15 +54,10 @@ class Store(Inventory):
             file.write(self.objects[key][0])
 
 
-class Transfer(Workflow):
+class Transfer(ArtifactTest):
     def setUp(self):
         super().setUp()
-        pause = patch.object(transfer, "sleep")
-        self.sleep = pause.start()
-        self.addCleanup(pause.stop)
-        project = patch.object(transfer, "PROJECT", self.folder)
-        project.start()
-        self.addCleanup(project.stop)
+        self.install(transfer, PROJECT=self.folder, sleep=self.sleep)
         self.store = Store()
         self.objects = self.store.objects
         self.env.update(ARTIFACT_LEVEL="0", ARTIFACT_MISSING="error", ARTIFACT_NAME="app",
@@ -76,9 +69,15 @@ class Transfer(Workflow):
         path.write_bytes(data)
         return path
 
+    def writer(self, effect=None):
+        return patch.object(self.store, "upload_fileobj", wraps=self.store.upload_fileobj, side_effect=effect)
+
     def send(self, **options):
         self.env.update(options)
-        transfer.upload(self.store, BUCKET, self.prefix, self.folder)
+        self.upload(self.store)
+
+    def upload(self, store, **errors):
+        transfer.upload(store, BUCKET, self.prefix, self.folder, **errors)
 
     def receive(self, **options):
         self.env.update(ARTIFACT_PATH=str(self.dest), **options)
@@ -163,9 +162,8 @@ class Transfer(Workflow):
         for before in range(len(marker) + 1):
             with self.subTest(bytes_before_boundary=before):
                 self.source_file(b"." * (1024 * 1024 - before) + marker + b"fixture")
-                with patch.object(self.store, "upload_fileobj", side_effect=AssertionError):
-                    with self.assertRaisesRegex(ValueError, "armored input"):
-                        self.send()
+                with self.writer(AssertionError), self.assertRaisesRegex(ValueError, "armored input"):
+                    self.send()
                 self.assertFalse(self.objects or self.outputs.exists())
 
     def test_input_changed_after_selection(self):
@@ -201,12 +199,6 @@ class Transfer(Workflow):
         self.source_file()
         self.check_scope("check-new", "upload", "download")
 
-    @contextmanager
-    def rejected_before_request(self):
-        with patch.object(self, "store", Mock(spec=Store)) as store, self.assertRaises(ValueError):
-            yield store
-        self.assertEqual(store.mock_calls, [])
-
     def test_direct_transfers_cannot_override_destination(self):
         self.source_file()
         for bucket, prefix in (("legacy-bucket", self.prefix), (BUCKET, self.prefix.removeprefix("duankou/")),
@@ -240,7 +232,7 @@ class Transfer(Workflow):
         with patch.object(self.store, "paginate", partial_pages), self.assertRaises(TimeoutError):
             self.execute("check-new")
         for pages in missing_scope():
-            with patch.object(self.store, "paginate", return_value=pages), self.assertRaises(RuntimeError):
+            with self.mock_pages(pages), self.assertRaises(RuntimeError):
                 self.execute("check-new")
         self.assertFalse(self.objects)
 
@@ -254,19 +246,11 @@ class Transfer(Workflow):
             self.dest = self.folder / str(i)
             if ending:
                 ending[0]["ContinuationToken"] = "next"
-            with self.subTest(ending=ending), patch.object(self.store, "paginate", return_value=[first] + ending):
+            with self.subTest(ending=ending), self.mock_pages([first] + ending):
                 self.assertNoDownload(RuntimeError)
 
-    def upload_timeout(self, stage):
-        self.source_file()
-        self.store.upload_failure = stage
-        with self.assertRaises(TimeoutError):
-            self.execute("upload")
-        self.assertFalse(self.outputs.exists())
-
     def assertNoDownload(self, error, message=None, *, empty=False, **options):
-        failure = self.assertRaisesRegex(error, message) if message else self.assertRaises(error)
-        with failure:
+        with self.expect_error(error, message):
             self.execute("download", **options)
         if empty:
             self.assertEqual(list(self.dest.iterdir()), [])
@@ -274,8 +258,11 @@ class Transfer(Workflow):
             self.assertFalse(self.dest.exists())
 
     def test_failed_upload_has_no_receipt(self):
-        with patch.object(self.store, "get_object", wraps=self.store.get_object) as read:
-            self.upload_timeout("before")
+        self.source_file()
+        self.store.upload_failure = "before"
+        with self.reader() as read, self.assertRaises(TimeoutError):
+            self.execute("upload")
+        self.assertNoReceipt()
         self.assertEqual(read.call_count, 3)
         self.assertEqual(self.sleep.call_count, 2)
         self.assertFalse(self.objects)
@@ -284,7 +271,7 @@ class Transfer(Workflow):
     def test_lost_upload_acknowledgement_blocks_rebuild(self):
         self.source_file()
         self.store.upload_failure = "after"
-        with patch.object(self.store, "upload_fileobj", wraps=self.store.upload_fileobj) as put:
+        with self.writer() as put:
             self.execute("upload")
             put.assert_called_once()
         self.assertReceipt(APP)
@@ -304,8 +291,8 @@ class Transfer(Workflow):
                             ARTIFACT_NAME="other", GITHUB_REPOSITORY_ID="43")
             raise ConnectionResetError
 
-        with patch.object(self.store, "get_object", wraps=self.store.get_object) as read:
-            with patch.object(self.store, "upload_fileobj", side_effect=disconnect) as write, patch.dict(self.env):
+        with self.reader() as read:
+            with self.writer(disconnect) as write, patch.dict(self.env):
                 self.execute("upload", attempt="2")
             write.assert_called_once()
             read.assert_called_once_with(Bucket=BUCKET, Key=RETRY_APP)
@@ -344,29 +331,26 @@ class Transfer(Workflow):
 
         for error in (PermissionError(), FileExistsError(), ClientError(403, "AccessDenied"),
                       ClientError(409, "ConditionalRequestConflict"), ClientError(412, "PreconditionFailed")):
-            with self.subTest(error=error), patch.object(self.store, "upload_fileobj", side_effect=fail) as write:
+            with self.subTest(error=error), self.writer(fail) as write:
                 with patch.object(self.store, "get_object") as read, self.assertRaises(type(error)):
                     self.send()
                 read.assert_not_called()
                 write.assert_called_once()
-                self.assertFalse(self.outputs.exists())
+                self.assertNoReceipt()
 
     def assertInvalidReadback(self, change):
         self.source_file()
-        get = self.store.get_object
         streams = []
 
-        def changed(**request):
-            response = get(**request)
+        def replace(response):
             change(response)
             streams.append(response["Body"])
-            return response
 
-        with patch.object(self.store, "get_object", side_effect=changed) as read, self.assertRaises(ValueError):
+        with self.alter_read(replace) as read, self.assertRaises(ValueError):
             self.send()
         read.assert_called_once_with(Bucket=BUCKET, Key=APP)
         self.assertTrue(streams[0].closed)
-        self.assertFalse(self.outputs.exists())
+        self.assertNoReceipt()
 
     def test_metadata_must_match_even_after_timeout(self):
         self.store.upload_failure = "after"
@@ -396,26 +380,27 @@ class Transfer(Workflow):
         self.source_file()
         self.store.upload_failure = "after"
         for error, attempts in ((TimeoutError, 3), (PermissionError, 1)):
-            with self.subTest(error=error), patch.object(self.store, "upload_fileobj", wraps=self.store.upload_fileobj) as put:
-                with patch.object(self.store, "get_object", side_effect=error) as read, self.assertRaises(error):
+            with self.subTest(error=error), self.writer() as put:
+                with self.reader(error) as read, self.assertRaises(error):
                     self.send()
                 put.assert_called_once()
                 self.assertEqual(read.call_count, attempts)
-                self.assertFalse(self.outputs.exists())
+                self.assertNoReceipt()
+
+    def upload_client(self, missing=FileNotFoundError):
+        self.source_file()
+        self.env["ARTIFACT_OP"] = "upload"
+        return Mock(exceptions=SimpleNamespace(ClientError=ClientError, NoSuchKey=missing))
 
     def test_wrapped_upload_errors_only_recover_uncertain_writes(self):
         class Wrapped(Exception):
             pass
 
-        self.source_file()
-        self.env["ARTIFACT_OP"] = "upload"
-        client = Mock(exceptions=SimpleNamespace(ClientError=ClientError, NoSuchKey=FileNotFoundError))
+        client = self.upload_client()
 
         def disconnect(*args, **kwargs):
             self.store.upload_fileobj(*args, **kwargs)
-            error = ClientError(status, code)
-            error.operation_name = op
-            raise Wrapped from error
+            raise Wrapped from ClientError(status, code, op)
 
         client.upload_fileobj.side_effect = disconnect
         client.get_object.side_effect = self.store.get_object
@@ -427,27 +412,23 @@ class Transfer(Workflow):
             with self.subTest(op=op, status=status):
                 store = transfer.storage(lambda _: client, Wrapped)
                 if status in (400, 500, 503) and op != "UploadPart":
-                    transfer.upload(store, BUCKET, self.prefix, self.folder)
+                    self.upload(store)
                     self.assertReceipt(APP)
                     self.outputs.unlink()
                     client.get_object.assert_called_once_with(Bucket=BUCKET, Key=APP)
                 else:
                     with self.assertRaises(Wrapped):
-                        transfer.upload(store, BUCKET, self.prefix, self.folder)
+                        self.upload(store)
                     client.get_object.assert_not_called()
                 client.upload_fileobj.assert_called_once()
 
     def test_retry_transient_get_without_repeating_generic_upload(self):
-        self.source_file()
-        self.env["ARTIFACT_OP"] = "upload"
-        client = Mock(exceptions=SimpleNamespace(ClientError=ClientError, NoSuchKey=FileNotFoundError))
+        client = self.upload_client()
         client.upload_fileobj.side_effect = self.store.upload_fileobj
 
         def read(**kw):
             if client.get_object.call_count == 1:
-                error = ClientError(503, "SlowDown")
-                error.operation_name = "GetObject"
-                raise error
+                raise ClientError(503, "SlowDown", "GetObject")
             return self.store.get_object(**kw)
 
         client.get_object.side_effect = read
@@ -460,9 +441,6 @@ class Transfer(Workflow):
         class ResponseStreamingError(Exception):
             pass
 
-        class IncompleteReadError(Exception):
-            pass
-
         self.source_file()
         interrupted = ResponseStreamingError, IncompleteReadError
         original = self.store.upload_fileobj
@@ -472,29 +450,27 @@ class Transfer(Workflow):
                     original(*args, **kwargs)
                 raise failure
 
-            with self.subTest(error=failure), patch.object(self.store, "upload_fileobj", side_effect=put) as send:
-                with patch.object(self.store, "get_object", wraps=self.store.get_object) as read:
-                    if failure in interrupted:
-                        transfer.upload(self.store, BUCKET, self.prefix, self.folder, uncertain=interrupted)
-                        read.assert_called_once_with(Bucket=BUCKET, Key=APP)
-                        self.assertReceipt(APP)
-                        self.outputs.unlink()
-                    else:
-                        with self.assertRaises(failure):
-                            transfer.upload(self.store, BUCKET, self.prefix, self.folder, uncertain=interrupted)
-                        read.assert_not_called()
-                        self.assertFalse(self.outputs.exists())
+            with self.subTest(error=failure), self.writer(put) as send, self.reader() as read:
+                if failure in interrupted:
+                    self.upload(self.store, uncertain=interrupted)
+                    read.assert_called_once_with(Bucket=BUCKET, Key=APP)
+                    self.assertReceipt(APP)
+                    self.outputs.unlink()
+                else:
+                    with self.assertRaises(failure):
+                        self.upload(self.store, uncertain=interrupted)
+                    read.assert_not_called()
+                    self.assertNoReceipt()
                 send.assert_called_once()
 
         self.store.objects.clear()
         for failure in interrupted:
-            with patch.object(self.store, "upload_fileobj", side_effect=failure) as send, \
-                    patch.object(self.store, "get_object", wraps=self.store.get_object) as read:
+            with self.writer(failure) as send, self.reader() as read:
                 for kind in ("interrupted", "uncertain"):
                     with self.assertRaises(failure):
-                        transfer.upload(self.store, BUCKET, self.prefix, self.folder, **{kind: interrupted})
+                        self.upload(self.store, **{kind: interrupted})
                     self.assertEqual(read.call_count, 0 if kind == "interrupted" else 3)
-                    self.assertFalse(self.outputs.exists())
+                    self.assertNoReceipt()
                 self.assertEqual(send.call_count, 2)
 
     def test_upload_uses_hashed_stream(self):
@@ -516,14 +492,10 @@ class Transfer(Workflow):
         class ConnectTimeoutError(Exception):
             pass
 
-        class IncompleteReadError(Exception):
-            pass
-
         class NoSuchKey(Exception):
             pass
 
-        self.source_file()
-        client = Mock(exceptions=SimpleNamespace(NoSuchKey=NoSuchKey, ClientError=ClientError))
+        client = self.upload_client(NoSuchKey)
         streams = []
 
         def disconnect(*args, **kwargs):
@@ -542,17 +514,9 @@ class Transfer(Workflow):
 
         client.upload_fileobj.side_effect = disconnect
         client.get_object.side_effect = read
-        errors = SimpleNamespace(ConnectionClosedError=ConnectionError, ReadTimeoutError=TimeoutError,
-                                 ConnectTimeoutError=ConnectTimeoutError, EndpointConnectionError=ConnectionError,
-                                 ResponseStreamingError=ConnectionError, IncompleteReadError=IncompleteReadError)
-        sdk = {"boto3": Mock(), "botocore.config": Mock(), "botocore.exceptions": errors}
-        sdk["boto3.exceptions"] = SimpleNamespace(S3UploadFailedError=RuntimeError)
-        sdk["boto3"].client.return_value = client
-        self.env.update(ARTIFACT_LIB="offline", ARTIFACT_OP="upload",
-                        AWS_ACCESS_KEY_ID="mock", AWS_SECRET_ACCESS_KEY="mock", AWS_SESSION_TOKEN="mock")
-        with patch.dict(sys.modules, sdk), patch.object(sys, "path", sys.path[:]):
+        with offline_sdk(self.env, client, "upload", connect=ConnectTimeoutError, stream=ConnectionError) as config:
             transfer.main()
-        sdk["botocore.config"].Config.assert_called_once_with(retries=dict(mode="standard", total_max_attempts=1))
+        config.assert_called_once_with(retries=dict(mode="standard", total_max_attempts=1))
         client.meta.events.register_first.assert_called_once_with("needs-retry.s3", transfer.reject_redirect)
         self.assertEqual(client.meta.events.register.call_count, 2)
         client.upload_fileobj.assert_called_once()
@@ -573,7 +537,7 @@ class Transfer(Workflow):
         with self.partial_download(KEY):
             self.assertNoDownload(TimeoutError)
         self.assertFalse(list(self.folder.rglob("artifact.zip")))
-        with patch.object(self.store, "upload_fileobj", side_effect=AssertionError("unexpected upload")):
+        with self.writer(AssertionError("unexpected upload")):
             self.execute("download", attempt="2")
         self.assertEqual((self.dest / "manifest.json").read_bytes(), b"original")
         self.assertEqual(list(self.objects), [KEY])
@@ -686,7 +650,7 @@ class Transfer(Workflow):
                 self.put_zip("first", "a")
                 self.retry_files("first", "a")
 
-    def fail_second_link(self, replace_first=False):
+    def fail_second_link(self, replace_first=False, linked=False):
         self.put_zip(*NESTED)
         link = os.link
         first = self.dest / NESTED[0]
@@ -694,6 +658,8 @@ class Transfer(Workflow):
         def interrupted(*args, **kwargs):
             if not first.exists():
                 return link(*args, **kwargs)
+            if linked:
+                link(*args, **kwargs)
             if replace_first:
                 self.source_file(b"other", "replacement").replace(first)
             raise OSError("link interrupted")
@@ -729,6 +695,28 @@ class Transfer(Workflow):
         self.assertEqual(keep.read_bytes(), b"original")
         self.retry_files(*NESTED)
         self.assertEqual(keep.read_bytes(), b"original")
+
+    def test_link_receipt_lost_and_rollback_is_private(self):
+        unlink = os.unlink
+        parents = []
+
+        def remove(name, *, dir_fd=None):
+            if dir_fd is None:
+                return unlink(name)
+            record = os.fstat(dir_fd)
+            self.assertFalse(record.st_mode & 0o077)
+            self.assertFalse(any(os.path.samestat(record, info) for info in parents))
+            unlink(name, dir_fd=dir_fd)
+
+        self.dest.mkdir()
+        for name in NESTED:
+            folder = (self.dest / name).parent
+            folder.mkdir(parents=True)
+            parents.append(folder.stat())
+        with patch.object(os, "unlink", remove):
+            self.fail_second_link(linked=True)
+        self.assertFalse(any((self.dest / name).exists() for name in NESTED))
+        self.retry_files(*NESTED)
 
     def test_rollback_preserves_concurrent_replacement(self):
         first = self.fail_second_link(replace_first=True)
