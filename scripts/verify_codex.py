@@ -975,8 +975,9 @@ def retire_previous(pr, outer):
         start = (offset(groups, span) * width + offset(width, span * groups)) % len(queue)
         queue = queue[start:] + queue[:start]
     group = queue[:width]
-    refresh = min(4, width, max(1, budget - width))
-    lookups = list(dict.fromkeys(group + rotate(cached, refresh, span)))
+    # 已核完的批次先留一轮给当前候选，之后再轮查延迟回写。
+    refresh = [] if not group and markers and batch_suffix(markers[0]) in verified else rotate(cached, 1, span)
+    lookups = list(dict.fromkeys(group + refresh))
 
     # 成功线索与普通提交分别记录，避免新线索挤掉普通提交的进度。
     def checked(done):
@@ -1030,7 +1031,7 @@ def retire_previous(pr, outer):
         raise change
     require(not incomplete, "旧状态不完整")
     # 末项也可能耗尽复核余量，下一轮优先核验当前候选。
-    if group and not checkpoint and not blocked and remaining < 110 + 10 * pages_cost:
+    if group and not checkpoint and not blocked and (start - remaining > 16 or remaining < 110 + 10 * pages_cost):
         checkpoint = checked(group)
     if checkpoint:
         require(not blocked, "保留旧阻断")

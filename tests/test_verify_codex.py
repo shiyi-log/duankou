@@ -890,7 +890,9 @@ class VerifyCodexTests(unittest.TestCase):
                 self.assertLastStatus("success")
 
     def test_repeated_foreign_successes_leave_budget_for_batches(self):
-        self.foreign_history(0, 32)
+        for count in (4, 22, 32):
+            self.reset_history()
+            self.foreign_history(0, count)
         for size, count in product((16, 101), (100, 130, 136, 160, 165, 169, 300)):
             self.reset_history()
             self.foreign_history(size, count)
@@ -910,13 +912,13 @@ class VerifyCodexTests(unittest.TestCase):
             review.remaining -= 1
             if route == "graphql" and "beforeCommit" in payload["query"]:
                 self.past["commits"] = page_for(nodes, payload["variables"], "commits", 100)
-            if count in (32, 100) and "/statuses?" in route and status_path(C.head) not in route:
+            if count in (4, 22, 32, 100) and "/statuses?" in route and status_path(C.head) not in route:
                 path, _, page = route.partition("&page=")
-                if page == "5":
+                if page == ("40" if count == 4 else "5"):
                     return self.github(path)
                 return [dict(context=page or "other")] * 100
-            if count in (32, 136) and COMMENTS in route:
-                if route.endswith("&page=4"):
+            if count in (4, 22, 32, 136) and COMMENTS in route:
+                if route.endswith("&page=17" if count == 22 else "&page=4"):
                     return [self.report]
                 return [dict(user=OWNER, id=route)] * 100
             if count == 130 and status_path(C.head) in route:
