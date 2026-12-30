@@ -46,14 +46,14 @@ class Store(Inventory):
         data, options = self.objects[Key]
         return dict(Body=BytesIO(data), ContentLength=len(data), Metadata=options["Metadata"])
 
-    def download_file(self, bucket, key, file):
+    def download_fileobj(self, bucket, key, file):
         assert bucket == BUCKET and key.startswith(RUN_PREFIX)
         if key == self.partial_key:
-            Path(file).write_bytes(b"partial")
+            file.write(b"partial")
             if self.interrupt:
                 raise TimeoutError("download interrupted")
         else:
-            Path(file).write_bytes(self.objects[key][0])
+            file.write(self.objects[key][0])
 
 
 class Transfer(Workflow):
@@ -109,7 +109,16 @@ class Transfer(Workflow):
         self.source_file()
         self.send()
         self.assertNoDownload(ValueError, "checksum", ARTIFACT_ID=APP, EXPECTED_SHA256="0" * 64)
-        self.receive(EXPECTED_SHA256=sha(self.objects[APP][0]))
+        stage = transfer.stage_archive
+
+        def replace(*args):
+            with ZipFile(self.folder / "artifact.zip", "w") as other:
+                other.writestr("other", b"changed")
+            stage(*args)
+
+        with patch.object(transfer, "stage_archive", replace):
+            self.receive(EXPECTED_SHA256=sha(self.objects[APP][0]))
+        self.assertFalse((self.dest / "other").exists())
         self.assertEqual((self.dest / "file").read_bytes(), b"original")
 
     def test_approval_binds_every_path_and_byte(self):
@@ -185,7 +194,8 @@ class Transfer(Workflow):
     def test_digest_includes_last_partial_block(self):
         data = b"x" * (2 * 1024 * 1024) + b"tail"
         path = self.source_file(data, "large")
-        self.assertEqual(transfer.digest(path), sha(data))
+        with path.open("rb") as stream:
+            self.assertEqual(transfer.hash_stream(stream), sha(data))
 
     def test_wrong_scope_rejected_before_any_request(self):
         self.source_file()
@@ -615,7 +625,7 @@ class Transfer(Workflow):
                 with self.subTest(key=key, missing=missing), patch.dict(meta, {key: "bad"}):
                     if missing:
                         del meta[key]
-                    with patch.object(self.store, "download_file", side_effect=AssertionError):
+                    with patch.object(self.store, "download_fileobj", side_effect=AssertionError):
                         self.assertNoDownload(ValueError, ARTIFACT_ID=APP, attempt="2")
 
     def test_reject_paths(self):

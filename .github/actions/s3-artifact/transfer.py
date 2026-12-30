@@ -28,15 +28,12 @@ env = os.environ
 TRANSPORT_ERRORS = (TimeoutError, ConnectionError)
 
 
-def digest(path):
-    with path.open("rb") as source:
-        return hash_stream(source)
-
-
 def hash_stream(source):
+    source.seek(0)
     checksum = hashlib.sha256()
     for chunk in iter(lambda: source.read(1024 * 1024), b""):
         checksum.update(chunk)
+    source.seek(0)
     return checksum.hexdigest()
 
 
@@ -221,9 +218,7 @@ def send_bundle(s3, bucket, prefix, archive, uncertain, interrupted):
                 print("::warning::No matching artifact files")
             return
     size = archive.tell()
-    archive.seek(0)
     sha = hash_stream(archive)
-    archive.seek(0)
     # A previous upload of identical bytes at the same key must not count.
     metadata = dict(provenance(env["GITHUB_RUN_ATTEMPT"]), sha256=sha, upload=secrets.token_hex(16))
     lost = None
@@ -459,7 +454,6 @@ def download(s3, bucket, prefix, tmp):
     with ExitStack() as handles, ExitStack() as cleanup:
         staging = None
         for label, key in objects.items():
-            archive = tmp / "artifact.zip"
             info = s3.head_object(Bucket=bucket, Key=key).get("Metadata") or {}
             if not re.fullmatch(r"[a-f0-9]{64}", info.get("sha256", "")):
                 raise ValueError("Missing or invalid SHA-256 metadata")
@@ -469,16 +463,17 @@ def download(s3, bucket, prefix, tmp):
                 raise ValueError("Artifact provenance mismatch")
             if pinned and info["sha256"] != pinned:
                 raise ValueError("Unexpected artifact checksum")
-            s3.download_file(bucket, key, str(archive))
-            if digest(archive) != info.get("sha256"):
-                raise ValueError("Artifact checksum mismatch")
-            if staging is None:
-                root = scope.directory_fd(handles, dest, create=True)
-                staging = dest / secrets.token_hex(16)
-                os.mkdir(staging.name, 0o700, dir_fd=root)
-                source = scope.directory_fd(handles, Path(staging.name), root)
-                cleanup.callback(discard_staging, root, staging.name, os.fstat(source), directory=True)
-            stage_archive(archive, dest if flat else dest / label, staging, source, staged, folders, cleanup)
+            with tempfile.TemporaryFile(dir=tmp) as archive:
+                s3.download_fileobj(bucket, key, archive)
+                if hash_stream(archive) != info.get("sha256"):
+                    raise ValueError("Artifact checksum mismatch")
+                if staging is None:
+                    root = scope.directory_fd(handles, dest, create=True)
+                    staging = dest / secrets.token_hex(16)
+                    os.mkdir(staging.name, 0o700, dir_fd=root)
+                    source = scope.directory_fd(handles, Path(staging.name), root)
+                    cleanup.callback(discard_staging, root, staging.name, os.fstat(source), directory=True)
+                stage_archive(archive, dest if flat else dest / label, staging, source, staged, folders, cleanup)
         commit_download(dest, root, source, staged, cleanup, staging)
     for key in objects.values():
         print("Verified " + key)
