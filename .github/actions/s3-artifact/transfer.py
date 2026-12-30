@@ -193,7 +193,7 @@ def main():
     sys.path.insert(0, env["ARTIFACT_LIB"])
     import boto3
     from botocore.config import Config
-    from botocore.exceptions import ConnectionClosedError, ReadTimeoutError
+    from botocore.exceptions import ConnectionClosedError, ReadTimeoutError, ResponseStreamingError
     if not all(env.get(k) for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")):
         raise ValueError("Missing temporary AWS credentials")
 
@@ -201,7 +201,8 @@ def main():
         retries = {"mode": "standard", "total_max_attempts": attempts}
         return boto3.client("s3", region_name=env["ARTIFACT_REGION"], config=Config(retries=retries))
 
-    run(storage(client), (ConnectionClosedError, ReadTimeoutError, TimeoutError, ConnectionError))
+    uncertain = (ConnectionClosedError, ReadTimeoutError, TimeoutError, ConnectionError)
+    run(storage(client), uncertain, uncertain + (ResponseStreamingError,))
 
 
 def storage(client):
@@ -214,10 +215,10 @@ def storage(client):
     return reader
 
 
-def run(s3, uncertain=(TimeoutError, ConnectionError)):
+def run(s3, uncertain=(TimeoutError, ConnectionError), interrupted=(TimeoutError, ConnectionError)):
     prefix = scope.run_prefix(env)
     if env["ARTIFACT_OP"] in ("release-check", "release-upload", "release-download"):
-        return release_handoff.run(s3, env, uncertain)
+        return release_handoff.run(s3, env, uncertain, interrupted)
     bucket = scope.BUCKET
     op = env["ARTIFACT_OP"]
     if op not in ("upload", "download", "check-new"):

@@ -61,6 +61,9 @@ class Store(Inventory):
 class Recovery(Workflow):
     def setUp(self):
         super().setUp()
+        pause = patch.object(transfer.release_handoff, "sleep")
+        self.sleep = pause.start()
+        self.addCleanup(pause.stop)
         for name, data in assets().items():
             (self.source / name).write_bytes(data)
         self.store = Store()
@@ -112,6 +115,88 @@ class Recovery(Workflow):
             with self.assertRaisesRegex(RuntimeError, "元数据"):
                 self.execute("upload")
             put.assert_called_once()
+        self.assertFalse(self.outputs.exists())
+
+    def test_ambiguous_put_waits_only_for_a_complete_empty_listing(self):
+        paginate = self.store.paginate
+        self.store.lose_receipt = True
+        calls = []
+
+        def delayed(**kw):
+            if self.store.puts:
+                calls.append(kw)
+                if len(calls) <= 2:
+                    return [dict(IsTruncated=False, KeyCount=0)]
+            return paginate(**kw)
+
+        with patch.object(self.store, "paginate", side_effect=delayed):
+            self.upload()
+        self.assertEqual([c.args[0] for c in self.sleep.call_args_list], [1, 2])
+        self.assertEqual(len(self.store.puts), 1)
+        self.assertEqual(self.store.reads, [KEY])
+
+    def test_ambiguous_put_cannot_outwait_a_conflict_or_partial_page(self):
+        for case in ("missing", "conflict", "partial"):
+            self.store = Store()
+            self.sleep.reset_mock()
+
+            def lost(**request):
+                self.store.puts.append(request)
+                if case == "conflict":
+                    self.store.objects[KEY.replace("/123/", "/124/")] = None
+                if case == "partial":
+                    self.store.paginate = Mock(return_value=[dict(IsTruncated=True, KeyCount=0)])
+                raise TimeoutError
+
+            with self.subTest(case=case), patch.object(self.store, "put_object", lost):
+                with self.assertRaises(RuntimeError):
+                    self.execute("upload")
+                self.assertEqual(self.sleep.call_count, 3 if case == "missing" else 0)
+                self.assertEqual(len(self.store.puts), 1)
+                self.assertFalse(self.store.reads or self.outputs.exists())
+
+    def test_interrupted_stream_reopens_only_the_exact_object_and_closes_each_body(self):
+        get = self.store.get_object
+        streams = []
+
+        def interrupted(**kw):
+            response = get(**kw)
+            body = response["Body"]
+            streams.append(body)
+            if len(streams) <= failures:
+                body.read(2)
+                body.read = Mock(side_effect=ConnectionResetError)
+            return response
+
+        for failures in (3, 1):
+            self.store.objects.clear()
+            self.store.puts.clear()
+            self.store.reads.clear()
+            streams.clear()
+            with self.subTest(failures=failures), patch.object(self.store, "get_object", interrupted):
+                if failures == 3:
+                    with self.assertRaises(ConnectionResetError):
+                        self.execute("upload")
+                    self.assertFalse(self.outputs.exists())
+                else:
+                    self.upload()
+                self.assertEqual(self.store.reads, [KEY] * min(3, failures + 1))
+                self.assertTrue(all(body.closed for body in streams))
+                self.assertEqual(len(self.store.puts), 1)
+
+    def test_validation_error_never_retries_or_emits_a_receipt(self):
+        get = self.store.get_object
+
+        def mismatch(**kw):
+            result = get(**kw)
+            result["Metadata"]["revision"] = "b" * 40
+            return result
+
+        with patch.object(self.store, "get_object", mismatch), self.assertRaisesRegex(RuntimeError, "元数据"):
+            self.execute("upload")
+        self.assertEqual(self.store.reads, [KEY])
+        self.assertEqual(len(self.store.puts), 1)
+        self.sleep.assert_not_called()
         self.assertFalse(self.outputs.exists())
 
     def test_read_retries_do_not_repeat_put(self):

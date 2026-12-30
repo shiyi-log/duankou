@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 import re
+from time import sleep
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from scripts import artifact_scope as scope
@@ -45,7 +46,7 @@ def identity(env):
     return bundle
 
 
-def check_inventory(store, bucket, bundle, *, present):
+def inventory(store, bucket, bundle, *, present):
     """Do not select a winner among attempts or skip an incomplete listing."""
     found = False
     for key in scope.keys(store, bucket, scope.PREFIX):
@@ -53,7 +54,17 @@ def check_inventory(store, bucket, bundle, *, present):
         if key.startswith(scope.PREFIX + bundle.run + "/") or key.rsplit("/", 1)[-1].startswith(f"duankou-{bundle.tag}-"):
             require(present and not found and key == bundle.key, "同版制品已存在或有冲突")
             found = True
-    require(found == present, "对象缺失或未完成列举")
+    return found
+
+
+def check_inventory(store, bucket, bundle, *, present, settling=False):
+    # Only a complete, empty result after an uncertain PUT can mean a write is still in flight.
+    for delay in ((0, 1, 2, 4) if settling else (0,)):
+        if delay:
+            sleep(delay)
+        if inventory(store, bucket, bundle, present=present) == present:
+            return
+    raise RuntimeError("对象缺失")
 
 
 def pack(directory, bundle):
@@ -69,16 +80,28 @@ def pack(directory, bundle):
     return result.getvalue()
 
 
-def read_back(store, bucket, bundle, expected):
-    check_inventory(store, bucket, bundle, present=True)
-    response = store.get_object(Bucket=bucket, Key=bundle.key)
-    body = response["Body"]
-    try:
-        require(response["Metadata"] == bundle.metadata(expected), "原对象来源或摘要元数据不符")
-        data = body.read()
-    finally:
-        body.close()
-    require(len(data) == response["ContentLength"] and digest(data) == expected, "原对象长度或摘要不符")
+def read_zip(store, bucket, bundle, expected, interrupted):
+    # SDK request retries stop at the response headers. Reopen the exact key after stream failure.
+    for attempt in range(3):
+        response = store.get_object(Bucket=bucket, Key=bundle.key)
+        body = response["Body"]
+        try:
+            require(response["Metadata"] == bundle.metadata(expected), "原对象来源或摘要元数据不符")
+            data = body.read()
+        except interrupted:
+            if attempt == 2:
+                raise
+        else:
+            require(len(data) == response["ContentLength"] and digest(data) == expected, "原对象长度或摘要不符")
+            return data
+        finally:
+            body.close()
+        sleep(2 ** attempt)
+
+
+def read_back(store, bucket, bundle, expected, interrupted, *, settling=False):
+    check_inventory(store, bucket, bundle, present=True, settling=settling)
+    data = read_zip(store, bucket, bundle, expected, interrupted)
     with ZipFile(BytesIO(data)) as archive:
         require(sorted(archive.namelist()) == sorted(filenames(bundle.tag)), "ZIP 附件缺失、重复或未知")
         files = {name: archive.read(name) for name in archive.namelist()}
@@ -87,7 +110,7 @@ def read_back(store, bucket, bundle, expected):
     return files
 
 
-def run(store, env, uncertain):
+def run(store, env, uncertain, interrupted):
     bundle = identity(env)
     bucket = env["ARTIFACT_BUCKET"]
     op = env["ARTIFACT_OP"]
@@ -96,7 +119,7 @@ def run(store, env, uncertain):
         return
     directory = Path(env["ARTIFACT_PATH"])
     if op == "release-download":
-        files = read_back(store, bucket, bundle, env["EXPECTED_SHA256"])
+        files = read_back(store, bucket, bundle, env["EXPECTED_SHA256"], interrupted)
         directory.mkdir(exist_ok=False)
         for name, data in files.items():
             with (directory / name).open("xb") as output:
@@ -107,14 +130,16 @@ def run(store, env, uncertain):
     data = pack(directory, bundle)
     expected = digest(data)
     check_inventory(store, bucket, bundle, present=False)
+    settling = False
     try:
         store.put_object(Bucket=bucket, Key=bundle.key, Body=data, IfNoneMatch="*",
                          Metadata=bundle.metadata(expected), Tagging="retention=30",
                          ServerSideEncryption="AES256", ChecksumAlgorithm="SHA256")
     except uncertain:
         # A transport failure says nothing about whether S3 committed the write.
+        settling = True
         print("未收到上传回执，只读核验本次构建的原对象")
-    read_back(store, bucket, bundle, expected)
+    read_back(store, bucket, bundle, expected, interrupted, settling=settling)
     with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         print("artifact-id=" + bundle.key, file=output)
         print("artifact-sha256=" + expected, file=output)
