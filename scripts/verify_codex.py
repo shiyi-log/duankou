@@ -7,6 +7,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from time import monotonic
 
 
 ORG, PERSONAL = "shiyi-work/duankou", "shiyi-log/duankou"
@@ -21,7 +22,7 @@ PRIOR = """query($number:Int!, $commits:String, $pushes:String){
    headRefOid baseRefOid
    commits(first:100,after:$commits){pageInfo{hasNextPage endCursor}
     nodes{commit{... previous}}}
-   pushes:timelineItems(first:100,after:$pushes,itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]){
+   pushes:timelineItems(first:20,after:$pushes,itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]){
     pageInfo{hasNextPage endCursor}
     nodes{... on HeadRefForcePushedEvent{beforeCommit{... previous}}}}
   }
@@ -29,6 +30,13 @@ PRIOR = """query($number:Int!, $commits:String, $pushes:String){
 }
 fragment previous on Commit {
  oid status{contexts{context state}}
+}"""
+ANCESTORS = """query($oid:GitObjectID!, $after:String){
+ repository(owner:"shiyi-work", name:"duankou"){
+  object(oid:$oid){... on Commit{oid history(first:100,after:$after){
+   pageInfo{hasNextPage endCursor} nodes{oid status{contexts{context state}}}
+  }}}
+ }
 }"""
 PR_FIELDS = """
   repository(owner:"shiyi-work", name:"duankou") {
@@ -73,7 +81,15 @@ def require(ok, message):
         raise ValueError(message)
 
 
+# 为所有 PR 共用的请求和耗时设限，给 Actions 超时前的失败报告留出余量。
+REQUESTS = 240
+remaining, deadline = REQUESTS, float("inf")
+
+
 def call(route, payload=None):
+    global remaining
+    require(remaining > 0 and monotonic() < deadline, "本轮请求已达上限")
+    remaining -= 1
     args = ["gh", "api", "--hostname", "github.com", route]
     if payload is not None:
         args.extend(["--method", "POST", "--input", "-"])
@@ -416,6 +432,8 @@ def write_status(c, desired, last, expected=None):
     # 成功写入后响应丢失时，撤销路径也须保留被它遮住的可信失败。
     if blocker(c, before):
         desired = failure
+    if desired["state"] == "success":
+        require(remaining >= 25 and monotonic() + 60 < deadline, "无复核余量")
     saved = call(route, desired)
     after = list(history(c))
     require(all(saved.get(k) == v for k, v in desired.items()) and actions(saved)
@@ -689,11 +707,28 @@ def no_success(commit):
     return len(states) == 1 and states[0] in ("PENDING", "FAILURE", "ERROR", "EXPECTED")
 
 
+def ancestors(tip):
+    # 两次扫描之间可能先快进再强推。沿 GitHub 持久保留的强推前提交追溯祖先。
+    cursor = None
+    while True:
+        data = call("graphql", dict(query=ANCESTORS, variables=dict(oid=tip, after=cursor)))
+        obj = data["data"]["repository"]["object"]
+        require(not data.get("errors") and obj["oid"] == tip, "旧源提交不符")
+        page = obj["history"]
+        require(page["nodes"] and (cursor or page["nodes"][0]["oid"] == tip), "祖先记录不完整")
+        yield from page["nodes"]
+        info = page["pageInfo"]
+        if info["hasNextPage"] is False:
+            return
+        require(info["hasNextPage"] is True and info["endCursor"] and info["endCursor"] != cursor, "祖先分页异常")
+        cursor = info["endCursor"]
+
+
 def retire_previous(pr):
     n, base, source = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
     require(re.fullmatch("[0-9a-f]{40}", source), "无效提交")
     cursors = {"commits": None, "pushes": None}
-    checked = set()
+    checked, tips = set(), set()
     observed = unconfirmed = None
     lookups = 0
     incomplete = False
@@ -706,8 +741,16 @@ def retire_previous(pr):
             page = snapshot[field]
             require(type(page["nodes"]) is list and type(page["pageInfo"]["hasNextPage"]) is bool,
                     "旧提交分页异常")
+            commits = []
             for node in page["nodes"]:
-                commit = node["commit" if field == "commits" else "beforeCommit"]
+                if field == "commits":
+                    commits.append(node["commit"])
+                else:
+                    tip = node["beforeCommit"]["oid"]
+                    if tip not in tips:
+                        tips.add(tip)
+                        commits.extend(ancestors(tip))
+            for commit in commits:
                 require(commit and re.fullmatch("[a-f0-9]{40}", commit["oid"]), "无法确定历史提交")
                 head = commit["oid"]
                 if head == source or head in checked:
@@ -781,6 +824,8 @@ def withdraw_after_list_error():
 
 
 def main():
+    global remaining, deadline
+    remaining, deadline = REQUESTS, monotonic() + 310
     require(os.environ.get("GITHUB_REPOSITORY") == ORG
             and os.environ.get("GITHUB_REPOSITORY_ID") == str(SOURCE)
             and os.environ.get("GITHUB_REF") == "refs/heads/main"
@@ -798,10 +843,11 @@ def main():
         print(f"无法列出 PR ({type(error).__name__})", file=sys.stderr)
         withdraw_after_list_error()
         return 1
-    for pr in pulls:
+    for pr in sorted(pulls, key=lambda p: not eligible(p)):
         n = pr["number"]
         try:
-            prior, uncertain = retire_previous(pr)
+            # 外部作者从未具备本项目成功绑定的资格，但其当前提交仍须检查复用。
+            prior, uncertain = retire_previous(pr) if actor(pr["user"], OWNER, "shiyi-log", "User") else (None, None)
         except Exception as error:
             failed = True
             print(f"PR #{n} 无法确认旧提交 ({type(error).__name__})", file=sys.stderr)
