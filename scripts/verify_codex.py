@@ -188,23 +188,21 @@ def verdict(body, head):
         return "pending"
     try:
         data = json.loads(match[1], object_pairs_hook=unique)
-        code = data["code_review"]
-        if (code["commit_sha"] != head or code["status"] != "completed"
-                or set(code) != {"commit_sha", "status", "has_any_findings", "has_unresolved_findings"}):
+        flags = ("has_any_findings", "has_unresolved_findings")
+        fields = {"commit_sha", "status", *flags}
+        for section in ("code_review", "security_review"):
+            item = data[section]
+            if not isinstance(item, dict) or set(item) != fields:
+                return "pending"
+            # 只有安全审查可用完整四字段均为 JSON null 表示未启用。
+            if section == "security_review" and all(value is None for value in item.values()):
+                continue
+            if (item["commit_sha"] != head or item["status"] != "completed"
+                    or any(type(item[key]) is not bool for key in flags)):
+                return "pending"
+        if data["security_review"]["has_unresolved_findings"] is True:
             return "pending"
-        flags = (code["has_any_findings"], code["has_unresolved_findings"])
-        if not all(type(value) is bool for value in flags):
-            return "pending"
-        security = data.get("security_review")
-        if not isinstance(security, dict) or set(security) != set(code):
-            return "pending"
-        # 只接受完整四字段均为 JSON null 的未启用标记。
-        disabled = all(value is None for value in security.values())
-        if not disabled and (security["status"] != "completed" or security["commit_sha"] != head
-                             or type(security["has_any_findings"]) is not bool
-                             or security["has_unresolved_findings"] is not False):
-            return "pending"
-        return "failure" if any(flags) else "success"
+        return "failure" if any(data["code_review"][key] for key in flags) else "success"
     except (ValueError, KeyError, TypeError, AttributeError):
         return "pending"
 

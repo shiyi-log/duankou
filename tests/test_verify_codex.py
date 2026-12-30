@@ -707,14 +707,19 @@ class VerifyCodexTests(unittest.TestCase):
         for security in (DISABLED, CLEAN):
             self.assertEqual(review.verdict(summary(dirty, security), C.head), "failure")
 
-    def test_security_flag_must_be_boolean(self):
-        for flag in (0, "true", None):
-            self.assertEqual(review.verdict(summary(CLEAN, dict(CLEAN, has_unresolved_findings=flag)),
-                                            C.head), "pending")
-        malformed = dict(CLEAN)
-        del malformed["has_unresolved_findings"]
-        self.assertEqual(review.verdict(summary(CLEAN, malformed), C.head), "pending")
-        self.assertEqual(review.verdict(summary(CLEAN, CLEAN), C.head), "success")
+    def test_security_flags_must_be_boolean(self):
+        for key in ("has_any_findings", "has_unresolved_findings"):
+            for value in (0, 1, "false", "true", None, OMITTED, False, True):
+                with self.subTest(field=key, value=value):
+                    security = dict(CLEAN)
+                    if value is OMITTED:
+                        del security[key]
+                    else:
+                        security[key] = value
+                    ok = value is False or (key == "has_any_findings" and value is True)
+                    self.statuses.clear()
+                    self.writes.clear()
+                    self.check_security_status(security, "success" if ok else "pending")
 
     def test_stale_run_never_withdraws_new_success(self):
         self.statuses.append(dict(C.status("success"), creator=WRITER))
