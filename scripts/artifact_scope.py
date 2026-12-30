@@ -81,7 +81,7 @@ def new_file(parent, name):
 
 
 def member_name(entry):
-    if (entry.filename != entry.orig_filename or entry.is_dir()
+    if (entry.filename != entry.orig_filename or entry.is_dir() or entry.external_attr & 0x18
             or stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG)):
         raise ValueError("Unexpected ZIP entry")
     return entry.filename
