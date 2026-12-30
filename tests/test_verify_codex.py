@@ -166,6 +166,8 @@ class VerifyCodexTests(unittest.TestCase):
     def github(self, route, payload=None):
         if route == "graphql":
             if "ids" in payload["variables"]:
+                if self.ancestor is None:
+                    raise TimeoutError
                 return dict(data=dict(nodes=[self.ancestor]))
             if "beforeCommit" in payload["query"]:
                 return {"data": {"repository": {"pullRequest": self.past}}}
@@ -673,7 +675,7 @@ class VerifyCodexTests(unittest.TestCase):
     def test_only_explicit_negative_status_skips_lookup(self):
         item = dict(context=review.CONTEXT.lower(), state="PENDING")
         for items in ([item], [], [dict(item, state="SUCCESS")], [item, item], [{}]):
-            self.assertEqual(review.no_success(dict(status=dict(contexts=items))), items == [item])
+            self.assertEqual(review.priority(dict(status=dict(contexts=items))) is None, items == [item])
 
     def test_unbounded_fallback_stops_without_approval(self):
         nodes = [dict(commit=dict(oid=f"{i:040x}")) for i in range(101)]
@@ -688,6 +690,15 @@ class VerifyCodexTests(unittest.TestCase):
         lost = nodes[0]["commit"]
         lost["node"] = "prior"
         status = dict(contexts=[dict(context=review.CONTEXT, state="SUCCESS")])
+        other = nodes[-1]["commit"]
+        other["status"] = status
+        self.ancestor = None
+        with self.track_heads({other["oid"]: [saved()]}) as posts:
+            self.assertScan(1)  # 祖先批量查询不可用
+            self.assertTrue(posts[other["oid"]])
+        self.ancestor = dict(lost, status=dict(contexts=[dict(context="CI", state="SUCCESS")]))
+        with scripted_reads({status_path(lost["oid"]): repeat(TimeoutError)}):
+            self.assertScan(0)
         self.ancestor = dict(lost, status=status)
         with self.track_heads({lost["oid"]: [saved()]}) as posts:
             self.assertScan(0)

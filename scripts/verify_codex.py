@@ -75,7 +75,7 @@ def require(ok, message):
         raise ValueError(message)
 
 
-# 为所有 PR 共用的请求和耗时设限，给 Actions 超时前的失败报告留出余量。
+# 所有 PR 共用预算，预留失败报告时间。
 REQUESTS = 240
 remaining, deadline = REQUESTS, float("inf")
 
@@ -172,7 +172,7 @@ def candidate(n):
 
 
 def verify_base(c):
-    # 单独读取主线。请求异常时，调用方仍知道刚才读到的候选。
+    # 先记候选，防主线查询失败。
     require(read("/git/ref/heads/main")["object"]["sha"] == c.base == os.environ["GITHUB_SHA"],
             "请在最新组织 main 上重新核验")
 
@@ -192,7 +192,7 @@ def unique(pairs):
 
 
 def verdict(body, head):
-    # 只接受已知版本的结构化 Code Review，忽略评论正文、点赞和人工批准。
+    # 只接受已知版本的结构化 Code Review。
     lines = body.splitlines()
     if len(lines) < 2 or lines[0] != HEADER or body.count("<!-- codex-review-state:") != 1:
         return "pending"
@@ -207,7 +207,7 @@ def verdict(body, head):
             item = data[section]
             if not isinstance(item, dict) or set(item) != fields:
                 return "pending"
-            # 只有安全审查可用完整四字段均为 JSON null 表示未启用。
+            # 仅安全审查可用四个 null 表示停用。
             if section == "security_review" and all(value is None for value in item.values()):
                 continue
             if (item["commit_sha"] != head or item["status"] != "completed"
@@ -235,7 +235,7 @@ def receipt(c):
                and (item.get("body") or "").startswith(HEADER)]
     report = reports[0] if len(reports) == 1 else None
     app = (report or {}).get("performed_via_github_app") or {}
-    # 未取得可信摘要时也要查询时间线，不能等到审查完成后才记录返回时间。
+    # 没有摘要也须记录返回时间。
     variables = {"number": c.number}
     if app.get("id") == APP and app.get("slug") == CONNECTOR:
         variables["id"] = report["node_id"]
@@ -248,7 +248,7 @@ def receipt(c):
     check_source(pr, c.number, c.base, c.head, True)
     if pr["isDraft"] is not False or pr["state"] != "OPEN":
         raise UnclearBinding("摘要对应的 PR 已变")
-    # 源分支退回同一提交时，其状态历史看不到中间提交。用 PR 时间线补足时效证据。
+    # 提交状态看不到中途换源，须补查 PR 时间线。
     events = pr["timelineItems"]["nodes"]
     forces = pr["lastForce"]["nodes"]
     require(all(type(items) is list and len(items) <= 1 for items in (events, forces)), "PR 时间线不完整")
@@ -256,7 +256,7 @@ def receipt(c):
     pending = ("pending", Evidence(0, "", "", events, forces))
     merge = pr["potentialMergeCommit"]
     if not merge or not merge.get("oid"):
-        # 合并性重算不允许放行，但不能丢失已确认源提交的返回时间线。
+        # 重算合并性期间仅保留已确认源的时间线。
         return pending
     if merge["oid"] != c.merge:
         raise UnclearBinding("摘要与 PR 详情中的候选不一致")
@@ -294,7 +294,7 @@ def matches(c, status):
         return True
     expected = c.status(status["state"])
     if owner(status):
-        # 兼容切换前的 Mac 记录。合并候选的第一个父提交必须是当前基线。
+        # 兼容旧 Mac 记录，校验第一父提交。
         legacy = f"Codex {status['state']} on PR #{c.number}, candidate {c.merge}"
         if status.get("description") == legacy:
             expected["description"] = legacy
@@ -310,7 +310,7 @@ def needs_new_review(c, status):
 
 
 def fresh_code_review(c, evidence, threshold):
-    # 整条评论的 updated_at 也会因安全审查更新，只认 Code Review 行自己的完成时间。
+    # 安全审查也会更新评论，只认代码审查完成时间。
     rows = [line for line in evidence.body.splitlines() if line.startswith("| 📝 **Code Review** |")]
     if len(rows) != 1:
         return False
@@ -357,7 +357,7 @@ def unique_head(c, prior=None, *, check_merge=True):
             return False
         found = True
         listed = listed_candidate(pr)
-        # 详情中暂时没有候选时，仍与之前的可信记录比较补查列表中的具体 SHA。
+        # 详情缺失时仍用可信记录比对补查列表。
         same = listed is None or (listed == c if c.merge else matches(listed, prior))
         if pr["base"]["sha"] != c.base:
             raise CandidateChanged("PR 列表中的基线已变")
@@ -416,14 +416,14 @@ def blocker(c, records):
 
 
 def write_status(c, desired, last, expected=None):
-    # 提交状态没有条件写入。前后核对完整历史，不能只看自己写入的最新一条。
+    # 状态不能条件写入，前后均核对完整历史。
     before = list(history(c))
     require((before[0] if before else None) == last and (expected is None or before == expected),
             "回写前历史已变")
     route = f"repos/{ORG}/statuses/{c.head}"
     failure = c.status("failure") if c.merge else dict(
         shared_pending(c.head), state="failure", description="Independent review blocked this commit")
-    # 成功写入后响应丢失时，撤销路径也须保留被它遮住的可信失败。
+    # 成功回执丢失也须保留被遮住的可信失败。
     if blocker(c, before):
         desired = failure
     if desired["state"] == "success":
@@ -446,15 +446,14 @@ def reconcile(n, expected_head, *, observed=None):
     c = observed if observed is not None else candidate(n)
     require(c.number == n and c.head == expected_head, "PR 列表与候选不一致")
     verify_base(c)
-    # 同一 head 可回到早先的候选，最新一条状态不能代表其阻断历史。
+    # 同源可返回旧候选，须看完整阻断历史。
     records = list(history(c))
     prior = records[0] if records else None
     blocked = blocker(c, records)
     if blocked and prior["state"] == "failure":
         return blocked
     verify_tree(c)
-    # 状态按新到旧排列。成功或普通待定不能抹去上次切换候选时的重审门槛。
-    # 延迟到达的成功或普通待定可能盖住另一个候选，向前找最近一次可信重审边界。
+    # 从新到旧找可信重审时间，跳过延迟的成功或普通待定。
     marker, changed = None, False
     for item in records:
         if needs_new_review(c, item):
@@ -471,16 +470,16 @@ def reconcile(n, expected_head, *, observed=None):
     elif changed or returned or (marker and state in ("success", "failure")
                                  and not fresh_code_review(c, evidence, marker.get("created_at"))):
         state = "pending"
-    # 轮询期间沿用已有标记，撤销成功时只写普通待定，避免重置时间。
+    # 轮询或撤销不重置重审时间。
     renew = changed or returned or (marker is not None and marker is prior)
     desired = c.status(state, renew=renew and state == "pending")
     unchanged = (prior and actions(prior) and all(prior.get(k) == v for k, v in desired.items())
                  and not (returned and state == "pending"))
-    # 沿用成功和写入成功都能放行 PR，必须执行相同的二次核验。
+    # 沿用和新写成功均须二次核验。
     if not unchanged or state == "success":
         require_unique(unique_head(c))
         confirm_candidate(c)
-        # 先完成所有权和主线查询，最后再读取状态历史与摘要，缩短使用旧结论的窗口。
+        # 最后读状态和摘要以缩短窗口。
         require(list(history(c)) == records and receipt(c) == result, "复核时状态已变")
     if unchanged:
         return "unchanged"
@@ -493,7 +492,7 @@ def reconcile(n, expected_head, *, observed=None):
 
 
 def previous_candidate(head, base, last):
-    # 只有可完整复核作者、描述和目标地址的本项目记录能用来恢复或撤销绑定。
+    # 先校验本项目作者、描述和目标地址。
     if not last or last["state"] not in ("success", "pending"):
         return None
     match = re.fullmatch(
@@ -516,7 +515,7 @@ def suspended(n, head, base, last):
 
 
 def revocation_view(pr):
-    # 详情暂时不可用时，另读一次列表，仅允许撤销同一条 PR 同一提交的放行。
+    # 详情缺失时复查列表，只撤同 PR 同提交的成功。
     n, head = pr["number"], pr["head"]["sha"]
     try:
         return read(f"/pulls/{n}"), False
@@ -547,14 +546,14 @@ def confirmed_candidate(pr):
 
 
 def retire_replacement(key, current, from_list, last, old, observations):
-    # 新提交没有记录时也须记住首次观测，非本项目的记录和既有失败不得覆盖。
+    # 记住首次观察，保留失败及外来记录。
     if not old and (last is not None or not eligible(current)):
         return
     desired = shared_pending(key.head)
     switched = any(c and c.head == key.head and c != old for c in observations)
     if (old and not from_list and not switched and eligible(current) and old.number == key.number
             and old.base == key.base == current["base"]["sha"] and listed_candidate(current) in (None, old)):
-        # 匹配的时间门槛仍有效，但源提交变化后不能直接沿用成功，须重新核对摘要。
+        # 保留重审时间，换源后重查摘要。
         if last["state"] == "pending":
             return
         key, desired = old, old.status("pending")
@@ -562,7 +561,7 @@ def retire_replacement(key, current, from_list, last, old, observations):
 
 
 def retire(pr, observed=None, *, replacement=None, confirmed=(), moves=0, views=None):
-    # 即使旧提交没有可信记录，也要核对每条 PR 详情中的新提交。
+    # 无可信记录也要核对各 PR 的新源。
     n, head, base = pr["number"], pr["head"]["sha"], pr["base"]["sha"]
     require(type(n) is int and n > 0 and re.fullmatch("[0-9a-f]{40}", head), "无效提交")
     key = Candidate(n, base, head, "")
@@ -580,13 +579,13 @@ def retire(pr, observed=None, *, replacement=None, confirmed=(), moves=0, views=
         if moves and not replacement:
             retire_replacement(key, current, from_list, last, old, confirmed)
             return
-        # 草稿转为待审时，详情即便还没有合并 SHA，也要记录首次观察。
+        # 草稿转待审时即使候选不明也须记录。
         seen = observed and observed.number == n and observed.base == base and observed.head == head
         first = last is None and (seen or eligible(pr) or (not replacement and eligible(current)))
         if first or (old and (not replacement or old.number == n)):
             revoke(key, current, last, shared_pending(head))
     finally:
-        # 查询中途仍可能再次换源。前一提交查不到状态也要继续核对最后看见的提交。
+        # 旧源状态缺失也须跟进最新源。
         if replacement:
             require(moves < 4, "源提交持续变化，请重新核验")
             seen = confirmed_candidate(replacement)
@@ -595,7 +594,7 @@ def retire(pr, observed=None, *, replacement=None, confirmed=(), moves=0, views=
 
 
 def withdraw(pr, observed=None, *, rechecked=None, transient=None, **options):
-    # 先处理原提交和最终提交。即使中途又换源，也要按 PR 逐一撤销短暂出现过的提交。
+    # 先处理首尾源，再逐 PR 撤销中间源。
     views = []
     try:
         withdraw_current(views, pr, observed, rechecked=rechecked, **options)
@@ -621,14 +620,14 @@ def withdraw(pr, observed=None, *, rechecked=None, transient=None, **options):
 
 
 def withdraw_current(views, pr, observed, *, hint=None, switched=False, shared=False, unconfirmed=False, rechecked=None):
-    # 核验异常也要记录首次候选，不能将网络故障写成代码缺陷。
+    # 异常也记录首次候选，网络故障不算代码缺陷。
     n, head = pr["number"], pr["head"]["sha"]
     require(type(n) is int and n > 0 and re.fullmatch("[0-9a-f]{40}", head), "无效提交")
     current, from_list = revocation_view(pr)
     shared = shared or from_list
     require(current["number"] == n, "PR 已变")
     views.append(current)
-    # 列表及尚不可合并的详情只能提示变化，不能替代首次确认的候选。
+    # 列表和未就绪详情不能证明候选。
     seen = observed or hint
     if current["head"]["sha"] != head:
         retire(pr, seen, replacement=current, confirmed=(observed, rechecked), views=views)
@@ -646,13 +645,13 @@ def withdraw_current(views, pr, observed, *, hint=None, switched=False, shared=F
     keep_marker = (unconfirmed and old is not None and old.number == n and old.base == base
                    and observed in (None, old)
                    and any(needs_new_review(old, item) for item in history(key)))
-    # 共用期间不能证明候选始终未变。只写一条按源提交绑定的待定，不改写已有失败。
+    # 共享时只记源提交待定，保留失败。
     if not shared:
         try:
             shared = not unique_head(key, last, check_merge=not keep_marker)
         except UnclearBinding as change:
             views.insert(-1, change.view)
-            # 列表仅提示换源。详情无法确认时，仍撤销原提交的放行。
+            # 换源无法确认也须撤销原成功。
             try:
                 fresh = read(f"/pulls/{n}")
                 moved = fresh["number"] == n and fresh["head"]["sha"] != head
@@ -664,7 +663,7 @@ def withdraw_current(views, pr, observed, *, hint=None, switched=False, shared=F
                 return
             shared = True
         except Exception:
-            # 无法确认唯一归属时只记录重审要求，包括首次核验和已有待定。
+            # 归属不明时仅记录重审。
             shared = True
     if shared:
         status = shared_pending(head)
@@ -672,7 +671,7 @@ def withdraw_current(views, pr, observed, *, hint=None, switched=False, shared=F
             return
     elif current.get("mergeable") is True and re.fullmatch("[0-9a-f]{40}", merge or ""):
         c = Candidate(n, base, head, merge)
-        # 首次扫描比较两次观测。已有记录时也不能忽略异常期间发生的切换。
+        # 首次比较两次观测，异常切换也要记录。
         same = (not unconfirmed and observed == c) if not last else matches(c, last) and seen in (None, c)
         same = (same and not switched) or (keep_marker and old == c)
         if last and last["state"] == "pending" and same:
@@ -684,7 +683,7 @@ def withdraw_current(views, pr, observed, *, hint=None, switched=False, shared=F
             return
         status = old.status("pending")
     else:
-        # 见过不同候选时，即使旧候选稍后恢复，也不能复用切换前的结论。
+        # 切回旧候选也须重审。
         changed = switched or any(c and c.merge and not matches(c, last) for c in (seen, key))
         status = suspended(n, head, base, {} if changed or not last else last)
         if last and actions(last) and all(last.get(k) == v for k, v in status.items()):
@@ -694,11 +693,13 @@ def withdraw_current(views, pr, observed, *, hint=None, switched=False, shared=F
     write_status(key, status, last)
 
 
-def no_success(commit):
+def priority(commit):
     # 仅当同名状态明确非成功时跳过 REST。缺失或矛盾的摘要不能证明没有放行。
     items = (commit.get("status") or {}).get("contexts") or []
     states = [s.get("state") for s in items if (s.get("context") or "").lower() == CONTEXT.lower()]
-    return len(states) == 1 and states[0] in ("PENDING", "FAILURE", "ERROR", "EXPECTED")
+    if len(states) == 1 and states[0] in ("PENDING", "FAILURE", "ERROR", "EXPECTED"):
+        return None
+    return bool(states)
 
 
 def previous_heads(pr, events):
@@ -775,12 +776,14 @@ def retire_previous(pr):
     key = Candidate(n, base, source, "")
     known, unknown = [], []
     for head, item in heads.items():
-        statuses = (item.get("status") or {}).get("contexts") or []
-        if not no_success(item):
-            urgent = any((s.get("context") or "").lower() == CONTEXT.lower() for s in statuses)
+        urgent = priority(item)
+        if urgent is not None:
             (known if urgent else unknown).append(head)
     checkpoint = None
-    markers = list(history(key)) if len(unknown) > 64 else []
+    try:
+        markers = list(history(key)) if len(unknown) > 64 else []
+    except Exception:
+        incomplete, markers = True, []
     while len(unknown) > 64:
         group = unknown[:64]
         stamp = hashlib.sha256(json.dumps([n, base, source, events, group]).encode()).hexdigest()
@@ -791,11 +794,15 @@ def retire_previous(pr):
         # compare 没有状态，复用旧进度前批量回查这些祖先。
         extra = [h for h in group if "node" in heads[h]]
         if extra:
-            query = "query($ids:[ID!]!){nodes(ids:$ids){... on Commit{oid status{contexts{context state}}}}}"
-            data = call("graphql", dict(query=query, variables=dict(ids=[heads[h]["node"] for h in extra])))
-            rows = data["data"]["nodes"]
-            require(not data.get("errors") and [r["oid"] for r in rows] == extra, "祖先状态缺失")
-            known.extend(r["oid"] for r in rows if r["status"] and not no_success(r))
+            try:
+                query = "query($ids:[ID!]!){nodes(ids:$ids){... on Commit{oid status{contexts{context state}}}}}"
+                ids = [heads[h]["node"] for h in extra]
+                data = call("graphql", dict(query=query, variables=dict(ids=ids)))
+                rows = data["data"]["nodes"]
+                require(not data.get("errors") and [r["oid"] for r in rows] == extra, "祖先状态缺失")
+                known.extend(r["oid"] for r in rows if priority(r))
+            except Exception:
+                incomplete = True
         unknown = unknown[64:]
     for head in known + unknown:
         key = Candidate(n, base, head, "")
