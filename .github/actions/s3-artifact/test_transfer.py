@@ -695,6 +695,51 @@ class Transfer(Workflow):
         self.assertEqual(list(first.parent.iterdir()), [first])
         self.assertEqual(list(first.parent.parent.iterdir()), [first.parent])
 
+    def test_cleanup_failure_rolls_back_batch(self):
+        self.put_zip("one", "two")
+        move = transfer.scope.rename_exclusive
+        for mode in ("link", "directory", "replace", "edit", "extra"):
+            self.fresh_destination(mode)
+            first, second = self.dest / "one", self.dest / "two"
+            triggered = False
+
+            def interrupt(src, name, dst, held):
+                nonlocal triggered
+                target = name == "1" if mode == "link" else len(name) == 32
+                if target and not triggered and first.exists() and second.exists():
+                    triggered = True
+                    if mode == "replace":
+                        self.source_file(b"keep").replace(first)
+                    if mode == "extra":
+                        (self.dest / name / "concurrent").write_bytes(b"keep")
+                    elif mode == "edit":
+                        first.write_bytes(b"bad")
+                    else:
+                        raise OSError("cleanup")
+                move(src, name, dst, held)
+
+            with self.subTest(mode=mode):
+                error = ValueError if mode in ("edit", "extra") else OSError
+                with patch.object(transfer.scope, "rename_exclusive", interrupt), patch("builtins.print") as log:
+                    with self.assertRaises(error):
+                        self.receive()
+                    log.assert_not_called()
+                self.assertTrue(triggered)
+                self.assertFalse(second.exists())
+                if mode == "replace":
+                    with self.assertRaises(FileExistsError):
+                        self.receive()
+                    self.assertEqual(first.read_bytes(), b"keep")
+                    self.assertEqual(list(self.dest.iterdir()), [first])
+                elif mode == "extra":
+                    self.assertFalse(first.exists())
+                    kept, = self.dest.glob("*/concurrent")
+                    self.assertEqual(kept.read_bytes(), b"keep")
+                    self.retry_files("one", "two")
+                else:
+                    self.assertFalse(list(self.dest.iterdir()))
+                    self.retry_files("one", "two")
+
     def test_replacement_after_rollback_stat_survives(self):
         original = os.stat
 

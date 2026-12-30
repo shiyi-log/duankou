@@ -265,7 +265,7 @@ def stage_archive(archive, root, staging, source, staged, cleanup):
             pending = str(len(staged))
             with z.open(entry) as src, scope.new_file(source, pending) as dst:
                 identity = os.fstat(dst.fileno())
-                cleanup.callback(undo_output, source, pending, identity)
+                cleanup.callback(discard_staging, source, pending, identity)
                 checksum = hashlib.sha256()
 
                 def write(chunk):
@@ -301,7 +301,16 @@ def undo_output(parent, name, identity, directory=False, *, quarantine=None):
             scope.rename_exclusive(quarantine, held, parent, name)
 
 
-def commit_download(dest, root, source, staged):
+def discard_staging(parent, name, identity, directory=False):
+    try:
+        undo_output(parent, name, identity, directory)
+    except OSError:
+        # One identity-checked cleanup retry. The original failure still aborts the batch.
+        undo_output(parent, name, identity, directory)
+        raise
+
+
+def commit_download(dest, root, source, staged, cleanup, staging):
     # Preflight every ZIP before writing.
     if any(parent in staged for target in staged for parent in target.parents):
         raise ValueError("File and directory output conflict")
@@ -350,7 +359,8 @@ def commit_download(dest, root, source, staged):
                 return
             raise
         try:
-            undo_output(fd, path.name, identity, directory, quarantine=source)
+            # Staging may already be gone. Quarantine in the verified parent.
+            undo_output(fd, path.name, identity, directory)
         finally:
             os.close(fd)
 
@@ -381,15 +391,29 @@ def commit_download(dest, root, source, staged):
                     undo_output(fd, target.name, linked, quarantine=source)
                     raise
                 rollback.callback(undo, relative, identity)
-        # Later links may race changes to earlier outputs, including same-size
-        # writes through either hard link. Keep rollback armed through verification.
+        # Unlinking staged names changes ctime. Verify the final files after
+        # cleanup, while rollback is still armed and root is still open.
+        for pending, identity, _, _ in staged.values():
+            if not os.path.samestat(os.lstat(pending, dir_fd=source), identity):
+                raise ValueError("Changed staged file")
+        cleanup.close()
+        try:
+            os.lstat(staging.name, dir_fd=root)
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError("Staging directory not removed")
         verified = {}
-        for target, (pending, identity, size, expected) in staged.items():
-            fd = os.open(pending, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=source)
+        for target, (_, identity, size, expected) in staged.items():
+            parent = open_parent(target.relative_to(dest))
+            try:
+                fd = os.open(target.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            finally:
+                os.close(parent)
             try:
                 before = os.fstat(fd)
-                if not os.path.samestat(before, identity) or before.st_size != size:
-                    raise ValueError("Changed staged file")
+                if not os.path.samestat(before, identity) or before.st_size != size or before.st_nlink != 1:
+                    raise ValueError("Changed output file")
                 checksum = hashlib.sha256()
                 while chunk := os.read(fd, min(size + 1, 1024 * 1024)):
                     checksum.update(chunk)
@@ -423,7 +447,7 @@ def download(s3, bucket, prefix, tmp):
         raise ValueError("Expected one artifact and a full checksum")
     flat = bool(name or exact or env["ARTIFACT_MERGE"].lower() == "true")
     staged = {}
-    with ExitStack() as cleanup:
+    with ExitStack() as handles, ExitStack() as cleanup:
         staging = None
         for label, key in objects.items():
             archive = tmp / "artifact.zip"
@@ -440,13 +464,13 @@ def download(s3, bucket, prefix, tmp):
             if digest(archive) != info.get("sha256"):
                 raise ValueError("Artifact checksum mismatch")
             if staging is None:
-                root = scope.directory_fd(cleanup, dest, create=True)
+                root = scope.directory_fd(handles, dest, create=True)
                 staging = dest / secrets.token_hex(16)
                 os.mkdir(staging.name, 0o700, dir_fd=root)
-                source = scope.directory_fd(cleanup, Path(staging.name), root)
-                cleanup.callback(undo_output, root, staging.name, os.fstat(source), directory=True)
+                source = scope.directory_fd(handles, Path(staging.name), root)
+                cleanup.callback(discard_staging, root, staging.name, os.fstat(source), directory=True)
             stage_archive(archive, dest if flat else dest / label, staging, source, staged, cleanup)
-        commit_download(dest, root, source, staged)
+        commit_download(dest, root, source, staged, cleanup, staging)
     for key in objects.values():
         print("Verified " + key)
 
@@ -535,7 +559,7 @@ def storage(client, wrapped=()):
 
         return SimpleNamespace(upload_file=upload_file, get_object=get_object)
     reader = client(5)
-    if env["ARTIFACT_OP"] in ("release-upload", "release-stage", "release-recover"):
+    if env["ARTIFACT_OP"] in ("release-upload", "release-stage", "release-recover", "release-download"):
         from contextlib import contextmanager
 
         @contextmanager
@@ -564,7 +588,7 @@ def storage(client, wrapped=()):
                     yield from reader.get_paginator(name).paginate(**request)
             return SimpleNamespace(paginate=paginate)
 
-        if env["ARTIFACT_OP"] == "release-recover":
+        if env["ARTIFACT_OP"] in ("release-recover", "release-download"):
             return SimpleNamespace(get_paginator=paginator, get_object=get_object)
         writer = client(1)
         return SimpleNamespace(get_paginator=paginator, get_object=get_object, put_object=put_object)

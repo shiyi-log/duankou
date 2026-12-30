@@ -24,7 +24,7 @@ class Preparation(unittest.TestCase):
             if op == "prepare":
                 return transfer.main()
             store = transfer.storage(lambda _: self.store)
-            if op == "recover":
+            if op in ("recover", "download"):
                 self.assertFalse(hasattr(store, "put_object"))
             transfer.run(store)
 
@@ -103,3 +103,34 @@ class Preparation(unittest.TestCase):
             self.step("stage")
         self.assertFalse(self.case.outputs.exists())
         self.case.assertOnePut()
+
+    def test_recovery_and_download_classify_read_errors(self):
+        self.stage()
+        for op in ("recover", "download"):
+            for method, api in (("get_object", "GetObject"), ("paginate", "ListObjectsV2")):
+                for failures, code, expected in ((1, 503, None), (3, 503, ConnectionError), (1, 403, ClientError)):
+                    dest = self.case.folder / f"{op}-{method}-{failures}-{code}"
+                    name = "SlowDown" if code == 503 else "AccessDenied"
+                    original = getattr(self.store, method)
+                    calls = []
+
+                    def read(*args, **kwargs):
+                        calls.append(api)
+                        if len(calls) <= failures:
+                            raise ClientError(code, name, api)
+                        return original(*args, **kwargs)
+
+                    with self.subTest(op=op, method=method, code=code, failures=failures), \
+                            patch.object(self.store, method, side_effect=read):
+                        if expected:
+                            with self.assertRaises(expected):
+                                self.step(op, ARTIFACT_PATH=str(dest))
+                            self.assertEqual(len(calls), failures)
+                            self.assertFalse(dest.exists() or self.case.outputs.exists())
+                        else:
+                            self.step(op, ARTIFACT_PATH=str(dest))
+                            self.assertEqual(len(calls), 2 if api == "GetObject" else 3)
+                            self.assertEqual(dest.exists(), op == "download")
+                            self.assertEqual(self.case.outputs.exists(), op == "recover")
+                            self.case.outputs.unlink(missing_ok=True)
+                        self.case.assertOnePut()
