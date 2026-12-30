@@ -8,12 +8,13 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 import tempfile
 from types import SimpleNamespace
 import zipfile
 
-# python -I excludes the checkout. Import only the project's trusted release modules.
+# Restore checkout under python -I.
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 try:
     from scripts import artifact_scope as scope, release_handoff
@@ -23,14 +24,7 @@ finally:
 env = os.environ
 
 
-def check_name(name):
-    if not name or name in (".", "..") or re.search(r'[\\/:*?"<>|\x00-\x1f]', name):
-        raise ValueError("Invalid artifact name")
-    return name
-
-
 def digest(path):
-    # The project's offline checks also run on Python 3.9.
     checksum = hashlib.sha256()
     with path.open("rb") as source:
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
@@ -56,16 +50,22 @@ def files(paths):
         wildcard = glob.has_magic(path.name)
         base = path if not wildcard and path.is_dir() else path.parent
         roots.append(base)
-        for item in base.glob(path.name) if wildcard else [path]:
-            if item.is_symlink():
-                raise ValueError("Symlink input is not allowed")
-            for f in item.rglob("*") if item.is_dir() else [item]:
-                if f.is_symlink():
-                    raise ValueError("Refusing symlink inside artifact")
-                if not f.is_file() or any(p.startswith(".") for p in f.relative_to(base).parts):
-                    continue
-                if not f.resolve().is_relative_to(base.resolve()):
-                    raise ValueError("File leaves artifact root")
+        try:
+            (base if wildcard else path).lstat()
+        except FileNotFoundError:
+            continue
+        # glob and rglob suppress directory errors.
+        entries = [f for f in base.iterdir() if fnmatch.fnmatch(f.name, path.name)] if wildcard else [path]
+        while entries:
+            f = entries.pop()
+            mode = f.lstat().st_mode
+            if stat.S_ISLNK(mode):
+                raise ValueError("Symlink input")
+            if stat.S_ISDIR(mode):
+                entries.extend(f.iterdir())
+            elif not stat.S_ISREG(mode) or not f.resolve().is_relative_to(base.resolve()):
+                raise ValueError("Unexpected file or location")
+            elif not any(p.startswith(".") for p in f.relative_to(base).parts):
                 selected.add(f)
     if selected:
         root = Path(os.path.commonpath(roots))
@@ -78,7 +78,7 @@ def files(paths):
 
 
 def require_new_object(params, **kwargs):
-    # upload_file does not expose the conditional-write header in ExtraArgs.
+    # ExtraArgs omits IfNoneMatch.
     params["IfNoneMatch"] = "*"
 
 
@@ -94,7 +94,7 @@ def verify_destination(bucket, prefix):
 
 def upload(s3, bucket, prefix, tmp):
     verify_destination(bucket, prefix)
-    name = check_name(env["ARTIFACT_NAME"])
+    name = scope.check_name(env["ARTIFACT_NAME"])
     key = prefix + env["GITHUB_RUN_ATTEMPT"] + "/" + name + ".zip"
     days = int(env["ARTIFACT_DAYS"])
     if days not in (1, 3, 7, 14, 30, 90):
@@ -125,13 +125,13 @@ def upload(s3, bucket, prefix, tmp):
 
 
 def select(objects, prefix, attempt, name, pattern, exact):
-    # A publisher-only retry must use the earlier successful build from this run.
+    # Publisher retries reuse an earlier build.
     chosen = {}
     for key in objects:
-        match = re.fullmatch(re.escape(prefix) + r"([1-9][0-9]*)/([^/]+)\.zip", key)
+        match = key.startswith(prefix) and scope.KEY.fullmatch(key)
         if not match or int(match[1]) > attempt:
             continue
-        label = check_name(match[2])
+        label = scope.check_name(match[2])
         if exact and key != exact or name and label != name:
             continue
         if pattern and not fnmatch.fnmatchcase(label, pattern):
@@ -148,7 +148,6 @@ def stage_archive(archive, root, staging, staged):
     root = root.resolve()
     with zipfile.ZipFile(archive) as z:
         for entry in z.infolist():
-            # Producers write regular file entries only.
             if entry.is_dir() or (entry.external_attr >> 16) & 0o170000 == 0o120000:
                 raise ValueError("Unexpected archive entry type")
             parts = member_parts(entry.filename)
@@ -164,7 +163,7 @@ def stage_archive(archive, root, staging, staged):
 
 
 def undo_output(path, identity, directory=False):
-    # Never unlink a replacement or follow a redirected parent during rollback.
+    # Preserve replacements during rollback.
     try:
         if path.resolve() == path and os.path.samestat(path.lstat(), identity):
             if directory:
@@ -180,7 +179,7 @@ def undo_output(path, identity, directory=False):
 
 
 def commit_download(dest, staged):
-    # Validate the entire namespace before creating any output, including merged ZIPs.
+    # Preflight every ZIP before writing.
     if any(parent in staged for target in staged for parent in target.parents):
         raise ValueError("File and directory output conflict")
     with ExitStack() as rollback:
@@ -211,7 +210,6 @@ def download(s3, bucket, prefix, tmp):
         raise ValueError("An artifact name, key or explicit pattern is required")
     if exact:
         scope.original_attempt(exact, prefix, env["GITHUB_RUN_ATTEMPT"])
-        check_name(exact.rsplit("/", 1)[1][:-4])
     objects = select(scope.keys(s3, bucket, prefix), prefix, int(env["GITHUB_RUN_ATTEMPT"]), name, pattern, exact)
     dest = Path(env["ARTIFACT_PATH"])
     if dest.is_symlink():
@@ -241,7 +239,7 @@ def download(s3, bucket, prefix, tmp):
 
 
 def reject_redirect(response, **kwargs):
-    # Botocore's S3 redirector can retry even with total_max_attempts=1.
+    # Redirects bypass total_max_attempts.
     if response is None:
         return
     http, parsed = response
@@ -270,7 +268,7 @@ def main():
         return s3
 
     uncertain = (ConnectionClosedError, ReadTimeoutError, TimeoutError, ConnectionError)
-    # StreamingBody reports early EOF separately from a protocol interruption.
+    # StreamingBody also reports early EOF.
     run(storage(client), uncertain, uncertain + (ResponseStreamingError, IncompleteReadError))
 
 
@@ -304,9 +302,7 @@ def run(s3, uncertain=(TimeoutError, ConnectionError), interrupted=(TimeoutError
     if op not in ("upload", "download", "check-new"):
         raise ValueError("Invalid artifact operation")
     if op == "check-new":
-        # Only used inside the serialized, single-build release workflow.
-        # Retry its failed publisher; never rebuild an already stored bundle.
-        suffix = "/" + check_name(env["ARTIFACT_NAME"]) + ".zip"
+        suffix = "/" + scope.check_name(env["ARTIFACT_NAME"]) + ".zip"
         for key in scope.keys(s3, bucket, scope.PREFIX):
             if key.endswith(suffix):
                 run = key.removeprefix(scope.PREFIX).split("/", 1)[0]

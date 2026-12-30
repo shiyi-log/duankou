@@ -1,5 +1,6 @@
-"""Use recorded workflow metadata only, including attempts with no surviving artifact."""
+"""Offline build history checks, independent of artifact retention."""
 
+from itertools import product
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -10,6 +11,7 @@ from scripts.sync_main import SOURCE, IDS
 
 SHA = "a" * 40
 TAG = "v1.3.2"
+MIRROR = f"mirror {TAG} @ {SHA}"
 ENV = dict(GITHUB_REPOSITORY=SOURCE, GITHUB_REPOSITORY_ID=str(IDS[SOURCE]),
            GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main",
            GITHUB_RUN_ID="42", GITHUB_RUN_NUMBER="2", GITHUB_RUN_ATTEMPT="1",
@@ -18,27 +20,19 @@ RUN = dict(id=42, run_number=2, run_attempt=1, head_branch="main", event="workfl
            repository=dict(id=IDS[SOURCE]), head_repository=dict(id=IDS[SOURCE]), head_sha=SHA,
            display_title=f"publish {TAG} @ {SHA}", status="in_progress")
 PRIOR = dict(RUN, id=41, run_number=1, status="completed")
-RUNS = "/actions/workflows/release.yml/runs?per_page=100&page=1"
-
-
-def jobs(run, attempt, result):
-    step = dict(name="从锁定的提交构建并核对正式附件", conclusion=result)
-    return dict(total_count=1, jobs=[dict(id=9, name="build", run_id=run, run_attempt=attempt,
-                                         status="completed", conclusion="failure", steps=[step])])
-
-
-def route(run, attempt):
-    return f"/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100&page=1"
+NEWER = dict(PRIOR, id=43, run_number=3)
+RUNS = "/actions/workflows/release.yml/runs?per_page=100&page="
+JOBS = "/actions/runs/{}/attempts/{}/jobs?per_page=100&page=1"
+PRIOR_JOBS = JOBS.format(41, 1)
 
 
 class BuildHistoryTests(unittest.TestCase):
     def setUp(self):
-        self.env = dict(ENV)
-        self.current = dict(RUN)
-        self.prior = dict(PRIOR)
-        self.pages = {RUNS: dict(total_count=2, workflow_runs=[self.current, self.prior]),
-                      route(41, 1): jobs(41, 1, "skipped")}
-        stub = patch.object(guard, "api", side_effect=self.read)
+        self.env, self.current, self.prior = dict(ENV), dict(RUN), dict(PRIOR)
+        self.pages = {}
+        self.list_runs()
+        self.record(41, "skipped")
+        stub = patch.object(guard, "api", self.read)
         stub.start()
         self.addCleanup(stub.stop)
 
@@ -46,57 +40,79 @@ class BuildHistoryTests(unittest.TestCase):
         self.assertEqual(repo, SOURCE)
         return self.pages[path]
 
+    def list_runs(self, extra=()):
+        runs = [*extra, self.current, self.prior]
+        for start in range(0, len(runs), 100):
+            page = RUNS + str(1 + start // 100)
+            self.pages[page] = dict(total_count=len(runs), workflow_runs=runs[start:start + 100])
+        return len(runs)
+
+    def record(self, run, result, attempt=1):
+        step = dict(name="从锁定的提交构建并核对正式附件", conclusion=result)
+        job = dict(id=9, name="build", run_id=run, run_attempt=attempt,
+                   status="completed", conclusion="failure", steps=[step])
+        page = dict(total_count=1, jobs=[job])
+        self.pages[JOBS.format(run, attempt)] = page
+        return page
+
+    def rerun(self):
+        self.env["GITHUB_RUN_ATTEMPT"] = "2"
+        self.current["run_attempt"] = 2
+
+    def assertBlocked(self):
+        with self.assertRaises(RuntimeError):
+            guard.check(self.env)
+
+    def reject_changes(self, obj, *cases):
+        for changes in cases:
+            with self.subTest(changes=changes), patch.dict(obj, changes):
+                self.assertBlocked()
+
     def test_first_build_after_skipped_step_is_allowed(self):
         guard.check(self.env)
-        self.pages[route(41, 1)]["jobs"][0].update(conclusion="skipped", steps=[])
+        self.pages[PRIOR_JOBS]["jobs"][0].update(conclusion="skipped", steps=[])
         guard.check(self.env)
 
     def test_empty_bucket_after_build_does_not_allow_rerun(self):
-        self.env["GITHUB_RUN_ATTEMPT"] = "2"
-        self.current["run_attempt"] = 2
+        self.rerun()
         for outcome in ("success", "failure", "cancelled", None):
-            with self.subTest(outcome=outcome), self.assertRaises(RuntimeError):
-                self.pages[route(42, 1)] = jobs(42, 1, outcome)
-                guard.check(self.env)
-            self.pages[route(41, 1)] = jobs(41, 1, outcome)
+            with self.subTest(outcome=outcome):
+                self.record(42, outcome)
+                self.assertBlocked()
+            self.record(41, outcome)
             with patch.dict(self.current, run_attempt=1), self.assertRaisesRegex(RuntimeError, "正式构建"):
                 guard.check(ENV)
 
     def test_rerun_cannot_prove_no_newer_build_was_deleted(self):
-        self.env["GITHUB_RUN_ATTEMPT"] = "2"
-        self.current["run_attempt"] = 2
-        self.pages[route(42, 1)] = jobs(42, 1, "skipped")
-        # Run 3 built this version. Its deletion leaves an apparently contiguous prefix.
-        newer = dict(PRIOR, id=43, run_number=3)
-        self.pages[route(43, 1)] = jobs(43, 1, "success")
-        for runs in ([newer, self.current, self.prior], [self.current, self.prior]):
-            self.pages[RUNS] = dict(total_count=len(runs), workflow_runs=runs)
-            with self.subTest(count=len(runs)), self.assertRaises(RuntimeError):
-                guard.check(self.env)
+        self.rerun()
+        self.record(42, "skipped")
+        # Deleting run 3 hides its build without leaving a gap.
+        self.record(43, "success")
+        for extra in ([NEWER], []):
+            count = self.list_runs(extra)
+            with self.subTest(count=count):
+                self.assertBlocked()
 
     def test_first_attempt_must_be_latest_dispatch(self):
-        newer = dict(PRIOR, id=43, run_number=3, display_title=f"mirror {TAG} @ {SHA}")
-        self.pages[RUNS] = dict(total_count=3, workflow_runs=[newer, self.current, self.prior])
-        with self.assertRaises(RuntimeError):
-            guard.check(self.env)
+        self.list_runs([dict(NEWER, display_title=MIRROR)])
+        self.assertBlocked()
 
     def test_new_run_cannot_rebuild_same_version_on_different_commit(self):
         self.prior.update(run_attempt=2, head_sha="b" * 40, display_title=f"publish {TAG} @ " + "b" * 40)
-        self.pages[route(41, 1)] = jobs(41, 1, "success")
-        self.pages[route(41, 2)] = jobs(41, 2, "skipped")
-        with self.assertRaises(RuntimeError):
-            guard.check(self.env)
+        self.record(41, "success")
+        self.record(41, "skipped", attempt=2)
+        self.assertBlocked()
 
     def test_unknown_title_or_missing_jobs_cannot_hide_an_earlier_build(self):
         self.prior["display_title"] = "Release"
-        for page in (jobs(41, 1, "success"), dict(total_count=0, jobs=[])):
-            with self.subTest(page=page), self.assertRaises(RuntimeError):
-                self.pages[route(41, 1)] = page
-                guard.check(self.env)
+        for page in (self.record(41, "success"), dict(total_count=0, jobs=[])):
+            with self.subTest(page=page):
+                self.pages[PRIOR_JOBS] = page
+                self.assertBlocked()
 
     def test_other_versions_and_mirror_do_not_block_first_build(self):
-        del self.pages[route(41, 1)]
-        for title in (f"publish v1.3.20 @ {SHA}", f"mirror {TAG} @ {SHA}"):
+        del self.pages[PRIOR_JOBS]
+        for title in (f"publish v1.3.20 @ {SHA}", MIRROR):
             self.prior.update(display_title=title)
             guard.check(self.env)
 
@@ -105,50 +121,37 @@ class BuildHistoryTests(unittest.TestCase):
         guard.check(self.env)
         for ref in (TAG, "main", None):
             self.prior.update(head_branch=ref)
-            with self.assertRaises(RuntimeError):
-                guard.check(self.env)
+            self.assertBlocked()
 
     def test_missing_or_ambiguous_evidence_stops(self):
-        page = self.pages[route(41, 1)]
-        for obj, changes in ((self.current, dict(head_sha="c" * 40)),
-                             (self.env, dict(GITHUB_REF="refs/heads/dev")),
-                             (self.prior, dict(status="in_progress")),
-                             (self.prior, dict(run_number=2)),
-                             (self.pages[RUNS], dict(total_count=3)),
-                             (self.pages[RUNS], dict(total_count=1, workflow_runs=[self.current])),
-                             (page, dict(total_count=2)),
-                             (page["jobs"][0], dict(run_id=50)),
-                             (page["jobs"][0], dict(steps=[]))):
-            with self.subTest(changes=changes), patch.dict(obj, changes), self.assertRaises(RuntimeError):
-                guard.check(self.env)
+        self.reject_changes(self.current, dict(head_sha="c" * 40))
+        self.reject_changes(self.env, dict(GITHUB_REF="refs/heads/dev"))
+        self.reject_changes(self.prior, dict(status="in_progress"), dict(run_number=2))
+        self.reject_changes(self.pages[RUNS + "1"], dict(total_count=3),
+                            dict(total_count=1, workflow_runs=[self.current]))
+        page = self.pages[PRIOR_JOBS]
+        self.reject_changes(page, dict(total_count=2))
+        self.reject_changes(page["jobs"][0], dict(run_id=50), dict(steps=[]))
 
     def test_partial_run_identity_cannot_hide_same_version_build(self):
-        self.pages[route(41, 1)] = jobs(41, 1, "success")
+        self.record(41, "success")
         with patch.dict(self.prior, head_branch="dev"):
             guard.check(self.env)
-        for field in ("event", "head_branch"):
-            for value in (None, "", " ", False, []):
-                with self.subTest(field=field, value=value), patch.dict(self.prior, {field: value}):
-                    with self.assertRaises(RuntimeError):
-                        guard.check(self.env)
+        for field, value in product(("event", "head_branch"), (None, "", " ", False, [])):
+            with self.subTest(field=field, value=value), patch.dict(self.prior, {field: value}):
+                self.assertBlocked()
 
     def test_malformed_attempt_and_skip_records_are_not_proof(self):
-        job = self.pages[route(41, 1)]["jobs"][0]
-        for obj, changes in ((self.prior, dict(run_number=True)), (self.current, dict(run_attempt=True)),
-                             (job, dict(run_attempt=True)), (job, dict(conclusion=None)),
-                             (job, dict(conclusion="skipped", steps=None)),
-                             (job, dict(conclusion="skipped", steps={}))):
-            with self.subTest(changes=changes), patch.dict(obj, changes), self.assertRaises(RuntimeError):
-                guard.check(self.env)
+        self.reject_changes(self.prior, dict(run_number=True))
+        self.reject_changes(self.current, dict(run_attempt=True))
+        self.reject_changes(self.pages[PRIOR_JOBS]["jobs"][0], dict(run_attempt=True), dict(conclusion=None),
+                            dict(conclusion="skipped", steps=None), dict(conclusion="skipped", steps={}))
 
     def test_find_prior_build_on_second_page(self):
         self.current["run_number"] = 101
         self.env["GITHUB_RUN_NUMBER"] = "101"
-        filler = [dict(PRIOR, id=i+100, run_number=i, display_title=f"mirror {TAG} @ {SHA}")
-                  for i in range(2, 101)]
-        self.pages[RUNS] = dict(total_count=101, workflow_runs=filler + [self.current])
-        self.pages[RUNS[:-1] + "2"] = dict(total_count=101, workflow_runs=[self.prior])
-        self.pages[route(41, 1)] = jobs(41, 1, "success")
+        self.list_runs(dict(PRIOR, id=i + 100, run_number=i, display_title=MIRROR) for i in range(2, 101))
+        self.record(41, "success")
         with self.assertRaisesRegex(RuntimeError, "构建"):
             guard.check(self.env)
 

@@ -11,6 +11,23 @@ SHA = "a" * 40
 BUCKET = "shiyi-work-repos-apse1"
 PREFIX = "duankou/v1/1503368162/"
 RUN_PREFIX = PREFIX + "123/"
+BAD_SUFFIXES = ("0/other.zip", "1/nested/other.zip", "1/other.tar", "1/bad?.zip")
+
+
+def listing(prefix=PREFIX, *keys, more=None, **fields):
+    page = dict(Name=BUCKET, Prefix=prefix, IsTruncated=more is not None, KeyCount=len(keys), **fields)
+    if keys:
+        page["Contents"] = [dict(Key=key) for key in keys]
+    if more is not None:
+        page["NextContinuationToken"] = more
+    return page
+
+
+def missing_scope():
+    for field in ("Name", "Prefix"):
+        page = listing()
+        del page[field]
+        yield [page]
 
 
 class Inventory:
@@ -29,13 +46,11 @@ class Inventory:
         self.listed.append(Prefix)
         keys = [key for key in self.objects if key.startswith(Prefix)]
         if not keys:
-            yield dict(IsTruncated=False, KeyCount=0)
+            yield listing(Prefix)
         for i, key in enumerate(keys):
-            page = dict(Contents=[dict(Key=key)], IsTruncated=i + 1 < len(keys), KeyCount=1)
+            page = listing(Prefix, key, more=str(i + 1) if i + 1 < len(keys) else None)
             if i:
                 page["ContinuationToken"] = str(i)
-            if page["IsTruncated"]:
-                page["NextContinuationToken"] = str(i + 1)
             yield page
 
 

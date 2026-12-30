@@ -9,6 +9,13 @@ BUCKET = "shiyi-work-repos-apse1"
 REGION = "ap-southeast-1"
 PREFIX = f"duankou/v1/{IDS[SOURCE]}/"
 NUMBER = r"[1-9][0-9]*"
+KEY = re.compile(re.escape(PREFIX) + rf"{NUMBER}/({NUMBER})/([^/]+)\.zip")
+
+
+def check_name(name, error=ValueError):
+    if not name or name in (".", "..") or re.search(r'[\\/:*?"<>|\x00-\x1f]', name):
+        raise error("Invalid artifact name")
+    return name
 
 
 def run_prefix(env):
@@ -25,9 +32,10 @@ def run_prefix(env):
 
 def original_attempt(key, prefix, current):
     """Only an exact producer key from this run can be used on a retry."""
-    match = re.fullmatch(re.escape(prefix) + f"({NUMBER})/([^/]+)" + r"\.zip", key)
+    match = key.startswith(prefix) and KEY.fullmatch(key)
     if not match or int(match[1]) > int(current):
         raise ValueError("Unexpected artifact key or attempt")
+    check_name(match[2])
     return match[1]
 
 
@@ -40,7 +48,7 @@ def keys(store, bucket, prefix):
         items = page.get("Contents", [])
         if (complete or type(page.get("IsTruncated")) is not bool or not isinstance(items, list)
                 or type(page.get("KeyCount")) is not int or page["KeyCount"] != len(items)
-                or page.get("Name", bucket) != bucket or page.get("Prefix", prefix) != prefix
+                or page.get("Name") != bucket or page.get("Prefix") != prefix
                 or page.get("CommonPrefixes") or page.get("Delimiter") or "StartAfter" in page
                 or page.get("ContinuationToken") != token
                 or ("NextContinuationToken" in page) != page["IsTruncated"]):
@@ -52,9 +60,11 @@ def keys(store, bucket, prefix):
                 raise RuntimeError("对象分页未前进")
             tokens.add(token)
         for item in items:
-            key = item["Key"]
-            if not key.startswith(prefix) or key in seen:
+            key = item.get("Key")
+            match = isinstance(key, str) and key.startswith(prefix) and KEY.fullmatch(key)
+            if not match or key in seen:
                 raise RuntimeError("对象超出仓库范围或重复")
+            check_name(match[2], RuntimeError)
             seen.add(key)
             yield key
     if not complete:

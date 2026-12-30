@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 import transfer
-from artifact_fixture import BUCKET, PREFIX, RUN_PREFIX, Inventory, Workflow
+from artifact_fixture import BAD_SUFFIXES, BUCKET, PREFIX, RUN_PREFIX, Inventory, Workflow, listing, missing_scope
 from test_recovery import KEY, NAME, sha
 
 
@@ -143,26 +143,30 @@ class Transfer(Workflow):
 
     def test_incomplete_listing_does_not_authorize_build(self):
         def partial_pages(Bucket, Prefix):
-            yield dict(Contents=[dict(Key=Prefix + "123/1/unrelated.zip")], IsTruncated=True,
-                       KeyCount=1, NextContinuationToken="next")
+            yield listing(Prefix, Prefix + "123/1/unrelated.zip", more="next")
             raise TimeoutError("listing interrupted")
 
         with patch.object(self.store, "paginate", partial_pages), self.assertRaises(TimeoutError):
             self.execute("check-new")
+        for pages in missing_scope():
+            with patch.object(self.store, "paginate", return_value=pages), self.assertRaises(RuntimeError):
+                self.execute("check-new")
         self.assertFalse(self.objects)
 
     def test_listing_must_finish_in_scope_before_download(self):
-        first = dict(Contents=[dict(Key=APP)], IsTruncated=True, KeyCount=1, NextContinuationToken="next")
-        endings = [[], [dict(first)], [dict(IsTruncated=False, KeyCount=1)]]
-        for other in (LEGACY, FOREIGN, OTHER_RUN):
-            endings.append([dict(Contents=[dict(Key=other)], IsTruncated=False, KeyCount=1)])
-        for ending in endings:
+        self.put_zip("app", "first")
+        first = listing(RUN_PREFIX, APP, more="next")
+        endings = [[], [dict(first)], [dict(listing(RUN_PREFIX), KeyCount=1)]]
+        for other in (LEGACY, FOREIGN, OTHER_RUN, *(RUN_PREFIX + suffix for suffix in BAD_SUFFIXES)):
+            endings.append([listing(RUN_PREFIX, other)])
+        for i, ending in enumerate(endings):
+            self.dest = self.folder / str(i)
             if ending:
                 ending[0]["ContinuationToken"] = "next"
             with self.subTest(ending=ending), patch.object(self.store, "paginate", return_value=[first] + ending):
                 with self.assertRaises(RuntimeError):
                     self.execute("download")
-        self.assertFalse(self.dest.exists())
+                self.assertFalse(self.dest.exists())
 
     def upload_timeout(self, stage):
         self.source_file()
@@ -369,6 +373,23 @@ class Transfer(Workflow):
             self.receive()
         with ZipFile(self.folder / "artifact.zip") as z:
             self.assertEqual(sorted(z.namelist()), ["a.txt", "b.txt"])
+
+    def test_unreadable_directory_prevents_partial_upload(self):
+        self.source_file()
+        sub = self.source / "sub"
+        sub.mkdir()
+        iterdir = Path.iterdir
+
+        def scan(path):
+            if path == sub:
+                raise PermissionError
+            return iterdir(path)
+
+        with patch.object(Path, "iterdir", scan):
+            for path in (self.source, sub / "*"):
+                with self.assertRaises(PermissionError):
+                    self.send(ARTIFACT_PATH=str(path), ARTIFACT_MISSING="ignore")
+        self.assertFalse(self.objects or self.outputs.exists())
 
     def test_regular_files_only(self):
         for name in ("dir/", "non:portable", "dir/../file"):

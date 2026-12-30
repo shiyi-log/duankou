@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 import transfer
-from artifact_fixture import BUCKET, PREFIX, SHA, Inventory, Workflow
+from artifact_fixture import BAD_SUFFIXES, BUCKET, PREFIX, SHA, Inventory, Workflow, listing, missing_scope
 
 
 TAG = "v1.3.1"
@@ -132,11 +132,11 @@ class Recovery(Workflow):
         self.store.put_error = ClientError(500, "InternalError")
 
         def delayed(**kw):
-            if self.store.puts and listing.call_count <= 3:
-                return [dict(IsTruncated=False, KeyCount=0)]
+            if self.store.puts and calls.call_count <= 3:
+                return [listing()]
             return paginate(**kw)
 
-        with patch.object(self.store, "paginate", side_effect=delayed) as listing:
+        with patch.object(self.store, "paginate", side_effect=delayed) as calls:
             self.upload()
         self.assertEqual([c.args[0] for c in self.sleep.call_args_list], [1, 2])
         self.assertEqual(len(self.store.puts), 1)
@@ -152,7 +152,7 @@ class Recovery(Workflow):
                 if case == "conflict":
                     self.store.objects[KEY.replace("/123/", "/124/")] = None
                 if case == "partial":
-                    self.store.paginate = Mock(return_value=[dict(IsTruncated=True, KeyCount=0)])
+                    self.store.paginate = Mock(return_value=[dict(listing(), IsTruncated=True)])
                 raise TimeoutError
 
             with self.subTest(case=case), patch.object(self.store, "put_object", lost):
@@ -346,22 +346,28 @@ class Recovery(Workflow):
         self.assertEqual(len(self.store.puts), 1)
 
     def test_partial_listing_does_not_mean_absence(self):
-        page = dict(IsTruncated=True, KeyCount=0, NextContinuationToken="same")
-        end = dict(IsTruncated=False, KeyCount=0)
-        for pages in ([], [page], [page, dict(page, ContinuationToken="same")], [dict(end, KeyCount=1)], [dict(end, KeyCount=False)],
-                      [page, end], [dict(end, StartAfter=KEY)], [page, dict(end, ContinuationToken="other")],
-                      [dict(end, NextContinuationToken="x")], [dict(end, Prefix="other/")],
-                      [dict(end, CommonPrefixes=[{}])], [dict(page, NextContinuationToken=1), end],
-                      [dict(end, KeyCount=2, Contents=[dict(Key=KEY)] * 2)]):
-            with patch.object(self.store, "paginate", return_value=pages), self.assertRaises(RuntimeError):
-                self.execute("upload")
-        self.assertFalse(self.store.puts)
+        page, end = listing(more="same"), listing()
+        first = listing(PREFIX, PREFIX + "122/1/other.zip", more="next")
+        bad = ["0/1/other.zip"] + ["456/" + suffix for suffix in BAD_SUFFIXES]
+        cases = [[], [page], [page, dict(page, ContinuationToken="same")],
+                 [dict(end, KeyCount=1)], [dict(end, KeyCount=False)], *missing_scope(),
+                 [page, end], [dict(end, StartAfter=KEY)], [page, dict(end, ContinuationToken="other")],
+                 [dict(end, NextContinuationToken="x")], [dict(end, Prefix="other/")], [dict(end, Name="other")],
+                 [dict(end, CommonPrefixes=[{}])], [dict(page, NextContinuationToken=1), end],
+                 [listing(PREFIX, KEY, KEY)]]
+        cases.extend([first, listing(PREFIX, PREFIX + key, ContinuationToken="next")] for key in bad)
+        for pages in cases:
+            for op in ("check", "upload"):
+                self.store = Store()
+                with self.subTest(op=op, pages=pages), patch.object(self.store, "paginate", return_value=pages):
+                    with self.assertRaises(RuntimeError):
+                        self.execute(op)
+                    self.assertFalse(self.store.puts)
 
     def test_unexpected_prefix_on_later_page_stops_readback(self):
         self.upload()
         for key in (KEY.removeprefix("duankou/"), KEY.replace("duankou/", "other/")):
-            pages = [dict(IsTruncated=True, KeyCount=1, Contents=[dict(Key=KEY)], NextContinuationToken="next"),
-                     dict(IsTruncated=False, KeyCount=1, ContinuationToken="next", Contents=[dict(Key=key)])]
+            pages = [listing(PREFIX, KEY, more="next"), listing(PREFIX, key, ContinuationToken="next")]
             with self.subTest(key=key), patch.object(self.store, "paginate", return_value=pages):
                 with self.assertRaisesRegex(RuntimeError, "范围"):
                     self.execute("download", GITHUB_RUN_ATTEMPT="2")
