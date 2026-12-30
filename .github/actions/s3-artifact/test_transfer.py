@@ -20,7 +20,12 @@ FOREIGN = APP.replace("duankou/", "other/")
 OTHER_ID = APP.replace("/1503368162/", "/43/")
 OTHER_RUN = APP.replace("/123/", "/456/")
 MERGE_BINS = dict(ARTIFACT_NAME="", ARTIFACT_PATTERN="bin-*", ARTIFACT_MERGE="true")
+MARKER = b"-----BEGIN "  # Synthetic prefix only.
 NESTED = ("new/sub/first", "new/two/second")
+
+
+def check_key(bucket, key):
+    assert bucket == BUCKET and key.startswith(RUN_PREFIX)
 
 
 class Store(Inventory):
@@ -29,25 +34,25 @@ class Store(Inventory):
     interrupt = False
 
     def upload_fileobj(self, file, bucket, key, ExtraArgs):
-        assert bucket == BUCKET and key.startswith(RUN_PREFIX)
+        check_key(bucket, key)
         if self.upload_failure != "before":
             self.objects[key] = (file.read(), ExtraArgs)
         if self.upload_failure:
             raise TimeoutError("upload result unknown")
 
     def head_object(self, Bucket, Key):
-        assert Bucket == BUCKET and Key.startswith(RUN_PREFIX)
+        check_key(Bucket, Key)
         return self.objects[Key][1]
 
     def get_object(self, Bucket, Key):
-        assert Bucket == BUCKET and Key.startswith(RUN_PREFIX)
+        check_key(Bucket, Key)
         if Key not in self.objects:
             raise FileNotFoundError(Key)
         data, options = self.objects[Key]
         return dict(Body=BytesIO(data), ContentLength=len(data), Metadata=options["Metadata"])
 
     def download_fileobj(self, bucket, key, file):
-        assert bucket == BUCKET and key.startswith(RUN_PREFIX)
+        check_key(bucket, key)
         if key == self.partial_key:
             file.write(b"partial")
             if self.interrupt:
@@ -72,11 +77,15 @@ class Transfer(ArtifactTest):
         return path
 
     def writer(self, effect=None):
-        return patch.object(self.store, "upload_fileobj", wraps=self.store.upload_fileobj, side_effect=effect)
+        return self.intercept("upload_fileobj", effect)
 
     def send(self, **options):
         self.env.update(options)
         self.upload(self.store)
+
+    def reject_upload(self, error=ValueError, message=None, **options):
+        with self.expect_error(error, message):
+            self.send(**options)
 
     def upload(self, store, **errors):
         transfer.upload(store, BUCKET, self.prefix, self.folder, **errors)
@@ -134,28 +143,29 @@ class Transfer(ArtifactTest):
                 other.writestr("other", b"changed")
             stage(*args)
 
-        with patch.object(transfer, "stage_archive", replace):
+        with patch("transfer.stage_archive", replace):
             self.receive(EXPECTED_SHA256=sha(self.objects[APP][0]))
         self.assertFalse((self.dest / "other").exists())
         self.assertOutput("file", b"original")
 
     def test_approval_binds_every_path_and_byte(self):
+        def reject(**options):
+            with self.rejected_before_request():
+                self.send(**options)
+
         file = self.source_file(b"\x00\xff")
         approved = self.env["APPROVED_INPUTS"]
         other = approved + ".copy"
         for value in ("", approved[:40], approved + "\n" + approved, other, approved + "\n" + other):
-            with self.rejected_before_request():
-                self.send(APPROVED_INPUTS=value)
-        with patch.object(transfer, "PROJECT", self.dest), self.rejected_before_request():
-            self.send(APPROVED_INPUTS=approved)
+            reject(APPROVED_INPUTS=value)
+        with patch("transfer.PROJECT", self.dest):
+            reject(APPROVED_INPUTS=approved)
         extra = self.source / "other"
         extra.write_bytes(file.read_bytes())
-        with self.rejected_before_request():
-            self.send()
+        reject()
         extra.unlink()
         file.write_bytes(b"unapproved")
-        with self.rejected_before_request():
-            self.send()
+        reject()
         file.write_bytes(b"\x00\xff")
         self.send()
         self.assertReceipt(APP)
@@ -166,24 +176,20 @@ class Transfer(ArtifactTest):
         for name in ("id_ecdsa", "identity.PEM", "credentials", "build.log", "local.conf", "config.ini"):
             with self.subTest(name=name):
                 path = self.source_file(b"fixture", name)
-                with self.expect_error(ValueError, "private artifact"):
-                    self.send(APPROVED_INPUTS=first + "\n" + self.env["APPROVED_INPUTS"])
+                inputs = first + "\n" + self.env["APPROVED_INPUTS"]
+                self.reject_upload(message="private artifact", APPROVED_INPUTS=inputs)
                 path.unlink()
-        # Synthetic marker across a read boundary, no key data.
-        self.source_file(b"." * (1024 * 1024 - 5) + b"-----BEGIN CERTIFICATE-----")
-        with self.assertRaises(ValueError):
-            self.send()
+        self.check_marker(5, b"CERTIFICATE-----")
+
+    def check_marker(self, before, suffix, message=None):
+        self.source_file(b"." * (1024 * 1024 - before) + MARKER + suffix)
+        self.reject_upload(message=message)
         self.assertNoUpload()
 
     def test_armored_marker_at_every_read_boundary(self):
-        # Only a synthetic prefix. Include both unsplit placements and all ten splits.
-        marker = b"-----BEGIN "
-        for before in range(len(marker) + 1):
-            with self.subTest(bytes_before_boundary=before):
-                self.source_file(b"." * (1024 * 1024 - before) + marker + b"fixture")
-                with self.writer(AssertionError), self.expect_error(ValueError, "armored input"):
-                    self.send()
-                self.assertNoUpload()
+        for before in range(len(MARKER) + 1):
+            with self.subTest(bytes_before_boundary=before), self.writer(AssertionError):
+                self.check_marker(before, b"fixture", "armored input")
 
     def test_input_changed_after_selection(self):
         src = self.source_file()
@@ -197,8 +203,8 @@ class Transfer(ArtifactTest):
                 src.symlink_to(other)
                 yield item
 
-        with patch.object(transfer, "files", swapped), self.assertRaises((ValueError, OSError)):
-            self.send()
+        with patch("transfer.files", swapped):
+            self.reject_upload((ValueError, OSError))
         self.assertNoUpload()
 
     def test_temp_zip_inside_source_is_excluded(self):
@@ -220,12 +226,11 @@ class Transfer(ArtifactTest):
 
     def test_direct_transfers_cannot_override_destination(self):
         self.source_file()
-        for bucket, prefix in (("legacy-bucket", self.prefix), (BUCKET, self.prefix.removeprefix("duankou/")),
-                               (BUCKET, "other/" + self.prefix), (BUCKET, PREFIX + "456/")):
-            for operation in (transfer.upload, transfer.download):
-                case = self.subTest(op=operation.__name__, bucket=bucket, prefix=prefix)
-                with case, self.rejected_before_request() as store:
-                    operation(store, bucket, prefix, self.folder)
+        cases = (("legacy-bucket", self.prefix), (BUCKET, self.prefix.removeprefix("duankou/")),
+                 (BUCKET, "other/" + self.prefix), (BUCKET, PREFIX + "456/"))
+        for (bucket, prefix), op in product(cases, (transfer.upload, transfer.download)):
+            with self.subTest(op=op.__name__, bucket=bucket, prefix=prefix), self.rejected_before_request() as store:
+                op(store, bucket, prefix, self.folder)
 
     def test_invalid_exact_key_rejected_before_listing(self):
         for bad in (LEGACY, FOREIGN, OTHER_ID, OTHER_RUN, RETRY_APP, self.prefix + "1/../app.zip"):
@@ -233,26 +238,28 @@ class Transfer(ArtifactTest):
                 self.execute("download", ARTIFACT_NAME="", ARTIFACT_ID=bad)
         self.assertFalse(self.dest.exists())
 
+    def reject_check(self, message=None, error=RuntimeError, **options):
+        with self.expect_error(error, message):
+            self.execute("check-new", **options)
+
     def test_check_new_rejects_same_run(self):
         self.objects.update(dict.fromkeys([LEGACY, FOREIGN, OTHER_ID, self.prefix + "1/other.zip"]))
         self.execute("check-new", attempt="2")
         self.assertEqual(self.store.listed, [PREFIX])
-        for run in ("123", "456"):
-            key = PREFIX + f"{run}/1/app.zip"
+        for run, key in (("123", APP), ("456", OTHER_RUN)):
             with self.subTest(run=run), patch.dict(self.objects, {key: None}):
-                with self.expect_error(RuntimeError, f"run {run}$"):
-                    self.execute("check-new")
+                self.reject_check(f"run {run}$")
 
     def test_incomplete_listing_does_not_authorize_build(self):
         def partial_pages(Bucket, Prefix):
             yield listing(Prefix, Prefix + "123/1/unrelated.zip", more="next")
             raise TimeoutError("listing interrupted")
 
-        with patch.object(self.store, "paginate", partial_pages), self.assertRaises(TimeoutError):
-            self.execute("check-new")
+        with self.intercept("paginate", partial_pages):
+            self.reject_check(error=TimeoutError)
         for pages in missing_scope():
-            with self.mock_pages(pages), self.assertRaises(RuntimeError):
-                self.execute("check-new")
+            with self.mock_pages(pages):
+                self.reject_check()
         self.assertFalse(self.objects)
 
     def test_listing_must_finish_in_scope_before_download(self):
@@ -297,24 +304,26 @@ class Transfer(ArtifactTest):
         self.receive(ARTIFACT_ID=APP)
         self.assertOutput("file", b"original")
         self.assertEqual(list(self.objects), [APP])
-        with self.expect_error(RuntimeError, "run 123"):
-            self.execute("check-new", attempt="2")
+        self.reject_check("run 123", attempt="2")
 
-    def test_receipt_uses_only_the_prepared_identity(self):
-        self.source_file()
+    def fail_after_write(self, error, **changes):
         put = self.store.upload_fileobj
 
         def disconnect(*args, **kwargs):
             put(*args, **kwargs)
-            self.env.update(GITHUB_RUN_ID="456", GITHUB_RUN_ATTEMPT="3", GITHUB_SHA="b" * 40,
-                            ARTIFACT_NAME="other", GITHUB_REPOSITORY_ID="43")
-            raise ConnectionResetError
+            self.env.update(changes)
+            raise error
 
-        with self.reader() as read:
-            with self.writer(disconnect) as write, patch.dict(self.env):
-                self.execute("upload", attempt="2")
-            write.assert_called_once()
-            read.assert_called_once_with(Bucket=BUCKET, Key=RETRY_APP)
+        return self.writer(disconnect)
+
+    def test_receipt_uses_only_the_prepared_identity(self):
+        self.source_file()
+        fault = self.fail_after_write(ConnectionResetError, GITHUB_RUN_ID="456", GITHUB_RUN_ATTEMPT="3",
+                                     GITHUB_SHA="b" * 40, ARTIFACT_NAME="other", GITHUB_REPOSITORY_ID="43")
+        with self.reader() as read, fault as write, patch.dict(self.env):
+            self.execute("upload", attempt="2")
+        write.assert_called_once()
+        read.assert_called_once_with(Bucket=BUCKET, Key=RETRY_APP)
         data, options = self.objects[RETRY_APP]
         metadata = options["Metadata"].copy()
         self.assertRegex(metadata.pop("upload"), r"^[a-f0-9]{32}$")
@@ -327,32 +336,23 @@ class Transfer(ArtifactTest):
     def test_upload_requires_a_valid_checkout_version(self):
         self.source_file()
         version = self.folder / "VERSION"
-        with patch.object(transfer.scope, "VERSION_FILE", version):
-            with self.assertRaises(FileNotFoundError):
-                self.send()
+        with patch("transfer.scope.VERSION_FILE", version):
+            self.reject_upload(FileNotFoundError)
             for value in ("", "v1.0.0", "1.2.3\n4.5.6"):
                 version.write_text(value)
-                with self.subTest(value=value), self.assertRaises(ValueError):
-                    self.send()
+                with self.subTest(value=value):
+                    self.reject_upload()
             version.unlink()
             version.symlink_to(self.source_file(b"1.0.0"))
-            with self.assertRaises(ValueError):
-                self.send()
+            self.reject_upload()
         self.assertNoUpload()
 
     def test_permission_and_conflict_never_recover(self):
         self.source_file()
-        put = self.store.upload_fileobj
-
-        def fail(*args, **kwargs):
-            put(*args, **kwargs)
-            raise error
-
         for error in (PermissionError(), FileExistsError(), ClientError(403, "AccessDenied"),
                       ClientError(409, "ConditionalRequestConflict"), ClientError(412, "PreconditionFailed")):
-            with self.subTest(error=error), self.writer(fail) as write:
-                with patch.object(self.store, "get_object") as read, self.assertRaises(type(error)):
-                    self.send()
+            with self.subTest(error=error), self.fail_after_write(error) as write, self.reader() as read:
+                self.reject_upload(type(error))
                 read.assert_not_called()
                 write.assert_called_once()
                 self.assertNoReceipt()
@@ -365,8 +365,8 @@ class Transfer(ArtifactTest):
             change(response)
             streams.append(response["Body"])
 
-        with self.alter_read(replace) as read, self.assertRaises(ValueError):
-            self.send()
+        with self.alter_read(replace) as read:
+            self.reject_upload()
         read.assert_called_once_with(Bucket=BUCKET, Key=APP)
         self.assertTrue(streams[0].closed)
         self.assertNoReceipt()
@@ -375,21 +375,20 @@ class Transfer(ArtifactTest):
         self.store.upload_failure = "after"
         for field in ("repository", "run", "attempt", "version", "revision", "sha256", "upload"):
             with self.subTest(missing=field):
-                self.assertInvalidReadback(lambda response: response["Metadata"].pop(field))
+                self.assertInvalidReadback(lambda r: r["Metadata"].pop(field))
             with self.subTest(changed=field):
-                self.assertInvalidReadback(lambda response: response["Metadata"].update({field: "other"}))
+                self.assertInvalidReadback(lambda r: r["Metadata"].update({field: "other"}))
 
     def test_readback_must_match_all_uploaded_bytes(self):
         def replace_body(response):
-            raw = response["Body"].getvalue()
-            response["Body"] = BytesIO(change(raw))
+            response["Body"] = BytesIO(change(response["Body"].getvalue()))
 
         for stage in (None, "after"):
             self.store.upload_failure = stage
             for field in ("Metadata", "ContentLength"):
                 with self.subTest(stage=stage, missing=field):
-                    self.assertInvalidReadback(lambda response: response.pop(field))
-            self.assertInvalidReadback(lambda response: response.update(ContentLength=0))
+                    self.assertInvalidReadback(lambda r: r.pop(field))
+            self.assertInvalidReadback(lambda r: r.update(ContentLength=0))
             for change in (lambda raw: b"", lambda raw: raw[:-1], lambda raw: raw + b"x",
                            lambda raw: b"x" + raw[1:]):
                 with self.subTest(stage=stage, change=change):
@@ -550,16 +549,20 @@ class Transfer(ArtifactTest):
 
     def test_publish_retry_reuses_upload(self):
         source = self.source_file(name="manifest.json")
-        self.execute("upload", ARTIFACT_DAYS="30", ARTIFACT_LEVEL="6", ARTIFACT_NAME=NAME)
-        self.assertEqual(self.objects[KEY][1]["Tagging"], "retention=30")
+        for name in (NAME, "duankou-v10.20.30-" + "0" * 40):
+            with self.rejected_before_request():
+                self.execute("upload", ARTIFACT_NAME=name)
+        key = KEY.replace(NAME, NAME + "-logs")
+        self.execute("upload", ARTIFACT_DAYS="30", ARTIFACT_LEVEL="6", ARTIFACT_NAME=NAME + "-logs")
+        self.assertEqual(self.objects[key][1]["Tagging"], "retention=30")
         source.unlink()
-        with self.partial_download(KEY):
+        with self.partial_download(key):
             self.assertNoDownload(TimeoutError)
         self.assertFalse(list(self.folder.rglob("artifact.zip")))
         with self.writer(AssertionError("unexpected upload")):
             self.execute("download", attempt="2")
         self.assertOutput("manifest.json", b"original")
-        self.assertEqual(list(self.objects), [KEY])
+        self.assertEqual(list(self.objects), [key])
         self.assertEqual(self.store.listed, [self.prefix, self.prefix])
 
     def test_reject_other_run_or_future_attempt(self):

@@ -190,6 +190,8 @@ def upload(s3, bucket, prefix, tmp, uncertain=TRANSPORT_ERRORS, interrupted=TRAN
 
 def send_bundle(s3, bucket, prefix, archive, uncertain, interrupted):
     name = scope.check_name(env["ARTIFACT_NAME"])
+    if scope.RELEASE.fullmatch(name + ".zip"):
+        raise ValueError("Reserved release name")
     key = prefix + env["GITHUB_RUN_ATTEMPT"] + "/" + name + ".zip"
     days = int(env["ARTIFACT_DAYS"])
     if days not in (1, 3, 7, 14, 30, 90):

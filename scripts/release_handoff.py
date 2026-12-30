@@ -72,7 +72,7 @@ def inventory(store, bucket, bundle, *, present):
     found = False
     for key in scope.keys(store, bucket, scope.PREFIX):
         _, run, _, name = key.rsplit("/", 3)
-        release = re.fullmatch(rf"duankou-(v{scope.VERSION_PATTERN})-[a-f0-9]{{40}}\.zip", name)
+        release = scope.RELEASE.fullmatch(name)
         if release and (run == bundle.run or release[1] == bundle.tag):
             require(present and not found and key == bundle.key, "同版制品已存在或有冲突")
             found = True

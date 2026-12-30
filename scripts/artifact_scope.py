@@ -12,6 +12,7 @@ from scripts.package_release import VERSION_PATTERN
 from scripts.sync_main import IDS, SOURCE
 
 
+RELEASE = re.compile(rf"duankou-(v{VERSION_PATTERN})-[a-f0-9]{{40}}\.zip")
 VERSION_FILE = Path(__file__).resolve().parents[1] / "VERSION"
 BUCKET = "shiyi-work-repos-apse1"
 REGION = "ap-southeast-1"
