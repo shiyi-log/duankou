@@ -1435,10 +1435,11 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertRenewal()
         self.check_replayed_summaries()
 
-    @cases(initial=None, advance=("post", "graphql"), lost=(False, True))
-    def test_withdraw_after_main_moves(self, advance, lost):
+    @cases(initial=None, advance=("post", "graphql"), lost=(False, True), turn=(4, 5, 99))
+    def test_withdraw_after_main_moves(self, advance, lost, turn):
         self.data["/git/ref/heads/main"]["object"]["sha"] = self.pr["base"]["sha"] = C.base
-        self.assertScan(1, self.race_post(renewal(id=44) if lost else None, lost=lost, advance=advance))
+        race = self.race_post(renewal(id=44) if lost else None, lost=lost, advance=advance)
+        self.assertScan(1, race, read_once(status_path(C.head), turn, TimeoutError))
         self.assertRenewal()
 
     @cases(initial=None, writer=(OWNER, WRITER), lost=(False, True))

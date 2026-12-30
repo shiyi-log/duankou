@@ -448,7 +448,15 @@ def blocker(c, records):
 
 def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0)):
     # 状态不能条件写入，前后均核对完整历史。
-    before = list(history(c))
+    def snapshot(first=False):
+        def fetch():
+            return latest(c) if first else list(history(c))
+        try:
+            return fetch()
+        except (TimeoutError, subprocess.SubprocessError):
+            return fetch()
+
+    before = snapshot()
     require((before[0] if before else None) == last and (expected is None or before == expected),
             "回写前历史已变")
     route = f"repos/{ORG}/statuses/{c.head}"
@@ -468,11 +476,11 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0)):
     except Exception:
         if desired["state"] == "pending":
             raise
-        saved = latest(c)
+        saved = snapshot(True)
         if not saved:
             raise
         lost = True
-    after = list(history(c))
+    after = snapshot()
     require(written(saved, desired) and after and written(after[0], desired)
             and after[0]["id"] == saved["id"], "无法确认回写结果")
     if lost or after[1:] != before:
@@ -481,10 +489,10 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0)):
             restore = failure if blocked else c.status("pending", renew=True)
             if desired["state"] != "success":
                 verify_base(c)
-            require(latest(c) == after[0], "恢复阻断前状态已变")
+            require(snapshot(True) == after[0], "恢复阻断前状态已变")
             restored = call(route, restore)
             require(written(restored, restore)
-                    and latest(c)["id"] == restored["id"], "无法恢复并发阻断")
+                    and snapshot(True)["id"] == restored["id"], "无法恢复并发阻断")
         raise CandidateChanged("回写期间审查历史已变")
     return after[0]
 
@@ -539,9 +547,12 @@ def decide(c, records):
             require_unique(unique_head(c))
             require(receipt(c) == result, "回写后审查摘要已变")
     finally:
-        if state == "success" and read("/git/ref/heads/main")["object"]["sha"] != c.base:
-            write_status(c, c.status("pending", renew=True), saved)
-            raise CandidateChanged("回写后基线已变")
+        if state == "success":
+            try:
+                verify_base(c)
+            except Exception:
+                write_status(c, c.status("pending", renew=True), saved)
+                raise
     return state
 
 
