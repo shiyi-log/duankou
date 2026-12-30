@@ -492,7 +492,9 @@ class Recovery(ReleaseTest):
                     replace()
                 if race == "gone":
                     dest.rename(old)
-                if race in reads or race == "file":
+                if race == name:
+                    vault.rmdir()
+                if race in (*reads, name, "file"):
                     raise OSError("read")
                 if name == last and race == "extra":
                     (dest / "extra").touch()
@@ -517,7 +519,7 @@ class Recovery(ReleaseTest):
             if race == "lost" and b == dest.name:
                 raise KeyboardInterrupt("moved")
 
-        errors = {(OSError, "read"): ("open", *reads),
+        errors = {(OSError, "read"): ("open", *reads, *names),
                   (RuntimeError, "已变"): ("swap", "extra", "edit", "stage", "file"),
                   (KeyboardInterrupt, "moved"): ("lost", "gc")}
         for (error, reason), race in variants(errors):
@@ -541,14 +543,14 @@ class Recovery(ReleaseTest):
             if race == "file":
                 self.true((vault / "bundle" / first).is_dir())
                 continue
-            if race in ("lost", "gc", "open", None):
-                self.false(vault.exists(), race)
+            if race == "gone":
+                self.check_assets(old)
             elif race == "extra":
                 self.true((vault / "bundle/extra").exists())
             elif race == "edit":
                 self.equal((vault / "bundle" / first).read_bytes(), edit)
             else:
-                self.check_assets(old)
+                self.false(list(root.iterdir()), race)
             self.run_op(DOWNLOAD)
             self.check_assets()
         self.one_put()

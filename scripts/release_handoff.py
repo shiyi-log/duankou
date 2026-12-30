@@ -269,26 +269,29 @@ def publish_directory(directory, files):
                 require(read_file(dest, key, written[key][1]) == data, "发行附件回读失败")
             check_files(name)
 
+        target = directory.name
+
+        def withdraw():
+            if scope.same(parent, target, owned):
+                scope.rename_exclusive(parent, target, vault, "bundle")
+                if not scope.same(vault, "bundle", owned):
+                    scope.rename_exclusive(vault, "bundle", parent, target)
+
         verify_dir(Path(staging) / "bundle")
-        removing = False
         try:
-            scope.rename_exclusive(vault, "bundle", parent, directory.name)
-            verify_dir(directory.name)
+            scope.rename_exclusive(vault, "bundle", parent, target)
+            verify_dir(target)
             require(scope.same(parent, staging, owner), "暂存目录已变")
-            removing = True
             scope.remove_empty(parent, staging, owner)
-            check_files(directory.name)
+            check_files(target)
             cleanup.pop_all()
         except BaseException:
-            if not os.fstat(vault).st_nlink or removing and not scope.same(parent, staging, owner):
-                staging, vault, owner = scope.private_dir(handles, parent, ".duankou-")
             try:
-                if scope.same(parent, directory.name, owned):
-                    scope.rename_exclusive(parent, directory.name, vault, "bundle")
-                    if not scope.same(vault, "bundle", owned):
-                        scope.rename_exclusive(vault, "bundle", parent, directory.name)
+                withdraw()
             except FileNotFoundError:
-                pass
+                if not scope.same(parent, staging, owner):
+                    staging, vault, owner = scope.private_dir(handles, parent, ".duankou-")
+                withdraw()
             raise
 
 
