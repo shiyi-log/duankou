@@ -295,7 +295,6 @@ class VerifyCodexTests(unittest.TestCase):
             yield
 
     def cases(*, initial=OMITTED, **axes):
-        """Run each combination as a named subtest with the same fixtures."""
         from functools import wraps
 
         def decorate(test):
@@ -1507,7 +1506,6 @@ class VerifyCodexTests(unittest.TestCase):
     @cases(target=(None, dict(oid=MOVED.head)), prior=("success", "pending", None), finding=(False, True))
     def test_force_then_fast_forward_needs_review(self, target, prior, finding):
         self.seed(prior, renew=prior == "pending", created_at=EARLY)
-        # Rewind at 14:00, old review completes at 14:05, fast-forward back at 14:10.
         self.force_push(target)
         self.timeline_event(at("14:01:00"))
         self.completed(findings=finding, when=at("14:05:00"))
@@ -1539,11 +1537,17 @@ class VerifyCodexTests(unittest.TestCase):
             self.scan(1, mock_gate("call", drop))
         self.pending()
 
-    def test_force_then_interrupted_first_scan(self):
+    @cases(initial=None, batch=(False, True))
+    def test_force_then_interrupted_first_scan(self, batch):
         self.force_push(dict(oid=MOVED.head))
-        self.scan(1, timeout_on("verify_tree"))
+        if batch:
+            self.long_history()
+            self.scan(1)
+        else:
+            self.scan(1, timeout_on("verify_tree"))
         self.rows[0]["created_at"] = at("14:10:00")
-        self.ignored(when=at("14:05:00"), findings=True)
+        self.completed(when=at("14:05:00"), findings=True)
+        self.outcome("pending" if batch else "unchanged")
         self.fresh()
         self.outcome("unchanged")
         with self.routes({COMMENTS: []}):

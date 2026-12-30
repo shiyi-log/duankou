@@ -357,7 +357,7 @@ def return_cutoff(c, evidence, marker, records):
     for row in records:
         if not matches(c, row) or needs_new_review(c, row):
             break
-        if written(row, c.status("pending")) and after_cutoff(row.get("created_at"), event["createdAt"]):
+        if actions(row) and row["state"] == "pending" and after_cutoff(row.get("created_at"), event["createdAt"]):
             first = row
     return first, first is None
 
