@@ -81,6 +81,7 @@ def require(ok, message):
 
 
 # 所有 PR 共用预算，预留失败报告时间。
+POLL = (0, 0, .25, .5, 1, 2, 4, 8, 8)
 REQUESTS = 240
 remaining, deadline = REQUESTS, float("inf")
 
@@ -155,17 +156,17 @@ def refs(pr):
     return pr["number"], pr["base"]["sha"], pr["head"]["sha"]
 
 
-def listed_candidate(pr):
+def listed_key(pr):
     merge = pr.get("merge_commit_sha")
     if isinstance(merge, str) and SHA.fullmatch(merge):
         return Candidate(*refs(pr), merge)
     return None
 
 
-class UnconfirmedCandidate(ValueError):
+class Unconfirmed(ValueError):
     def __init__(self, pr, *, detail=False):
         super().__init__("合并候选未确认")
-        self.observed = listed_candidate(pr)
+        self.observed = listed_key(pr)
         self.detail = detail_key(pr) if detail else None
         self.head, self.base = pr["head"]["sha"], pr["base"]["sha"]
 
@@ -181,11 +182,11 @@ def detail(n):
 def candidate(n):
     require(type(n) is int and n > 0, "PR 编号无效")
     pr = detail(n)
-    c = listed_candidate(pr)
+    c = listed_key(pr)
     if pr["number"] != n or not eligible(pr):
-        raise CandidateChanged("PR 归属已变")
+        raise Changed("PR 归属已变")
     if pr.get("mergeable") is not True or not c:
-        raise UnconfirmedCandidate(pr, detail=True)
+        raise Unconfirmed(pr, detail=True)
     require(c and all(SHA.fullmatch(sha or "") for sha in (c.base, c.head)), "提交格式异常")
     return c
 
@@ -262,7 +263,7 @@ def receipt(c):
     pr = result["data"]["repository"]["pullRequest"]
     check_source(pr, c.number, c.base, c.head, True)
     if pr["isDraft"] is not False or pr["state"] != "OPEN":
-        raise UnclearBinding("PR 已变")
+        raise UnboundPR("PR 已变")
     events = pr["timelineItems"]["nodes"]
     forces = pr["lastForce"]["nodes"]
     require(all(type(items) is list and len(items) <= 1 for items in (events, forces)), "PR 时间线不完整")
@@ -272,7 +273,7 @@ def receipt(c):
         # 重算合并性期间仅保留已确认源的时间线。
         return pending
     if merge["oid"] != c.merge:
-        raise UnclearBinding("候选不一致")
+        raise UnboundPR("候选不一致")
     node = result["data"].get("node")
     if not report or not node or node["isMinimized"] is not False or node["body"] != report["body"]:
         return pending
@@ -296,11 +297,12 @@ def full_history(c):
     start, when = remaining, monotonic()
     rows = iter(history(c))
     top = next(rows, None)
+    depth = start - remaining
     if not top:
-        return []
-    # 预留异常撤销路径中四次重查的翻页成本。
-    with hold_back(4 * (start - remaining), 4 * (monotonic() - when)):
-        return [top, *rows]
+        return [], max(0, depth - 1)
+    # 预留撤销时四次重查的成本。
+    with hold_back(4 * depth, 4 * (monotonic() - when)):
+        return [top, *rows], max(0, depth - 1)
 
 
 def latest(c):
@@ -314,7 +316,7 @@ def owner(status):
 def matches(c, status):
     if not status or not (actions(status) or owner(status)):
         return False
-    if status["state"] == WAIT and needs_new_review(c, status):
+    if status["state"] == WAIT and needs_review(c, status):
         return True
     expected = c.status(status["state"])
     if status["state"] == OK:
@@ -339,7 +341,7 @@ def written(status, expected):
     return actions(status) and all(status.get(k) == v for k, v in expected.items())
 
 
-def needs_new_review(c, status):
+def needs_review(c, status):
     return written(status, c.status(WAIT, renew=True))
 
 
@@ -376,7 +378,7 @@ def return_cutoff(c, evidence, marker, records):
         return marker, False
     first = None
     for row in records:
-        if not matches(c, row) or needs_new_review(c, row):
+        if not matches(c, row) or needs_review(c, row):
             break
         if actions(row) and row["state"] == WAIT and after_cutoff(row.get("created_at"), event["createdAt"]):
             first = row
@@ -388,7 +390,7 @@ def unique_head(c, prior=None, *, check_merge=True):
     for pr in pulls_main():
         if pr["head"]["sha"] != c.head:
             if pr["number"] == c.number:
-                change = UnclearBinding("列表换源")
+                change = UnboundPR("列表换源")
                 change.detail = detail_key(pr)
                 change.view = pr
                 raise change
@@ -396,42 +398,42 @@ def unique_head(c, prior=None, *, check_merge=True):
         if pr["number"] != c.number or found or not eligible(pr):
             return False
         found = True
-        listed = listed_candidate(pr)
+        listed = listed_key(pr)
         # 详情缺失时比对旧记录。
         same = listed is None or (listed == c if c.merge else matches(listed, prior))
         if pr["base"]["sha"] != c.base:
-            raise CandidateChanged("列表换基线")
+            raise Changed("列表换基线")
         if check_merge and not same:
-            raise UnconfirmedCandidate(pr)
+            raise Unconfirmed(pr)
     return found
 
 
-class UnclearBinding(ValueError):
+class UnboundPR(ValueError):
     pass
 
 
 def check_source(view, n, base, head, track):
     if view["baseRefOid"] != base:
-        raise UnclearBinding("PR 基线已变")
+        raise UnboundPR("PR 基线已变")
     moved = view.get("headRefOid")
     if moved != head:
-        change = UnclearBinding("源提交已变")
+        change = UnboundPR("源提交已变")
         if track and SHA.fullmatch(moved or ""):
             change.detail = Candidate(n, base, moved, "")
         raise change
 
 
-def require_unique(ok):
+def one_source(ok):
     if not ok:
-        raise UnclearBinding("源不唯一")
+        raise UnboundPR("源不唯一")
 
 
-def shared_pending(head):
+def unbound(head):
     return dict(context=CONTEXT, state=WAIT, description="New review required for unconfirmed PR candidate",
                 target_url=f"https://github.com/{ORG}/commit/{head}")
 
 
-class CandidateChanged(ValueError):
+class Changed(ValueError):
     """候选切回也要重审。"""
 
     def __init__(self, reason, observed=None):
@@ -442,13 +444,13 @@ class CandidateChanged(ValueError):
 def confirm_candidate(c):
     checked = candidate(c.number)
     if checked != c:
-        raise CandidateChanged("候选已变", checked)
+        raise Changed("候选已变", checked)
     verify_base(c)
 
 
 def cutoff(c, records):
     for item in records:
-        if needs_new_review(c, item):
+        if needs_review(c, item):
             return item, False
         if not matches(c, item):
             return None, True
@@ -477,13 +479,13 @@ class Superseded(ValueError):
     pass
 
 
-def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), guard=(0, 0), undo=False):
+def write_status(c, desired, last, expected=None, *, cost=(0, 0), guard=(0, 0), undo=False):
     route = f"repos/{ORG}/statuses/{c.head}"
 
     def snapshot(first=False, *, pre=False):
         # 撤销命中后续读同一快照。
         retry = pre and undo
-        for delay in ((0, 0, .25, .5, 1, 2, 4, 8, 8) if retry else (0, 0)):
+        for delay in (POLL if retry else (0, 0)):
             if delay:
                 require(remaining > 5 and monotonic() + delay + 20 < deadline, "撤销预算不足")
                 sleep(delay)
@@ -509,7 +511,7 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), guard=
                         if not undo:
                             verify_base(c)
                         require(prior_for(c.head, c.base, top) and latest(c) == top, "撤销时状态已变")
-                        call(route, shared_pending(c.head))
+                        call(route, unbound(c.head))
                         raise
                 return top if first else [top, *rows] if top else []
             except Superseded:
@@ -523,12 +525,12 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), guard=
         require((before[0] if before else None) == last and (expected is None or before == expected),
                 "回写前历史已变")
     failure = c.status(FAIL) if c.merge else dict(
-        shared_pending(c.head), state=FAIL, description="Independent review blocked this commit")
+        unbound(c.head), state=FAIL, description="Independent review blocked this commit")
     if blocker(c, before):
         desired = failure
     if desired["state"] == OK:
         # 回写与复核不能占用撤销额度。
-        requests, seconds = recheck_cost
+        requests, seconds = cost
         require(remaining >= 16 + guard[0] + 2 * requests and monotonic() + 60 + 2 * seconds < deadline,
                 "无复核及撤销余量")
     saved = None
@@ -557,7 +559,7 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), guard=
                 require(snapshot(True) == after[0], "状态已变")
                 restored = call(route, restore)
                 require(written(restored, restore) and snapshot(True)["id"] == restored["id"], "恢复阻断失败")
-        raise CandidateChanged("历史已变")
+        raise Changed("历史已变")
     except Exception:
         if desired["state"] == OK:
             write_status(c, c.status(WAIT, renew=True), saved, before, undo="lost")
@@ -569,11 +571,11 @@ def reconcile(n, expected_head, *, observed=None):
     require(c.number == n and c.head == expected_head, "PR 列表与候选不一致")
     verify_base(c)
     start = remaining
-    records = full_history(c)
+    records, depth = full_history(c)
     pages = max(0, start - remaining - 1)
     # 外层预留异常撤销，内层保护回写后的回滚。
     with hold_back(5 * pages, 0):
-        return decide(c, records, (18 + 3 * pages, 55))
+        return decide(c, records, (18 + 3 * pages + len(POLL) * depth, 55))
 
 
 def decide(c, records, guard):
@@ -599,7 +601,7 @@ def decide(c, records, guard):
         matches(c, prior) if state == OK else written(prior, desired) and not returned)
 
     def confirm(rows):
-        require_unique(unique_head(c))
+        one_source(unique_head(c))
         confirm_candidate(c)
         require(list(history(c)) == rows and receipt(c) == result, "状态已变")
 
@@ -610,7 +612,7 @@ def decide(c, records, guard):
         return "unchanged"
     try:
         cost = before - remaining, monotonic() - started
-        saved = write_status(c, desired, prior, records, recheck_cost=cost, guard=guard if state == OK else (0, 0))
+        saved = write_status(c, desired, prior, records, cost=cost, guard=guard if state == OK else (0, 0))
     except Superseded as race:
         confirm(race.args[0])
         return "unchanged"
@@ -618,20 +620,20 @@ def decide(c, records, guard):
         with hold_back(*guard):
             confirm_candidate(c)
             if state == OK:
-                require_unique(unique_head(c))
+                one_source(unique_head(c))
                 require(receipt(c) == result, "摘要已变")
                 verify_base(c)
     except Exception as error:
         if state == OK:
-            renew = isinstance(error, (UnclearBinding, CandidateChanged)) or (
-                isinstance(error, UnconfirmedCandidate) and (error.head != c.head or error.base != c.base))
+            renew = isinstance(error, (UnboundPR, Changed)) or (
+                isinstance(error, Unconfirmed) and (error.head != c.head or error.base != c.base))
             try:
                 with hold_back(*guard):
                     verify_base(c)
             except Exception:
                 renew = True
             undo = write_status(c, c.status(WAIT, renew=renew), saved, records, undo=True)
-            if isinstance(error, CandidateChanged):
+            if isinstance(error, Changed):
                 error.undo = undo
         raise
     return state
@@ -654,7 +656,7 @@ def prior_for(head, base, last, states=(OK, WAIT)):
 def suspended(n, head, base, last):
     old = prior_for(head, base, last)
     if old and old.number == n and old.base == base:
-        return old.status(WAIT, renew=needs_new_review(old, last))
+        return old.status(WAIT, renew=needs_review(old, last))
     return dict(context=CONTEXT, state=WAIT, description=f"Recheck required on PR #{n}",
                 target_url=f"https://github.com/{ORG}/pull/{n}/files")
 
@@ -673,8 +675,8 @@ def revocation_view(pr):
             last = latest(key)
             old = prior_for(head, base, last, (OK,))
             if old and old.number == n:
-                revoke(key, current, last, shared_pending(head))
-            raise UnclearBinding("补查源已变")
+                revoke(key, current, last, unbound(head))
+            raise UnboundPR("补查源已变")
         return current, True
 
 
@@ -688,22 +690,22 @@ def revoke(key, current, last, desired):
 
 def detail_key(pr):
     if eligible(pr):
-        return listed_candidate(pr) or Candidate(*refs(pr), "")
+        return listed_key(pr) or Candidate(*refs(pr), "")
 
 
-def confirmed_candidate(pr):
+def confirmed_key(pr):
     if pr and pr.get("mergeable") is True and eligible(pr):
-        return listed_candidate(pr)
+        return listed_key(pr)
     return None
 
 
 def retire_replacement(key, current, from_list, last, old, observations):
     if not old and (last is not None or not eligible(current)):
         return
-    desired = shared_pending(key.head)
+    desired = unbound(key.head)
     switched = any(c and c.head == key.head and c != old for c in observations)
     if (old and not from_list and not switched and eligible(current) and old.number == key.number
-            and old.base == key.base == current["base"]["sha"] and listed_candidate(current) in (None, old)):
+            and old.base == key.base == current["base"]["sha"] and listed_key(current) in (None, old)):
         # 保留重审时间，换源后重查摘要。
         if last["state"] == WAIT:
             return
@@ -715,7 +717,7 @@ def retire(pr, observed=None, *, replacement=None, confirmed=(), moves=0, views=
     n, base, head = refs(pr)
     require(type(n) is int and n > 0 and SHA.fullmatch(head), "无效提交")
     key = Candidate(n, base, head, "")
-    previous = confirmed_candidate(replacement)
+    previous = confirmed_key(replacement)
     try:
         try:
             last = latest(key)
@@ -733,27 +735,27 @@ def retire(pr, observed=None, *, replacement=None, confirmed=(), moves=0, views=
         seen = observed and observed.number == n and observed.base == base and observed.head == head
         first = last is None and (seen or eligible(pr) or (not replacement and eligible(current)))
         if first or (old and (not replacement or old.number == n)):
-            revoke(key, current, last, shared_pending(head))
+            revoke(key, current, last, unbound(head))
     finally:
         # 旧源状态缺失也须跟进最新源。
         if replacement:
             require(moves < 4, "频繁换源")
-            seen = confirmed_candidate(replacement)
+            seen = confirmed_key(replacement)
             retire(replacement, detail_key(replacement), confirmed=(*confirmed, previous, seen),
                    moves=moves + 1, views=views)
 
 
-def withdraw(pr, observed=None, *, rechecked=None, transient=None, intermediate=(), **options):
+def withdraw(pr, observed=None, *, rechecked=None, transient=None, interim=(), **options):
     views = []
     try:
-        withdraw_current(views, pr, observed, rechecked=rechecked, intermediate=intermediate, **options)
+        withdraw_current(views, pr, observed, rechecked=rechecked, interim=interim, **options)
     finally:
         if views:
             current = views[-1]
             n, base = pr["number"], pr["base"]["sha"]
             done = {pr["head"]["sha"], current["head"]["sha"]}
             failed = False
-            for c in (observed, rechecked, transient, *intermediate, *map(detail_key, views[:-1])):
+            for c in (observed, rechecked, transient, *interim, *map(detail_key, views[:-1])):
                 if not c or c.number != n or c.base != base or c.head in done:
                     continue
                 try:
@@ -762,14 +764,14 @@ def withdraw(pr, observed=None, *, rechecked=None, transient=None, intermediate=
                     last = latest(c)
                     old = prior_for(c.head, base, last)
                     if last is None or (old and old.number == n):
-                        revoke(c, current, last, shared_pending(c.head))
+                        revoke(c, current, last, unbound(c.head))
                 except Exception:
                     failed = True
             require(not failed, "撤销不全")
 
 
 def withdraw_current(views, pr, observed, *, undo=None, hint=None, switched=False, shared=False, unconfirmed=False, rechecked=None,
-                     intermediate=()):
+                     interim=()):
     n, head = pr["number"], pr["head"]["sha"]
     require(type(n) is int and n > 0 and SHA.fullmatch(head), "无效提交")
     current, from_list = revocation_view(pr)
@@ -778,13 +780,13 @@ def withdraw_current(views, pr, observed, *, undo=None, hint=None, switched=Fals
     views.append(current)
     seen = observed or hint
     if current["head"]["sha"] != head:
-        retire(pr, seen, replacement=current, confirmed=(observed, rechecked, *intermediate), views=views)
+        retire(pr, seen, replacement=current, confirmed=(observed, rechecked, *interim), views=views)
         return
     if not eligible(current):
-        retire(pr, seen, confirmed=(observed, rechecked, *intermediate), views=views)
+        retire(pr, seen, confirmed=(observed, rechecked, *interim), views=views)
         return
     base = current["base"]["sha"]
-    key = listed_candidate(current) or Candidate(n, base, head, "")
+    key = listed_key(current) or Candidate(n, base, head, "")
     last = latest(key)
     if last and last["state"] not in (OK, WAIT):
         return
@@ -792,11 +794,11 @@ def withdraw_current(views, pr, observed, *, undo=None, hint=None, switched=Fals
     old = prior_for(head, base, last)
     keep_marker = (unconfirmed and old and last["state"] == WAIT and old.number == n and old.base == base
                    and observed in (None, old)
-                   and any(needs_new_review(old, item) for item in history(key)))
+                   and any(needs_review(old, item) for item in history(key)))
     if not shared:
         try:
             shared = not unique_head(key, last, check_merge=not keep_marker)
-        except UnclearBinding as change:
+        except UnboundPR as change:
             views.insert(-1, change.view)
             try:
                 fresh = detail(n)
@@ -805,13 +807,13 @@ def withdraw_current(views, pr, observed, *, undo=None, hint=None, switched=Fals
                 moved = False
             if moved:
                 views.append(fresh)
-                retire(pr, seen, replacement=fresh, confirmed=(observed, rechecked, *intermediate), views=views)
+                retire(pr, seen, replacement=fresh, confirmed=(observed, rechecked, *interim), views=views)
                 return
             shared = True
         except Exception:
             shared = True
     if shared:
-        status = shared_pending(head)
+        status = unbound(head)
         if last and written(last, status):
             return
     elif current.get("mergeable") is True and SHA.fullmatch(merge or ""):
@@ -819,7 +821,7 @@ def withdraw_current(views, pr, observed, *, undo=None, hint=None, switched=Fals
         # 首次比较两次观测。
         same = (not unconfirmed and observed == c) if not last else matches(c, last) and seen in (None, c)
         same = (same and not switched) or (keep_marker and old == c)
-        if last and last["state"] == WAIT and (same or last == undo and needs_new_review(c, last)):
+        if last and last["state"] == WAIT and (same or last == undo and needs_review(c, last)):
             return
         status = c.status(WAIT, renew=not same)
     elif keep_marker:
@@ -937,7 +939,7 @@ def retire_previous(pr, outer):
     if eligible(pr) and (remaining < 20 or monotonic() + 45 >= deadline):
         return None, None, True
     incomplete = defer = False
-    heads, events, intermediate = {}, [], []
+    heads, events, interim = {}, [], []
 
     def collect(rows):
         nonlocal incomplete
@@ -953,7 +955,7 @@ def retire_previous(pr, outer):
 
     try:
         collect(previous_heads(pr, events))
-    except UnclearBinding as error:
+    except UnboundPR as error:
         change = error
     except Deferred:
         defer = True
@@ -964,12 +966,12 @@ def retire_previous(pr, outer):
     tips = list(dict.fromkeys(tip for _, tip in events))
     start = remaining
     try:
-        markers = full_history(key) if heads or tips else []
+        markers = full_history(key)[0] if heads or tips else []
         for row in markers:
             suffix = batch_suffix(row)
             if suffix and actions(row) and row["state"] == WAIT:
                 plain = dict(row, target_url=row["target_url"][:-len(suffix)])
-                if prior_for(source, base, plain) or shared_pending(source).items() <= plain.items():
+                if prior_for(source, base, plain) or unbound(source).items() <= plain.items():
                     verified.add(suffix)
     except Exception:
         incomplete, markers = True, []
@@ -1125,26 +1127,26 @@ def retire_previous(pr, outer):
                 continue
             if current["head"]["sha"] != source:
                 if not change:
-                    change = CandidateChanged("撤销时换源", confirmed_candidate(current))
+                    change = Changed("撤销时换源", confirmed_key(current))
                 moved = detail_key(current)
                 if moved:
-                    intermediate.append(moved)
+                    interim.append(moved)
                 if moved and moved.head == head:
                     continue
             try:
-                revoke(key, current, last, shared_pending(head))
+                revoke(key, current, last, unbound(head))
             except Exception:
                 incomplete = True
-            seen = None if from_list else confirmed_candidate(current)
+            seen = None if from_list else confirmed_key(current)
             if seen:
                 incomplete |= observed not in (None, seen)
                 observed = seen
             elif eligible(current):
-                if observed and listed_candidate(current) not in (None, observed):
+                if observed and listed_key(current) not in (None, observed):
                     incomplete = True
                 unconfirmed = unconfirmed or current
     if change:
-        change.intermediate = intermediate
+        change.interim = interim
         raise change
     require(not incomplete and (not defer or eligible(pr)), "旧状态不完整")
     if defer:
@@ -1157,16 +1159,16 @@ def retire_previous(pr, outer):
         last = latest(key)
         current = detail(n)
         if current["head"]["sha"] != source:
-            change = CandidateChanged("核验期间换源", confirmed_candidate(current))
+            change = Changed("核验期间换源", confirmed_key(current))
             change.detail = detail_key(current)
             raise change
         require(eligible(current, allow_draft=True), "PR 已变")
-        key = confirmed_candidate(current) or key
+        key = confirmed_key(current) or key
         if last and last["state"] == FAIL:
             require(actions(last) and key.merge and not blocker(key, markers), "保留旧阻断")
         same = (key.merge and observed in (None, key) and unconfirmed is None
-                and listed_candidate(pr) in (None, key) and (not last or matches(key, last)) and unique_head(key))
-        status = key.status(WAIT) if same else shared_pending(source)
+                and listed_key(pr) in (None, key) and (not last or matches(key, last)) and unique_head(key))
+        status = key.status(WAIT) if same else unbound(source)
         status["target_url"] += checkpoint
         revoke(key, current, last, status)
         if same:
@@ -1186,7 +1188,7 @@ def withdraw_after_list_error():
             require(pr["number"] == n, "PR 编号不符")
             if pr["state"] == "open" and pr["base"]["ref"] == "main":
                 if eligible(pr):
-                    withdraw(pr, hint=listed_candidate(pr), shared=True)
+                    withdraw(pr, hint=listed_key(pr), shared=True)
                 else:
                     retire(pr)
         except Exception as error:
@@ -1220,7 +1222,7 @@ def review_pull(pr, pulls, outer):
         try:
             progress = error.candidate if isinstance(error, HistoryPending) else None
             withdraw(pr, progress, shared=progress is None, rechecked=getattr(error, "observed", None),
-                     transient=getattr(error, "detail", None), intermediate=getattr(error, "intermediate", ()))
+                     transient=getattr(error, "detail", None), interim=getattr(error, "interim", ()))
         except Exception:
             print(f"PR #{n} 请人工复核现有状态", file=sys.stderr)
         return failed
@@ -1232,17 +1234,17 @@ def review_pull(pr, pulls, outer):
             failed = True
             print(f"PR #{n} 无法核对旧绑定 ({type(error).__name__})", file=sys.stderr)
         return failed
-    listed = listed_candidate(pr)
+    listed = listed_key(pr)
     observed = prior
     try:
-        require_unique(sum(p["head"]["sha"] == pr["head"]["sha"] for p in pulls) == 1)
+        one_source(sum(p["head"]["sha"] == pr["head"]["sha"] for p in pulls) == 1)
         if uncertain is not None:
-            raise UnconfirmedCandidate(uncertain)
+            raise Unconfirmed(uncertain)
         observed = candidate(n)
         if prior and prior != observed:
-            raise CandidateChanged("候选已变", prior)
+            raise Changed("候选已变", prior)
         if listed is not None and listed != observed:
-            raise UnconfirmedCandidate(pr)
+            raise Unconfirmed(pr)
         # 缺额度仍核对归属并撤销。
         require(not defer, "等待历史额度")
         with hold_back(14, 25):
@@ -1252,18 +1254,18 @@ def review_pull(pr, pulls, outer):
         failed = True
         try:
             seen = observed or listed
-            switched = isinstance(error, CandidateChanged)
+            switched = isinstance(error, Changed)
             unconfirmed = False
-            if isinstance(error, UnconfirmedCandidate):
+            if isinstance(error, Unconfirmed):
                 switched = error.head != pr["head"]["sha"] or error.base != pr["base"]["sha"]
                 unconfirmed = not switched
                 if error.observed:
                     switched = switched or (seen is not None and seen != error.observed)
                     seen = seen or error.observed
-            withdraw(pr, observed, hint=seen, switched=switched, shared=isinstance(error, UnclearBinding),
+            withdraw(pr, observed, hint=seen, switched=switched, shared=isinstance(error, UnboundPR),
                      undo=getattr(error, "undo", None),
                      unconfirmed=unconfirmed, transient=getattr(error, "detail", None),
-                     rechecked=error.observed if isinstance(error, CandidateChanged) else None)
+                     rechecked=error.observed if isinstance(error, Changed) else None)
         except Exception:
             print(f"PR #{n} 请人工复核现有状态", file=sys.stderr)
         print(f"PR #{n} 无法核验 ({type(error).__name__})", file=sys.stderr)

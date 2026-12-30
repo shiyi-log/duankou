@@ -10,7 +10,7 @@ from functools import wraps
 from unittest.mock import DEFAULT, patch
 
 from scripts import verify_codex as gate
-from scripts.verify_codex import Candidate, shared_pending
+from scripts.verify_codex import Candidate, unbound
 
 
 OK, FAIL, WAIT = "success", "failure", "pending"
@@ -41,7 +41,7 @@ PULLS = "/pulls?state=open&base=main&per_page=100"
 COMMENTS = "/issues/7/comments?per_page=100"
 BOOL = False, True
 OMITTED = object()
-PENDING = shared_pending(HEAD)
+PENDING = unbound(HEAD)
 
 
 override = patch.dict
@@ -265,7 +265,7 @@ class VerifyCodexTests(unittest.TestCase):
 
     def revoked(self, posts, *heads):
         for head in heads:
-            self.eq(posts[head], [shared_pending(head)])
+            self.eq(posts[head], [unbound(head)])
 
     def pending(self):
         self.eq(self.rows[0]["state"], WAIT)
@@ -946,7 +946,7 @@ class VerifyCodexTests(unittest.TestCase):
                     tracking = self.track({former: records}, post_id=88)
                     with override(self.past, {field: page}), stub("call", api), tracking as posts:
                         self.scan(0, times=2)
-                    expected = [shared_pending(former)] if number == 7 and state == OK else []
+                    expected = [unbound(former)] if number == 7 and state == OK else []
                     self.eq(posts[former], expected)
 
     def test_ancestor_timeout_allows_revocation(self):
@@ -1005,7 +1005,7 @@ class VerifyCodexTests(unittest.TestCase):
                 self.true(gate.batch_suffix(self.rows[0]))
                 rows.insert(0, saved(id=71))
                 self.scan(0)
-                self.eq(posts[head], [shared_pending(head)] * 2)
+                self.eq(posts[head], [unbound(head)] * 2)
 
     def test_foreign_status_budget(self):
         small = product([0], (4, 22, 32))
@@ -1097,7 +1097,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.true(len(calls) <= gate.REQUESTS)
         for n, head in enumerate(peers, 8):
             peer = Candidate(n, BASE, head, MOVED.merge)
-            self.eq(posts[head], [shared_pending(head) if draft else peer.status(WAIT)])
+            self.eq(posts[head], [unbound(head) if draft else peer.status(WAIT)])
         self.eq(self.sent[-1]["state"], WAIT)
 
     def test_missing_counts_keep_revocations(self):
@@ -1647,17 +1647,27 @@ class VerifyCodexTests(unittest.TestCase):
             self.scan(1, race, replies({STATUSES: reads}))
         self.states(OK, FAIL if block else WAIT)
 
-    def test_delayed_success_over_owner(self):
-        self.seed(writer=OWNER, id=22)
+    @cases(prior=(OK, WAIT, None))
+    def test_late_deep(self, prior):
+        self.reset_base()
+        self.seed(prior, writer=OWNER, id=22)
+        lead = prior != OK
+        noise = [dict(context=str(i)) for i in range(200 if lead else 1200)]
+        old = noise + self.rows if lead else self.rows + noise
         lag = repeat(True, 8)
-        tail = [dict(context=str(i)) for i in range(1200)]
         with self.racing(lost=True, advance="post") as post:
             def api(route, req):
                 if STATUSES not in route:
                     return post(route, req)
-                hidden = route.endswith(STATUSES) and self.sent and next(lag, False)
-                return (self.rows[1 if hidden else 0:] + tail)[self.page(route)]
+                if self.sent and route.endswith(STATUSES):
+                    if lead and not self.stalled:
+                        self.stalled = True
+                        gate.remaining = 0
+                        raise TimeoutError
+                    self.visible = not next(lag, False)
+                return (self.rows[:1] + old if self.visible else old)[self.page(route)]
 
+            self.visible = self.stalled = False
             self.scan(1, self.budgeted(api), mocked("sleep"))
         self.states(OK, WAIT)
 
@@ -1867,7 +1877,7 @@ class VerifyCodexTests(unittest.TestCase):
     @cases(path=("ready", "draft", "shared", "issues", "withdraw"),
            state=(OK, FAIL), binding=(PEER_MOVED, MOVED))
     def test_move_retires_both_sources(self, path, state, binding):
-        pending = shared_pending(NEW_HEAD) if binding == PEER_MOVED else MOVED.status(WAIT)
+        pending = unbound(NEW_HEAD) if binding == PEER_MOVED else MOVED.status(WAIT)
         self.move_case(path, [pending] if state == OK else [], binding=binding, state=state)
 
     def test_listing_cannot_confirm_new_head(self):
@@ -1875,7 +1885,7 @@ class VerifyCodexTests(unittest.TestCase):
 
     @cases(path=("draft", "shared", "issues"), prior=(None, FAIL, "timeout"))
     def test_moved_draft_no_success(self, path, prior):
-        self.move_case(path, [shared_pending(NEW_HEAD)], prior=prior)
+        self.move_case(path, [unbound(NEW_HEAD)], prior=prior)
 
     @cases(path=("ready", "draft", "issues", "withdraw"))
     def test_moved_head_renewal(self, path):
@@ -1896,8 +1906,8 @@ class VerifyCodexTests(unittest.TestCase):
         listing = self.routes({PULLS: [dict(self.pr, draft=draft)]})
         with listing, replies(routes), self.track(records) as posts:
             self.scan(int(not draft or prior == "timeout"))
-        self.eq(posts[final], [shared_pending(final)] if state == OK else [])
-        self.eq(posts[middle], [] if prior else [shared_pending(middle)])
+        self.eq(posts[final], [unbound(final)] if state == OK else [])
+        self.eq(posts[middle], [] if prior else [unbound(middle)])
 
     def test_unstable_source_limit(self):
         calls = 0
@@ -1927,7 +1937,7 @@ class VerifyCodexTests(unittest.TestCase):
         with details, self.track({head: latest}, post_id=88) as posts:
             self.scan(1)
         self.eq(self.sent[-1], PENDING)
-        self.eq(posts[head], [] if state == FAIL else [shared_pending(head)])
+        self.eq(posts[head], [] if state == FAIL else [unbound(head)])
 
     @contextmanager
     def stale(self, draft=False, *, missing=False, failed_by=None):
@@ -1953,7 +1963,7 @@ class VerifyCodexTests(unittest.TestCase):
                 "withdraw": [self.pr] * 2, "confirm": []}.get(path, [self.pr])
         with self.details_at(*details, then=original), self.track(records, post_id=44):
             if path == "confirm":
-                gate.withdraw(original, gate.listed_candidate(original), switched=True, rechecked=C)
+                gate.withdraw(original, gate.listed_key(original), switched=True, rechecked=C)
                 return
             self.scan(1)
             if records:
