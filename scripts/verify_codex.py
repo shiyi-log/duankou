@@ -160,7 +160,7 @@ def listed_candidate(pr):
 
 
 class UnconfirmedCandidate(ValueError):
-    """详情已有 SHA，但 GitHub 尚未确认能否合并。"""
+    """候选未确认。"""
 
     def __init__(self, pr, *, detail=False):
         super().__init__("合并候选未确认")
@@ -182,7 +182,6 @@ def candidate(n):
 
 
 def verify_base(c):
-    # 先记候选，防主线查询失败。
     require(read("/git/ref/heads/main")["object"]["sha"] == c.base == os.environ["GITHUB_SHA"],
             "请在最新组织 main 上重新核验")
 
@@ -391,7 +390,7 @@ def unique_head(c, prior=None, *, check_merge=True):
 
 
 class UnclearBinding(ValueError):
-    """源提交不能唯一归属于已确认的 PR 和候选。"""
+    """来源不明。"""
 
 
 def check_source(view, n, base, head, track):
@@ -416,7 +415,7 @@ def shared_pending(head):
 
 
 class CandidateChanged(ValueError):
-    """复核已观察到候选切换，补查时即使切回也要重审。"""
+    """候选切回也要重审。"""
 
     def __init__(self, reason, observed=None):
         super().__init__(reason)
@@ -494,7 +493,7 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), undo=F
     route = f"repos/{ORG}/statuses/{c.head}"
     failure = c.status(FAIL) if c.merge else dict(
         shared_pending(c.head), state=FAIL, description="Independent review blocked this commit")
-    # 成功回执丢失也须保留被遮住的可信失败。
+    # 保留历史阻断。
     if blocker(c, before):
         desired = failure
     if desired["state"] == OK:
@@ -528,7 +527,6 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), undo=F
                 require(written(restored, restore) and snapshot(True)["id"] == restored["id"], "无法恢复并发阻断")
         raise CandidateChanged("回写期间审查历史已变")
     except Exception:
-        # 回执丢失仍撤销。
         if desired["state"] == OK:
             write_status(c, c.status(WAIT, renew=True), saved, before, undo="lost")
         raise
@@ -538,10 +536,8 @@ def reconcile(n, expected_head, *, observed=None):
     c = observed if observed is not None else candidate(n)
     require(c.number == n and c.head == expected_head, "PR 列表与候选不一致")
     verify_base(c)
-    # 核对同源完整历史。
     start = remaining
     records = list(history(c))
-    # 分页额外预算。
     with hold_back(5 * max(0, start - remaining - 1), 0):
         return decide(c, records)
 
@@ -668,7 +664,6 @@ def confirmed_candidate(pr):
 
 
 def retire_replacement(key, current, from_list, last, old, observations):
-    # 记住首次观察，保留失败及外来记录。
     if not old and (last is not None or not eligible(current)):
         return
     desired = shared_pending(key.head)
@@ -716,7 +711,6 @@ def retire(pr, observed=None, *, replacement=None, confirmed=(), moves=0, views=
 
 
 def withdraw(pr, observed=None, *, rechecked=None, transient=None, intermediate=(), **options):
-    # 先处理首尾源。
     views = []
     try:
         withdraw_current(views, pr, observed, rechecked=rechecked, intermediate=intermediate, **options)
@@ -749,7 +743,6 @@ def withdraw_current(views, pr, observed, *, undo=None, hint=None, switched=Fals
     shared = shared or from_list
     require(current["number"] == n, "PR 已变")
     views.append(current)
-    # 列表和未就绪详情不能证明候选。
     seen = observed or hint
     if current["head"]["sha"] != head:
         retire(pr, seen, replacement=current, confirmed=(observed, rechecked, *intermediate), views=views)
@@ -767,7 +760,6 @@ def withdraw_current(views, pr, observed, *, undo=None, hint=None, switched=Fals
     keep_marker = (unconfirmed and old is not None and old.number == n and old.base == base
                    and observed in (None, old)
                    and any(needs_new_review(old, item) for item in history(key)))
-    # 共享时只记源提交待定，保留失败。
     if not shared:
         try:
             shared = not unique_head(key, last, check_merge=not keep_marker)
@@ -785,7 +777,6 @@ def withdraw_current(views, pr, observed, *, undo=None, hint=None, switched=Fals
                 return
             shared = True
         except Exception:
-            # 归属不明时仅记录重审。
             shared = True
     if shared:
         status = shared_pending(head)
@@ -816,7 +807,6 @@ def withdraw_current(views, pr, observed, *, undo=None, hint=None, switched=Fals
 
 
 def priority(commit, number=None):
-    # 归属不明时查 REST。
     items = (commit.get("status") or {}).get("contexts") or []
     rows = [s for s in items if (s.get("context") or "").lower() == CONTEXT.lower()]
     if len(rows) == 1:
@@ -829,8 +819,13 @@ def priority(commit, number=None):
     return bool(rows)
 
 
+class Deferred(ValueError):
+    pass
+
+
 def reserve(requests=110):
-    require(remaining > requests and monotonic() + 100 < deadline, "预留撤销额度")
+    if remaining <= requests or monotonic() + 100 >= deadline:
+        raise Deferred
 
 
 def offset(count, span=1):
@@ -848,7 +843,7 @@ def batch_suffix(status):
 
 
 class HistoryPending(ValueError):
-    """本轮只写普通待定，后续轮次可保留已确认的同一候选。"""
+    """已确认候选，等待历史核验。"""
 
     def __init__(self, candidate):
         super().__init__("等待下批历史核验")
@@ -913,7 +908,9 @@ def retire_previous(pr, outer):
     n, base, source = refs(pr)
     require(SHA.fullmatch(source), "无效提交")
     observed = unconfirmed = change = None
-    incomplete = False
+    if eligible(pr) and (remaining < 20 or monotonic() + 45 >= deadline):
+        return None, None, True
+    incomplete = defer = False
     heads, events, intermediate = {}, [], []
 
     def collect(rows):
@@ -932,6 +929,8 @@ def retire_previous(pr, outer):
         collect(previous_heads(pr, events))
     except UnclearBinding as error:
         change = error
+    except Deferred:
+        defer = True
     except Exception:
         incomplete = True
     key = Candidate(n, base, source, "")
@@ -964,7 +963,7 @@ def retire_previous(pr, outer):
     if blocked:
         span *= max(1, (len(tips)+31)//32)
         tips = rotate(tips, span=outer)
-        # 失败不能写进度。先测量本组成本，过大的组按单个目标轮转。
+        # 失败时按成本轮换，不写进度。
         cost = 0
         for tip in tips:
             try:
@@ -999,13 +998,16 @@ def retire_previous(pr, outer):
                 break
             scanned.append(tip)
             volume += total
+        except Deferred:
+            defer = True
+            break
         except Exception:
             incomplete = True
         if volume >= 1000 and not blocked:
             break
     if not checkpoint and (final_batch or len(scanned) < len(tips)):
         checkpoint = stamp("tips", scanned)
-    # compare 没有状态。回查按节点分页，与新批次宽度无关。
+    # 按节点分页补查状态。
     known, unknown, cached = [], [], []
     clues = {}
     nodes = [h for h in heads if heads[h].get("node")]
@@ -1024,15 +1026,17 @@ def retire_previous(pr, outer):
                     require(type(items) is list and all(isinstance(s["context"], str) and s["context"]
                             and isinstance(s["state"], str) and s["state"] for s in items), "状态缺失")
             clues.update((r["oid"], r) for r in rows if priority(r, n))
+        except Deferred:
+            defer = True
+            break
         except Exception:
             known.extend(extra)
             incomplete = True
-    # 优先回查明确成功，超额线索按实际状态分批核验。
+    # 优先查已知成功。
     for head, item in heads.items():
         urgent = priority(item, n)
         if urgent is not None:
             (known if urgent else unknown).append(head)
-    # 只记完整连续前缀。
     heads.update(clues)
     urgent = list(dict.fromkeys(known + list(clues)))
     budget = remaining - 60 - 10 * pages_cost
@@ -1063,11 +1067,10 @@ def retire_previous(pr, outer):
     group = queue[:width]
     # 草稿持续轮查，待审 PR 至多隔轮刷新。
     ready = eligible(pr)
-    defer = ready and not group and markers and batch_suffix(markers[0]) in verified
-    refresh = [] if defer and not offset(2, span) else rotate(cached, 1, span * (2 if ready else 1))
+    paused = ready and not group and markers and batch_suffix(markers[0]) in verified
+    refresh = [] if paused and not offset(2, span) else rotate(cached, 1, span * (2 if ready else 1))
     lookups = list(dict.fromkeys(group + refresh))
 
-    # 分队列记进度。
     def checked(done):
         return progress(done[:len(urgent)], True) if urgent else progress(done, False)
 
@@ -1079,7 +1082,7 @@ def retire_previous(pr, outer):
                 checkpoint = checked(group[:i])
             break
         if remaining < 20 or monotonic() + 45 >= deadline:
-            incomplete = True
+            defer = True
             break
         key = Candidate(n, base, head, "")
         try:
@@ -1117,8 +1120,9 @@ def retire_previous(pr, outer):
     if change:
         change.intermediate = intermediate
         raise change
-    require(not incomplete, "旧状态不完整")
-    # 末项也要预留复核量。
+    require(not incomplete and (not defer or eligible(pr)), "旧状态不完整")
+    if defer:
+        return observed, unconfirmed, True
     if group and not checkpoint and not blocked and (start - remaining > 16 or remaining < 110 + 10 * pages_cost):
         checkpoint = checked(group)
     if checkpoint:
@@ -1142,11 +1146,11 @@ def retire_previous(pr, outer):
         if same:
             raise HistoryPending(key)
         raise ValueError("等待下批历史核验")
-    return observed, unconfirmed
+    return observed, unconfirmed, False
 
 
 def withdraw_after_list_error():
-    # Issues 接口也列出开放 PR。此路径仅撤销放行，绝不核发成功。
+    # 只撤销，不放行。
     for item in pages("/issues?state=open"):
         if not item.get("pull_request"):
             continue
@@ -1181,9 +1185,10 @@ def review_pull(pr, pulls, outer):
     failed = False
     n = pr["number"]
     try:
-        # 外部 PR 仅核对当前源。
+        prior, uncertain, defer = None, None, False
         with hold_back(14, 25):
-            prior, uncertain = retire_previous(pr, outer) if actor(pr["user"], OWNER, "shiyi-log", "User") else (None, None)
+            if actor(pr["user"], OWNER, "shiyi-log", "User"):
+                prior, uncertain, defer = retire_previous(pr, outer)
     except Exception as error:
         failed = True
         print(f"PR #{n} 无法确认旧提交 ({type(error).__name__})", file=sys.stderr)
@@ -1213,6 +1218,8 @@ def review_pull(pr, pulls, outer):
             raise CandidateChanged("历史清理后候选已变", prior)
         if listed is not None and listed != observed:
             raise UnconfirmedCandidate(pr)
+        # 额度不足仍复核归属并撤销成功，保留重审时间。
+        require(not defer, "等待历史额度")
         with hold_back(14, 25):
             outcome = reconcile(n, pr["head"]["sha"], observed=observed)
         print(f"PR #{n} {outcome}")
@@ -1258,14 +1265,12 @@ def main():
         print(f"无法列出 PR ({type(error).__name__})", file=sys.stderr)
         withdraw_after_list_error()
         return 1
-    # 按组轮转。
     queue = []
     for ready in (True, False):
         group = [p for p in pulls if bool(eligible(p)) == ready]
         i = offset(len(group))
         queue.extend((p, len(group)) for p in group[i:] + group[:i])
     for index, (pr, outer) in enumerate(queue):
-        # 为后续 PR 保留额度。
         later = min(4, len(queue) - index - 1)
         with hold_back(16 * later, 14 * later):
             failed |= review_pull(pr, pulls, outer)
