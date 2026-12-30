@@ -1,0 +1,117 @@
+"""Shared S3 scope."""
+
+from contextlib import suppress
+import ctypes
+import os
+import sys
+from pathlib import Path
+import re
+import stat
+
+from scripts.sync_main import IDS, SOURCE
+
+
+BUCKET = "shiyi-work-repos-apse1"
+REGION = "ap-southeast-1"
+PREFIX = f"duankou/v1/{IDS[SOURCE]}/"
+NUMBER = r"[1-9][0-9]*"
+KEY = re.compile(re.escape(PREFIX) + rf"{NUMBER}/({NUMBER})/([^/]+)\.zip")
+
+
+def local_path(name):
+    path = Path(name).absolute()
+    if ".." in path.parts:
+        raise ValueError("Parent path")
+    for item in (*reversed(path.parents), path):
+        try:
+            if stat.S_ISLNK(item.lstat().st_mode):
+                raise ValueError("Symlink in artifact path")
+        except FileNotFoundError:
+            break
+    return path
+
+
+def directory_fd(stack, path, parent=None, *, create=False):
+    # O_NOFOLLOW protects the last component only.
+    for part in path.parts:
+        if create:
+            with suppress(FileExistsError):
+                os.mkdir(part, dir_fd=parent)
+        parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        stack.callback(os.close, parent)
+    return parent
+
+
+def rename_exclusive(src_fd, src_name, dst_fd, dst_name):
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin":
+        rename, flags = libc.renameatx_np, 4  # RENAME_EXCL
+    else:
+        rename, flags = libc.renameat2, 1  # RENAME_NOREPLACE
+    if rename(src_fd, os.fsencode(src_name), dst_fd, os.fsencode(dst_name), flags):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def new_file(parent, name):
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
+    return os.fdopen(fd, "wb")
+
+
+def check_name(name, error=ValueError):
+    if not name or name in (".", "..") or re.search(r'[\\/:*?"<>|\x00-\x1f]', name):
+        raise error("Invalid artifact name")
+    return name
+
+
+def run_prefix(env):
+    """Validate scope before requests."""
+    if (env.get("ARTIFACT_BUCKET") != BUCKET or env.get("ARTIFACT_REGION") != REGION
+            or env.get("GITHUB_REPOSITORY") != SOURCE or env.get("GITHUB_REPOSITORY_ID") != str(IDS[SOURCE])
+            or env.get("GITHUB_REF") != "refs/heads/main"
+            or env.get("GITHUB_EVENT_NAME") not in ("workflow_dispatch", "push")
+            or not re.fullmatch("[a-f0-9]{40}", env.get("GITHUB_SHA", ""))
+            or not all(re.fullmatch(NUMBER, env.get(k, "")) for k in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"))):
+        raise ValueError("Unexpected duankou artifact destination or workflow context")
+    return PREFIX + env["GITHUB_RUN_ID"] + "/"
+
+
+def original_attempt(key, prefix, current):
+    """Pin retries to the producer."""
+    match = key.startswith(prefix) and KEY.fullmatch(key)
+    if not match or int(match[1]) > int(current):
+        raise ValueError("Unexpected artifact key or attempt")
+    check_name(match[2])
+    return match[1]
+
+
+def keys(store, bucket, prefix):
+    if bucket != BUCKET or not re.fullmatch(re.escape(PREFIX) + f"(?:{NUMBER}/)?", prefix):
+        raise ValueError("Invalid artifact inventory scope")
+    complete = False
+    token, tokens, seen = None, set(), set()
+    for page in store.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
+        items = page.get("Contents", [])
+        if (complete or type(page.get("IsTruncated")) is not bool or not isinstance(items, list)
+                or type(page.get("KeyCount")) is not int or page["KeyCount"] != len(items)
+                or page.get("Name") != bucket or page.get("Prefix") != prefix
+                or page.get("CommonPrefixes") or page.get("Delimiter") or "StartAfter" in page
+                or page.get("ContinuationToken") != token
+                or ("NextContinuationToken" in page) != page["IsTruncated"]):
+            raise RuntimeError("对象列表不完整")
+        complete = not page["IsTruncated"]
+        if not complete:
+            token = page.get("NextContinuationToken")
+            if not isinstance(token, str) or not token or token in tokens:
+                raise RuntimeError("对象分页未前进")
+            tokens.add(token)
+        for item in items:
+            key = item.get("Key")
+            match = isinstance(key, str) and key.startswith(prefix) and KEY.fullmatch(key)
+            if not match or key in seen:
+                raise RuntimeError("对象超出仓库范围或重复")
+            check_name(match[2], RuntimeError)
+            seen.add(key)
+            yield key
+    if not complete:
+        raise RuntimeError("对象列表不完整")
