@@ -749,7 +749,7 @@ def rotate(items, size=32, span=1):
 
 
 def batch_suffix(status):
-    suffix = re.search(r"#history-[0-9a-f]{64}\Z", status.get("target_url") or "")
+    suffix = re.search(r"#history-[0-9a-f]{64}(?:-[1-9][0-9]?)?\Z", status.get("target_url") or "")
     return suffix[0] if suffix else ""
 
 
@@ -789,29 +789,30 @@ def previous_heads(pr, events):
                 cursors[field] = info["endCursor"]
 
 
-def ancestors(base, tip, first=None):
-    require(re.fullmatch("[0-9a-f]{40}", tip), "旧提交无效")
-    seen, total = set(), None
-    for number in range(1, 1001):
-        if number == 1 and first is not None:
-            part = first
-        else:
-            reserve()
-            part = read(f"/compare/{base}...{tip}?per_page=100&page={number}")
-        require(part["base_commit"]["sha"] == base, "祖先基线不符")
-        count = part["total_commits"]
-        require(type(count) is int and total in (None, count), "祖先数量已变")
-        total = count
-        if total == 0 and part["status"] in ("identical", "behind"):
-            return
-        require(part["commits"], "祖先记录缺失")
+def comparison(base, tip, number):
+    reserve()
+    row = read(f"/compare/{base}...{tip}?per_page=100&page={number}")
+    size = row["total_commits"]
+    require(row["base_commit"]["sha"] == base and type(size) is int and size >= 0, "祖先基线或数量异常")
+    return row
+
+
+def ancestors(base, tip, first, segment):
+    total, seen = first["total_commits"], set()
+    if not total:
+        require(first["status"] in ("identical", "behind") and not first["commits"], "无效空比较")
+        return
+    start = segment * 1000
+    stop = min(total, start + 1000)
+    for index in range(start, stop, 100):
+        part = first if not index else comparison(base, tip, index // 100 + 1)
+        require(part["total_commits"] == total, "祖先数量已变")
         for row in part["commits"]:
             require(row["sha"] not in seen, "祖先页重复")
             seen.add(row["sha"])
             yield dict(oid=row["sha"], node=row.get("node_id"))
-        if len(seen) == total and tip in seen:
-            return
-    raise ValueError("祖先超限")
+        require(len(part["commits"]) == min(100, total - index), "祖先记录缺失")
+    require((tip in seen) == (stop == total), "祖先末页异常")
 
 
 def retire_previous(pr, outer):
@@ -844,7 +845,7 @@ def retire_previous(pr, outer):
     tips = list(dict.fromkeys(tip for _, tip in events))
     start = remaining
     try:
-        markers = list(history(key)) if tips or len(heads) > 16 or remaining < 100 else []
+        markers = list(history(key)) if heads or tips else []
         for row in markers:
             suffix = batch_suffix(row)
             if suffix and actions(row) and row["state"] == "pending":
@@ -854,7 +855,7 @@ def retire_previous(pr, outer):
     except Exception:
         incomplete, markers = True, []
     pages_cost = max(0, start - remaining - 1)
-    blocked = markers and markers[0]["state"] == "failure"
+    blocked = markers and markers[0]["state"] == "failure" and blocker(key, markers)
     # 完成所有强推批次前只能写待定。完成后轮查历史，处理延迟回写。
     completed, span = [], outer
     # 按实际比较量截断，已核验前缀通过事件序列和有序目标摘要恢复。
@@ -874,11 +875,8 @@ def retire_previous(pr, outer):
         cost = 0
         for tip in tips:
             try:
-                reserve()
-                page = read(f"/compare/{base}...{tip}?per_page=100&page=1")
-                count = page["total_commits"]
-                require(type(count) is int and count >= 0, "无效数量")
-                cost += count
+                page = comparison(base, tip, 1)
+                cost += page["total_commits"]
                 first_pages[tip] = page
             except Exception:
                 incomplete = True
@@ -889,19 +887,30 @@ def retire_previous(pr, outer):
     elif not tips and completed:
         span *= len(completed)
         tips = completed[offset(len(completed), outer)]
-    scanned = []
-    volume = 0
+    scanned, volume = [], 0
     for tip in tips[:32]:
         try:
-            for row in ancestors(base, tip, first_pages.get(tip)):
-                collect((row,))
-                volume += 1
+            first = first_pages.get(tip) or comparison(base, tip, 1)
+            total = first["total_commits"]
+            segments = max(1, (total + 999) // 1000)
+            segment = offset(segments, span)
+            span *= segments
+            if segments > 1 and not blocked:
+                for part in range(segments):
+                    mark = stamp("compare", (tip, total, part))
+                    if mark not in verified:
+                        segment, checkpoint = part, mark
+                        break
+            collect(ancestors(base, tip, first, segment))
+            if checkpoint:
+                break
             scanned.append(tip)
+            volume += total
         except Exception:
             incomplete = True
         if volume >= 1000 and not blocked:
             break
-    if final_batch or len(scanned) < len(tips):
+    if not checkpoint and (final_batch or len(scanned) < len(tips)):
         checkpoint = stamp("tips", scanned)
     # compare 没有状态。回查按节点分页，与新批次宽度无关。
     known, unknown, cached = [], [], []
@@ -930,34 +939,44 @@ def retire_previous(pr, outer):
         urgent = priority(item, n)
         if urgent is not None:
             (known if urgent else unknown).append(head)
-    # 优先保证已知成功及本轮核验有额度，缩小新批次与回查批次。
-    # 成功线索逐一读取时也可能跨页，限制本轮复查量。
-    dense = len(known) + len(clues) > min(16, remaining - 80 - 10 * pages_cost)
-    if dense:
-        heads.update(clues)
-        known, unknown = [], known + unknown
-    else:
-        known.extend(clues)
-    available = remaining - len(known)
-    width = 64 if available >= 160 else 32 if available >= 128 else min(16, max(1, available - 54))
-    # 每多一页，核验、写入前复查及保留的撤销额度合计多十次请求。
-    budget = available - 60 - 10 * pages_cost
-    width = min(width, 24 if dense else 64, max(1, budget))
-    refresh = min(width, 8 if dense else 32, max(1, budget - width))
-    while len(unknown) > width:
-        group = unknown[:width]
-        mark = stamp("states", [heads[h] if priority(heads[h], n) else h for h in group])
-        if mark not in verified:
-            # 已有失败时不能用进度覆盖它。按工作流序号轮查后批，仅做撤销。
-            if blocked:
-                group.extend(rotate(unknown[width:], refresh, span))
-            checkpoint, unknown = mark, group
+    # 分页成本不固定。完整验证连续前缀才记进度，已有阻断时轮换起点。
+    heads.update(clues)
+    urgent = list(dict.fromkeys(known + list(clues)))
+    sparse = len(urgent) <= 8 and not blocked
+    queue = unknown if sparse else list(dict.fromkeys(urgent + unknown))
+    budget = remaining - 60 - 10 * pages_cost
+    width = min(64 if remaining >= 160 else 32 if remaining >= 128 else 16, max(1, budget))
+    if blocked and queue:
+        groups = (len(queue) + width - 1) // width
+        start = (offset(groups, span) * width + offset(width, span * groups)) % len(queue)
+        queue = queue[start:] + queue[:start]
+
+    def progress(group):
+        rows = group if sparse else [heads[h] if priority(heads[h], n) else h for h in group]
+        return stamp("states", rows) + f"-{len(group)}"
+
+    sizes = sorted({int(v.split("-")[2]) for v in verified if v.count("-") == 2}, reverse=True)
+    while sizes and not blocked and queue:
+        size = next((i for i in sizes if i <= len(queue) and progress(queue[:i]) in verified), 0)
+        if not size:
             break
-        cached.extend(group)
-        unknown = unknown[width:]
-    # 若成功线索过多，逐轮改变检查起点，仍须在全部验证后才能放行。
-    first = 32 * offset((len(known) + 31) // 32, span)
-    for head in dict.fromkeys(known[first:] + known[:first] + unknown + rotate(cached, refresh, span)):
+        cached.extend(queue[:size])
+        queue = queue[size:]
+    refresh = min(4, width, max(1, budget - width))
+    group = queue[:width]
+    if len(group) < len(queue):
+        checkpoint = progress(group)
+    # 先查少量明确成功，再按实际消耗记下已完成的连续前缀。
+    first = urgent if sparse else []
+    lookups = list(dict.fromkeys(first + group + rotate(cached, refresh, span)))
+    for i, head in enumerate(lookups):
+        if i and (remaining < 65 + 10 * pages_cost or monotonic() + 70 >= deadline):
+            done = [h for h in group if h in lookups[:i]]
+            if len(done) < len(group) or (group and not checkpoint):
+                checkpoint = progress(done) if done else None
+                incomplete |= not checkpoint
+            incomplete |= i < len(first)
+            break
         if remaining < 20 or monotonic() + 45 >= deadline:
             incomplete = True
             break

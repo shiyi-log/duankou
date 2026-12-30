@@ -989,7 +989,8 @@ class VerifyCodexTests(unittest.TestCase):
     def test_nested_rotation_and_costly_tips(self):
         cases = [(64, 5, 4, True, 1), (64, 5, 8, True, 2), (32, 500, 448, True, 1),
                  (32, 500, 300, False, 1), (1, 1186, 45, False, 1),
-                 (1, 2601, 180, False, 1), (1, 4401, 145, False, 1), (1, 267, 12, False, 1)]
+                 (1, 2601, 180, False, 1), (1, 4401, 145, False, 1), (1, 267, 12, False, 1),
+                 (1, 14001, 280, False, 1), (1, 26, 32, True, 1), (1, 26, 8, False, 1)]
         for total, count, rounds, blocked, peers in cases:
             tips = [f"{i:040x}" for i in range(total)]
             status = dict(contexts=[dict(context=review.CONTEXT, state="PENDING")])
@@ -1016,15 +1017,21 @@ class VerifyCodexTests(unittest.TestCase):
                     return [dict(r, id=len(self.writes)-i, creator=WRITER)
                             for i, r in enumerate(reversed(self.writes)) if start <= i < start+100]
                 if "/statuses?" in route:
-                    seen.add(route.split("/")[-2])
+                    h = route.split("/")[-2]
+                    if count == 26 and h in clues:
+                        path, _, page = route.partition("&page=")
+                        if page != "9":
+                            return [dict(context=page or "other")] * 100
+                        route = path
+                    seen.add(h)
                 return dispatch(route, payload)
 
             for i, tip in enumerate(tips):
                 ids[tip] = [f"{1000+i*count+j:040x}" for j in range(count-1)] + [tip]
                 for head in ids[tip]:
                     self.data[status_path(head)] = []
-            if count == 267:
-                for h in ids[tips[0]][:165]:
+            if count in (267, 26):
+                for h in ids[tips[0]][:165 if count == 267 else 24]:
                     clues[h] = dict(contexts=[dict(context=review.CONTEXT, state="SUCCESS", targetUrl=None)])
                     self.data[status_path(h)] = [saved(candidate=OTHER_PR)]
             lost = ids[tips[-1]][-2]
@@ -1095,14 +1102,16 @@ class VerifyCodexTests(unittest.TestCase):
             self.assertScan(1, patch.dict(self.past, {field: page}))
             self.assertWithdrawn()
 
+    def detail_reads(self, *items, then=DEFAULT):
+        return scripted_reads({DETAIL: chain(items, repeat(then))})
+
     def test_candidate_seen_while_retiring_an_earlier_commit(self):
         commits = []
         for k, writer in (("e", WRITER), ("9", OWNER)):
             former = review.Candidate(7, C.base, k * 40, "d" * 40)
             commit = dict(oid=former.head, status=dict(contexts=[dict(context=review.CONTEXT, state="SUCCESS")]))
             commits.append(dict(commit=commit))
-            path = status_path(former.head)
-            self.data[path] = [saved(writer=writer, candidate=former)]
+            self.data[status_path(former.head)] = [saved(writer=writer, candidate=former)]
         self.data[PULLS] = [dict(self.pr, merge_commit_sha=None)]
         first = dict(self.pr)
         new = self.switch_candidate()
@@ -1110,8 +1119,8 @@ class VerifyCodexTests(unittest.TestCase):
         self.past["commits"] = history_page(commits)
         self.seed(candidate=new)
         self.completed()
-        checks = chain([self.pr, dict(first, mergeable=None)], repeat(DEFAULT))
-        self.assertScan(1, scripted_reads({DETAIL: checks}), patch.object(review, "revoke"))
+        checks = self.detail_reads(self.pr, dict(first, mergeable=None))
+        self.assertScan(1, checks, patch.object(review, "revoke"))
         self.assertNotEqual(self.statuses[0]["state"], "success")
 
         snapshots = [first, dict(first, mergeable=None), dict(first, **MISSING_MERGE)]
@@ -1120,8 +1129,7 @@ class VerifyCodexTests(unittest.TestCase):
             self.completed(findings=findings)
             self.reset_history()
             details = [snapshot] * (count if snapshot is first else 1)
-            reads = {DETAIL: chain(details, repeat(DEFAULT))}
-            with scripted_reads(reads), patch.object(review, "revoke") as revoke:
+            with self.detail_reads(*details), patch.object(review, "revoke") as revoke:
                 self.assertScan(1)
                 self.assertEqual(revoke.call_count, count)
             self.assertOnlyRenewal(new)
@@ -1155,15 +1163,14 @@ class VerifyCodexTests(unittest.TestCase):
 
     def test_failure_survives_round_trip_across_pages(self):
         self.completed()
-        for top, old in product((ALTERNATE, OTHER_PR), (C, ALTERNATE)):
-            for state in ("pending", "success"):
-                self.writes.clear()
-                self.statuses[:] = [saved(state, candidate=top)] + [dict(context="other")] * 99
-                self.data[STATUS_PAGE_TWO] = [saved("failure", candidate=old)]
-                self.assertOutcome("failure")
-                self.assertOnlyStatus("failure")
-                self.assertOutcome("blocked")
-                self.assertEqual(review.blocker(ALTERNATE, list(review.history(C))), "blocked")
+        for top, old, state in product((ALTERNATE, OTHER_PR), (C, ALTERNATE), ("pending", "success")):
+            self.reset_history(state, candidate=top)
+            self.statuses.extend([dict(context="other")] * 99)
+            self.data[STATUS_PAGE_TWO] = [saved("failure", candidate=old)]
+            self.assertOutcome("failure")
+            self.assertOnlyStatus("failure")
+            self.assertOutcome("blocked")
+            self.assertEqual(review.blocker(ALTERNATE, list(review.history(C))), "blocked")
 
     def test_unknown_merge_keeps_trusted_binding(self):
         for prior in (C, ALTERNATE):
@@ -1216,17 +1223,15 @@ class VerifyCodexTests(unittest.TestCase):
             self.assertPendingStatus()
 
     def test_repeated_full_page_stops(self):
-        with patch.object(review, "read", return_value=[self.report] * 100) as read:
-            with self.assertRaises(ValueError):
-                list(review.pages("/test"))
-            self.assertEqual(read.call_count, 2)
+        with patch.object(review, "read", return_value=[self.report] * 100) as read, self.assertRaises(ValueError):
+            list(review.pages("/test"))
+        self.assertEqual(read.call_count, 2)
 
     def test_invalid_security_is_not_a_blocker(self):
         dirty = dict(CLEAN, has_any_findings=True)
         for security in (OMITTED, None, {}, dict(status=None), dict(CLEAN, status=None),
                          dict(CLEAN, has_any_findings=0), dict(CLEAN, commit_sha=C.base)):
-            with self.subTest(security=security):
-                self.reset_history()
+            with self.history_case(security=security):
                 self.set_report(summary(dirty, security))
                 self.assertOutcome("pending")
                 self.set_report(summary())
@@ -1235,18 +1240,30 @@ class VerifyCodexTests(unittest.TestCase):
         for security in (DISABLED, CLEAN):
             self.assertEqual(review.verdict(summary(dirty, security), C.head), "failure")
 
-    def test_security_flags_must_be_boolean(self):
-        flags = ("has_any_findings", "has_unresolved_findings")
-        for key, value in product(flags, (0, 1, "false", "true", None, OMITTED, False, True)):
-            with self.subTest(field=key, value=value):
-                security = dict(CLEAN)
-                if value is OMITTED:
-                    del security[key]
-                else:
-                    security[key] = value
-                ok = value is False
-                self.reset_history()
-                self.check_security_status(security, "success" if ok else "pending")
+    def cases(*, reset=False, **axes):
+        """Run each combination as a named subtest with the same fixtures."""
+        from functools import wraps
+
+        def decorate(test):
+            @wraps(test)
+            def run(self):
+                for values in product(*axes.values()):
+                    params = dict(zip(axes, values))
+                    group = self.history_case if reset else self.subTest
+                    with group(**params):
+                        test(self, **params)
+            return run
+        return decorate
+
+    @cases(reset=True, key=("has_any_findings", "has_unresolved_findings"),
+           value=(0, 1, "false", "true", None, OMITTED, False, True))
+    def test_security_flags_must_be_boolean(self, key, value):
+        security = dict(CLEAN)
+        if value is OMITTED:
+            del security[key]
+        else:
+            security[key] = value
+        self.check_security_status(security, "success" if value is False else "pending")
 
     def check_stale_run(self):
         self.assertScan(1, patch.dict(os.environ, GITHUB_SHA="e" * 40))
@@ -1289,15 +1306,16 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertScan(1, patch.object(review, "unique_head", return_value=False))
         self.assertEqual(self.writes[-1], review.shared_pending(C.head))
 
-    def test_recheck_remembers_round_trip(self):
-        for prior, count in (("success", 1), ("pending", 1), ("pending", 2), (None, 1)):
-            sequence = [C] * count + [ALTERNATE]
-            with self.history_case(prior, prior=prior, reads=len(sequence)):
-                self.early_review()
-                self.assertScan(1, mock_review("candidate", sequence))
-                expected = [C.status("success")] if len(sequence) == 3 else []
-                self.assertEqual(self.writes, expected + [C.status("pending", renew=True)])
-                self.check_replayed_summaries()
+    @cases(case=(("success", 1), ("pending", 1), ("pending", 2), (None, 1)))
+    def test_recheck_remembers_round_trip(self, case):
+        prior, count = case
+        sequence = [C] * count + [ALTERNATE]
+        self.reset_history(prior)
+        self.early_review()
+        self.assertScan(1, mock_review("candidate", sequence))
+        expected = [C.status("success")] if len(sequence) == 3 else []
+        self.assertEqual(self.writes, expected + [C.status("pending", renew=True)])
+        self.check_replayed_summaries()
 
     def test_recheck_switch_needs_review(self):
         self.seed()
@@ -1323,16 +1341,16 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertScan(0, self.routes({"/pulls/8": other, PULLS: [other]}), times=2)
         self.assertWithdrawnThenRenewed()
 
-    def test_draft_timeout_rechecks_list(self):
+    @cases(state=("success", "failure", None))
+    def test_draft_timeout_rechecks_list(self, state):
+        self.reset_history(state)
         draft = dict(self.other, draft=True)
-        for state in ("success", "failure", None):
-            with self.history_case(state, state=state):
-                routes = {"/pulls/8": repeat(TimeoutError), PULLS: repeat([draft])}
-                with scripted_reads(routes) as calls:
-                    review.main()
-                    review.main()
-                self.assertGreaterEqual(sum(call.args == (PULLS,) for call in calls.call_args_list), 4)
-                self.assertWithdrawn(expected=state == "success")
+        routes = {"/pulls/8": repeat(TimeoutError), PULLS: repeat([draft])}
+        with scripted_reads(routes) as calls:
+            review.main()
+            review.main()
+        self.assertGreaterEqual(sum(call.args == (PULLS,) for call in calls.call_args_list), 4)
+        self.assertWithdrawn(expected=state == "success")
 
     def test_draft_fallback_matches_binding(self):
         draft = dict(self.pr, draft=True)
@@ -1378,7 +1396,7 @@ class VerifyCodexTests(unittest.TestCase):
             with self.history_case("success", listed_draft=draft):
                 listed = dict(self.other, draft=draft)
                 current = dict(listed, draft=not draft)
-                self.assertScan(0 if draft else 1, self.routes({"/pulls/8": current, PULLS: [listed]}))
+                self.assertScan(int(not draft), self.routes({"/pulls/8": current, PULLS: [listed]}))
                 self.assertWithdrawn()
 
     def test_moved_draft_keeps_shared_head_visible(self):
@@ -1408,12 +1426,11 @@ class VerifyCodexTests(unittest.TestCase):
 
         return mock_calls(post)
 
-    def test_concurrent_failure_wins(self):
-        for writer, lost in product((OWNER, WRITER), (False, True)):
-            with self.history_case(writer=writer["login"], lost=lost):
-                self.assertScan(1, self.race_success(saved("failure", writer, id=44), lost=lost))
-                self.assertStates("success", "failure")
-                self.assertOutcomeIn("local", "blocked")
+    @cases(reset=True, writer=(OWNER, WRITER), lost=(False, True))
+    def test_concurrent_failure_wins(self, writer, lost):
+        self.assertScan(1, self.race_success(saved("failure", writer, id=44), lost=lost))
+        self.assertStates("success", "failure")
+        self.assertOutcomeIn("local", "blocked")
 
     def test_concurrent_renewal_cannot_be_hidden_by_success(self):
         self.completed()
@@ -1423,22 +1440,21 @@ class VerifyCodexTests(unittest.TestCase):
 
     def test_unconfirmed_source_keeps_first_binding(self):
         moved = self.pr_at(MOVED.head, mergeable=None, merge_commit_sha=MOVED.merge)
-        self.assertScan(1, scripted_reads({DETAIL: chain([DEFAULT], repeat(moved))}))
+        self.assertScan(1, self.detail_reads(DEFAULT, then=moved))
         self.assertWithdrawn()
         self.switch_candidate()
         self.assertPendingRenewal(review.candidate(7))
 
-    def test_withdrawal_recovers_candidate(self):
-        for merge in (None, C.merge):
-            with self.history_case(merge=merge):
-                unknown = dict(self.pr, mergeable=None, merge_commit_sha=merge)
-                self.assertScan(1, read_once(DETAIL, 1, unknown))
-                self.assertOnlyRenewal()
-                self.check_replayed_summaries()
+    @cases(reset=True, merge=(None, C.merge))
+    def test_withdrawal_recovers_candidate(self, merge):
+        unknown = dict(self.pr, mergeable=None, merge_commit_sha=merge)
+        self.assertScan(1, read_once(DETAIL, 1, unknown))
+        self.assertOnlyRenewal()
+        self.check_replayed_summaries()
 
     def test_error_then_move_needs_review(self):
         def timeout(c):
-            self.pr["head"]["sha"] = "e" * 40
+            self.pr["head"]["sha"] = MOVED.head
             raise TimeoutError
 
         self.assertScan(1, mock_review("receipt", timeout))
@@ -1461,19 +1477,17 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertOutcome("pending")
         self.check_stale_failure()
 
-    def test_force_then_fast_forward_needs_review(self):
-        targets = (None, dict(oid="e" * 40))
-        for target, prior, finding in product(targets, ("success", "pending", None), (False, True)):
-            with self.subTest(target=target, prior=prior, finding=finding):
-                self.seed(prior, renew=prior == "pending", created_at=EARLY)
-                # Rewind at 14:00, old review completes at 14:05, fast-forward back at 14:10.
-                self.force_push(target)
-                self.timeline_event("2026-12-18T14:01:00Z")
-                self.completed(findings=finding, when="2026-12-18T14:05:00Z")
-                self.assertPendingRenewal()
-                self.assertUnchangedSince("2026-12-18T14:11:00Z")
-                self.assertFreshSuccess()
-                self.assertOutcome("unchanged")
+    @cases(target=(None, dict(oid=MOVED.head)), prior=("success", "pending", None), finding=(False, True))
+    def test_force_then_fast_forward_needs_review(self, target, prior, finding):
+        self.seed(prior, renew=prior == "pending", created_at=EARLY)
+        # Rewind at 14:00, old review completes at 14:05, fast-forward back at 14:10.
+        self.force_push(target)
+        self.timeline_event("2026-12-18T14:01:00Z")
+        self.completed(findings=finding, when="2026-12-18T14:05:00Z")
+        self.assertPendingRenewal()
+        self.assertUnchangedSince("2026-12-18T14:11:00Z")
+        self.assertFreshSuccess()
+        self.assertOutcome("unchanged")
 
     def test_return_marker_precedes_first_available_summary(self):
         self.force_push(dict(oid=C.base))
@@ -1500,14 +1514,13 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertIgnoredSummary()
         self.assertFreshSuccess(when="2026-12-18T16:00:01Z")
 
-    def test_graphql_unknown_preserves_renewal(self):
-        for renewed in (False, True):
-            with self.subTest(renewed=renewed):
-                self.reset_history("pending" if renewed else "success", renew=renewed, created_at=CUTOFF)
-                self.completed()
-                self.assertScan(0, patch.dict(self.timeline, potentialMergeCommit=None), times=2)
-                self.assertEqual(self.writes, [] if renewed else [C.status("pending")])
-                self.assertOutcome("success")
+    @cases(renewed=(False, True))
+    def test_graphql_unknown_preserves_renewal(self, renewed):
+        self.reset_history("pending" if renewed else "success", renew=renewed, created_at=CUTOFF)
+        self.completed()
+        self.assertScan(0, patch.dict(self.timeline, potentialMergeCommit=None), times=2)
+        self.assertEqual(self.writes, [] if renewed else [C.status("pending")])
+        self.assertOutcome("success")
 
     def test_api_conflict_keeps_renewal(self):
         self.seed()
@@ -1515,12 +1528,13 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertWithdrawnThenRenewed()
 
     def test_require_complete_pr_timeline(self):
-        for change in (dict(headRefOid="f" * 40), dict(baseRefOid="f" * 40), dict(timelineItems=None),
-                       dict(isDraft=True), dict(state="CLOSED"), dict(potentialMergeCommit=None),
-                       dict(potentialMergeCommit=dict(oid="f" * 40)),
-                       dict(timelineItems=dict(nodes=None)), dict(timelineItems=dict(nodes=[None])),
-                       dict(lastForce=dict(nodes=None)), dict(lastForce=dict(nodes=[None])),
-                       dict(timelineItems=dict(nodes=[dict(createdAt="bad")]))):
+        changes = [dict(headRefOid="f" * 40), dict(baseRefOid="f" * 40), dict(timelineItems=None),
+                   dict(isDraft=True), dict(state="CLOSED"), dict(potentialMergeCommit=None),
+                   dict(potentialMergeCommit=dict(oid="f" * 40))]
+        for field in ("timelineItems", "lastForce"):
+            changes.extend({field: dict(nodes=nodes)} for nodes in (None, [None]))
+        changes.append(dict(timelineItems=dict(nodes=[dict(createdAt="bad")])))
+        for change in changes:
             with self.subTest(change=change), patch.dict(self.timeline, change):
                 self.seed()
                 review.main()
@@ -1554,14 +1568,13 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertOnlyRenewal()
         self.assertUnchangedSince(LATE)
 
-    def test_list_glitch_keeps_review_time(self):
-        for conflict_at in (1, 2, 3):
-            with self.history_case(conflict_at=conflict_at):
-                self.completed_after_renewal()
-                self.assertScan(1, read_once(PULLS, conflict_at, [self.alternate]))
-                self.assertPending()
-                self.assertNotIn(C.status("pending", renew=True), self.writes)
-                self.assertOutcome("success")
+    @cases(reset=True, conflict_at=(1, 2, 3))
+    def test_list_glitch_keeps_review_time(self, conflict_at):
+        self.completed_after_renewal()
+        self.assertScan(1, read_once(PULLS, conflict_at, [self.alternate]))
+        self.assertPending()
+        self.assertNotIn(C.status("pending", renew=True), self.writes)
+        self.assertOutcome("success")
 
     def test_unstable_list_preserves_review_time(self):
         self.statuses.append(renewal())
@@ -1570,13 +1583,12 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertLessEqual(len(self.writes), 1)
         self.assertNotIn(C.status("pending", renew=True), self.writes)
 
-    def test_list_timeout_uses_issues_to_revoke(self):
+    @cases(prior=("success", "failure", None))
+    def test_list_timeout_uses_issues_to_revoke(self, prior):
+        self.reset_history(prior)
         issues = [dict(number=3), dict(number=7, pull_request=dict(url="unused"))]
-        for prior in ("success", "failure", None):
-            with self.history_case(prior, prior=prior):
-                with scripted_reads({PULLS: repeat(TimeoutError), OPEN_ISSUES: repeat(issues)}):
-                    self.assertScan(1, times=2)
-                self.assertWithdrawn(expected=prior != "failure")
+        self.assertScan(1, scripted_reads({PULLS: repeat(TimeoutError), OPEN_ISSUES: repeat(issues)}), times=2)
+        self.assertWithdrawn(expected=prior != "failure")
 
     def test_ownership_check_detects_deletion(self):
         self.seed()
@@ -1588,17 +1600,16 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertScan(1, mock_review("unique_head", delete))
         self.assertOnlyStatus("pending")
 
-    def test_unavailable_merge_before_source_move(self):
+    @cases(reset=True, issues=(False, True), missing=(True, False))
+    def test_unavailable_merge_before_source_move(self, issues, missing):
         moved = self.pr_at(MOVED.head)
-        for issues, missing in product((False, True), (True, False)):
-            with self.history_case(issues=issues, missing=missing):
-                first = dict(self.pr, **MISSING_MERGE) if missing else self.pr.copy()
-                routes = {PULLS: repeat(TimeoutError if issues else [first]),
-                          OPEN_ISSUES: repeat([dict(number=7, pull_request=True)]),
-                          DETAIL: chain([first], repeat(moved))}
-                self.assertScan(1, scripted_reads(routes))
-                self.assertWithdrawn()
-                self.assertPendingRenewal(self.switch_candidate())
+        first = dict(self.pr, **(MISSING_MERGE if missing else {}))
+        routes = {PULLS: repeat(TimeoutError if issues else [first]),
+                  OPEN_ISSUES: repeat([dict(number=7, pull_request=True)]),
+                  DETAIL: chain([first], repeat(moved))}
+        self.assertScan(1, scripted_reads(routes))
+        self.assertWithdrawn()
+        self.assertPendingRenewal(self.switch_candidate())
 
     def check_move(self, path, prior, binding, state, expected, *, missing=False, unavailable=False):
         new = MOVED
@@ -1629,46 +1640,40 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertEqual(posts[new.head], expected)
         self.assertEqual(result, int(path in ("ready", "issues", "withdraw") or prior == "timeout"))
 
-    def test_move_retires_both_sources(self):
-        paths = ("ready", "draft", "shared", "issues", "withdraw")
-        for path, state, binding in product(paths, ("success", "failure"), (OTHER_MOVED, MOVED)):
-            with self.subTest(path=path, pr=binding.number, state=state):
-                pending = review.shared_pending(MOVED.head) if binding == OTHER_MOVED else MOVED.status("pending")
-                self.check_move(path, "success", binding, state, [pending] if state == "success" else [])
+    @cases(path=("ready", "draft", "shared", "issues", "withdraw"),
+           state=("success", "failure"), binding=(OTHER_MOVED, MOVED))
+    def test_move_retires_both_sources(self, path, state, binding):
+        pending = review.shared_pending(MOVED.head) if binding == OTHER_MOVED else MOVED.status("pending")
+        self.check_move(path, "success", binding, state, [pending] if state == "success" else [])
 
     def test_listing_cannot_confirm_new_head(self):
         self.check_move("withdraw", "success", OTHER_MOVED, "success", [], unavailable=True)
 
-    def test_moved_draft_checks_new_head_without_old_success(self):
-        other = OTHER_MOVED
-        for path, prior in product(("draft", "shared", "issues"), (None, "failure", "timeout")):
-            with self.subTest(path=path, prior=prior):
-                self.check_move(path, prior, other, "success", [review.shared_pending(other.head)])
+    @cases(path=("draft", "shared", "issues"), prior=(None, "failure", "timeout"))
+    def test_moved_draft_checks_new_head_without_old_success(self, path, prior):
+        self.check_move(path, prior, OTHER_MOVED, "success", [review.shared_pending(MOVED.head)])
 
-    def test_moved_head_missing_candidate_preserves_renewal(self):
-        new = MOVED
-        for path in ("ready", "draft", "issues", "withdraw"):
-            with self.subTest(path=path):
-                self.check_move(path, "success", new, "pending", [], missing=True)
-                self.check_move(path, "success", new, "success", [new.status("pending")], missing=True)
+    @cases(path=("ready", "draft", "issues", "withdraw"))
+    def test_moved_head_missing_candidate_preserves_renewal(self, path):
+        self.check_move(path, "success", MOVED, "pending", [], missing=True)
+        self.check_move(path, "success", MOVED, "success", [MOVED.status("pending")], missing=True)
 
-    def test_follow_moves_past_status_errors(self):
-        middle, final = "e" * 40, "f" * 40
+    @cases(reset=True, prior=(None, "failure", "timeout"), state=("success", "failure"), draft=(False, True))
+    def test_follow_moves_past_status_errors(self, prior, state, draft):
+        middle, final = MOVED.head, "f" * 40
         other = review.Candidate(8, C.base, final, C.merge)
-        for prior, state, draft in product((None, "failure", "timeout"), ("success", "failure"), (False, True)):
-            with self.history_case(prior=prior, state=state, draft=draft):
-                records = {middle: [saved("failure", OWNER)] if prior == "failure" else [],
-                           final: [saved(state, candidate=other)]}
-                change = MISSING_MERGE if draft else {}
-                first, last = (self.pr_at(head, **change) for head in (middle, final))
-                routes = {DETAIL: chain(repeat(first, 1 if draft else 3), repeat(last))}
-                if prior == "timeout":
-                    routes[status_path(middle)] = repeat(TimeoutError)
-                listing = self.routes({PULLS: [dict(self.pr, draft=draft)]})
-                with listing, scripted_reads(routes), self.track_heads(records) as posts:
-                    self.assertScan(int(not draft or prior == "timeout"))
-                self.assertEqual(posts[final], [review.shared_pending(final)] if state == "success" else [])
-                self.assertEqual(posts[middle], [] if prior else [review.shared_pending(middle)])
+        records = {middle: [saved("failure", OWNER)] if prior == "failure" else [],
+                   final: [saved(state, candidate=other)]}
+        change = MISSING_MERGE if draft else {}
+        first, last = (self.pr_at(head, **change) for head in (middle, final))
+        routes = {DETAIL: chain(repeat(first, 1 if draft else 3), repeat(last))}
+        if prior == "timeout":
+            routes[status_path(middle)] = repeat(TimeoutError)
+        listing = self.routes({PULLS: [dict(self.pr, draft=draft)]})
+        with listing, scripted_reads(routes), self.track_heads(records) as posts:
+            self.assertScan(int(not draft or prior == "timeout"))
+        self.assertEqual(posts[final], [review.shared_pending(final)] if state == "success" else [])
+        self.assertEqual(posts[middle], [] if prior else [review.shared_pending(middle)])
 
     def test_unstable_source_stops_after_bounded_rechecks(self):
         calls = 0
@@ -1688,18 +1693,17 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertTrue(3 <= calls < 12)
         self.assertNoWrites()
 
-    def test_confirmation_tracks_replacement(self):
+    @cases(reset=True, turn=(2, 3), state=("success", "pending", "failure"))
+    def test_confirmation_tracks_replacement(self, turn, state):
         head = MOVED.head
         moved = self.pr_at(head, merge_commit_sha=MOVED.merge)
         changed = dict(moved, merge_commit_sha="1" * 40)
-        for turn, state in product((2, 3), ("success", "pending", "failure")):
-            with self.history_case(turn=turn, prior=state):
-                latest = [saved(state, renew=state == "pending", candidate=MOVED, created_at=NOON)]
-                details = chain(repeat(DEFAULT, turn - 1), [changed], repeat(moved))
-                with scripted_reads({DETAIL: details}), self.track_heads({head: latest}, post_id=88) as posts:
-                    self.assertScan(1)
-                self.assertEqual(self.writes[-1], review.shared_pending(C.head))
-                self.assertEqual(posts[head], [] if state == "failure" else [review.shared_pending(head)])
+        latest = [saved(state, renew=state == "pending", candidate=MOVED, created_at=NOON)]
+        details = self.detail_reads(*repeat(DEFAULT, turn - 1), changed, then=moved)
+        with details, self.track_heads({head: latest}, post_id=88) as posts:
+            self.assertScan(1)
+        self.assertEqual(self.writes[-1], review.shared_pending(C.head))
+        self.assertEqual(posts[head], [] if state == "failure" else [review.shared_pending(head)])
 
     @contextmanager
     def stale_listing(self, draft=False, *, missing=False, failed_by=None):
@@ -1729,8 +1733,7 @@ class VerifyCodexTests(unittest.TestCase):
             details *= 2
         elif path == "confirm":
             details.clear()
-        routes = {DETAIL: chain(details, repeat(original))}
-        with scripted_reads(routes), self.track_heads(records, post_id=44):
+        with self.detail_reads(*details, then=original), self.track_heads(records, post_id=44):
             if path == "confirm":
                 review.withdraw(original, review.listed_candidate(original), switched=True, rechecked=C)
             else:
@@ -1738,51 +1741,48 @@ class VerifyCodexTests(unittest.TestCase):
                 if records:
                     self.assertEqual(review.read(status_path(old.head))[0]["state"], "pending")
 
-    def test_remember_transient_head(self):
-        paths = ("history", "roundtrip", "initial", "withdraw", "confirm", "unknown")
-        for path, prior in product(paths, (None, "success", "pending", "failure", "other")):
-            with self.subTest(path=path, prior=prior):
-                if path == "roundtrip" and prior not in ("success", "pending"):
-                    continue
-                self.restore_candidate()
-                if prior == "other":
-                    self.reset_history("success", candidate=OTHER_PR)
-                else:
-                    self.reset_history(prior)
-                writer = OWNER if path == "confirm" else None
-                with self.stale_listing(failed_by=writer) as original, patch.dict(self.past):
-                    self.transient_head(path, original)
-                if prior in ("failure", "other"):
-                    self.assertNoWrites()
-                    continue
-                self.assertWithdrawn()
-                new = C if path == "roundtrip" else self.switch_candidate()
-                self.check_renewal_after_switch(new)
+    @cases(path=("history", "roundtrip", "initial", "withdraw", "confirm", "unknown"),
+           prior=(None, "success", "pending", "failure", "other"))
+    def test_remember_transient_head(self, path, prior):
+        if path == "roundtrip" and prior not in ("success", "pending"):
+            return
+        self.restore_candidate()
+        if prior == "other":
+            self.reset_history("success", candidate=OTHER_PR)
+        else:
+            self.reset_history(prior)
+        writer = OWNER if path == "confirm" else None
+        with self.stale_listing(failed_by=writer) as original, patch.dict(self.past):
+            self.transient_head(path, original)
+        if prior in ("failure", "other"):
+            self.assertNoWrites()
+            return
+        self.assertWithdrawn()
+        new = C if path == "roundtrip" else self.switch_candidate()
+        self.check_renewal_after_switch(new)
 
-    def test_return_keeps_candidate_switch(self):
-        for turn, prior in product(range(1, 5), ("success", "pending")):
-            with self.subTest(turn=turn, prior=prior):
-                self.reset_history(prior, renew=prior == "pending", created_at=NOON)
-                self.assertScan(1, self.stale_listing(), read_once(DETAIL, turn, self.alternate))
-                self.assertWithdrawn()
-                self.early_review()
-                self.assertPendingRenewal()
+    @cases(turn=range(1, 5), prior=("success", "pending"))
+    def test_return_keeps_candidate_switch(self, turn, prior):
+        self.reset_history(prior, renew=prior == "pending", created_at=NOON)
+        self.assertScan(1, self.stale_listing(), read_once(DETAIL, turn, self.alternate))
+        self.assertWithdrawn()
+        self.early_review()
+        self.assertPendingRenewal()
 
-    def test_replacement_rejects_stale_summary(self):
-        cases = [(False, True, {}), (True, True, {}), (True, False, {}),
-                 (True, False, dict(mergeable=None)), (True, False, MISSING_MERGE)]
-        for (draft, moved, change), findings in product(cases, (False, True)):
-            with self.subTest(draft=draft, moved=moved, change=change, findings=findings):
-                self.restore_candidate()
-                self.reset_history()
-                listing = self.routes({PULLS: [dict(self.pr, draft=True)]})
-                with patch.dict(self.pr, change), self.stale_listing(draft) if moved else listing:
-                    self.assertScan(int(not draft), times=2)
-                new = self.switch_candidate()
-                self.early_review(findings)
-                self.assertScan(0)
-                self.assertEqual(self.writes, [review.shared_pending(C.head), new.status("pending", renew=True)])
-                self.check_late_summary()
+    @cases(case=((False, True, {}), (True, True, {}), (True, False, {}),
+                 (True, False, dict(mergeable=None)), (True, False, MISSING_MERGE)), findings=(False, True))
+    def test_replacement_rejects_stale_summary(self, case, findings):
+        draft, moved, change = case
+        self.restore_candidate()
+        self.reset_history()
+        listing = self.routes({PULLS: [dict(self.pr, draft=True)]})
+        with patch.dict(self.pr, change), self.stale_listing(draft) if moved else listing:
+            self.assertScan(int(not draft), times=2)
+        new = self.switch_candidate()
+        self.early_review(findings)
+        self.assertScan(0)
+        self.assertEqual(self.writes, [review.shared_pending(C.head), new.status("pending", renew=True)])
+        self.check_late_summary()
 
     def test_replacement_survives_status_error(self):
         self.assertScan(1, self.stale_listing(missing=True))
