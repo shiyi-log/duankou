@@ -1,5 +1,6 @@
 """从组织 main 核验 Codex 官方审查摘要，不读取或运行 PR 代码。"""
 
+import hashlib
 import json
 import os
 import re
@@ -24,19 +25,12 @@ PRIOR = """query($number:Int!, $commits:String, $pushes:String){
     nodes{commit{... previous}}}
    pushes:timelineItems(first:20,after:$pushes,itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]){
     pageInfo{hasNextPage endCursor}
-    nodes{... on HeadRefForcePushedEvent{beforeCommit{... previous}}}}
+    nodes{... on HeadRefForcePushedEvent{id beforeCommit{... previous}}}}
   }
  }
 }
 fragment previous on Commit {
  oid status{contexts{context state}}
-}"""
-ANCESTORS = """query($oid:GitObjectID!, $after:String){
- repository(owner:"shiyi-work", name:"duankou"){
-  object(oid:$oid){... on Commit{oid history(first:100,after:$after){
-   pageInfo{hasNextPage endCursor} nodes{oid status{contexts{context state}}}
-  }}}
- }
 }"""
 PR_FIELDS = """
   repository(owner:"shiyi-work", name:"duankou") {
@@ -707,101 +701,141 @@ def no_success(commit):
     return len(states) == 1 and states[0] in ("PENDING", "FAILURE", "ERROR", "EXPECTED")
 
 
-def ancestors(tip):
-    # 两次扫描之间可能先快进再强推。沿 GitHub 持久保留的强推前提交追溯祖先。
-    cursor = None
-    while True:
-        data = call("graphql", dict(query=ANCESTORS, variables=dict(oid=tip, after=cursor)))
-        obj = data["data"]["repository"]["object"]
-        require(not data.get("errors") and obj["oid"] == tip, "旧源提交不符")
-        page = obj["history"]
-        require(page["nodes"] and (cursor or page["nodes"][0]["oid"] == tip), "祖先记录不完整")
-        yield from page["nodes"]
-        info = page["pageInfo"]
-        if info["hasNextPage"] is False:
-            return
-        require(info["hasNextPage"] is True and info["endCursor"] and info["endCursor"] != cursor, "祖先分页异常")
-        cursor = info["endCursor"]
-
-
-def retire_previous(pr):
+def previous_heads(pr, events):
     n, base, source = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
-    require(re.fullmatch("[0-9a-f]{40}", source), "无效提交")
+    tips = set()
     cursors = {"commits": None, "pushes": None}
-    checked, tips = set(), set()
-    observed = unconfirmed = None
-    lookups = 0
-    incomplete = False
-    for _ in range(1000):
+    while cursors:
         data = call("graphql", {"query": PRIOR, "variables": dict(cursors, number=n)})
         require(not data.get("errors"), "无法查询旧提交")
         snapshot = data["data"]["repository"]["pullRequest"]
         check_source(snapshot, n, base, source, eligible(pr))
         for field, cursor in list(cursors.items()):
             page = snapshot[field]
-            require(type(page["nodes"]) is list and type(page["pageInfo"]["hasNextPage"]) is bool,
-                    "旧提交分页异常")
-            commits = []
             for node in page["nodes"]:
                 if field == "commits":
-                    commits.append(node["commit"])
-                else:
-                    tip = node["beforeCommit"]["oid"]
-                    if tip not in tips:
-                        tips.add(tip)
-                        commits.extend(ancestors(tip))
-            for commit in commits:
-                require(commit and re.fullmatch("[a-f0-9]{40}", commit["oid"]), "无法确定历史提交")
-                head = commit["oid"]
-                if head == source or head in checked:
+                    yield node["commit"]
                     continue
-                checked.add(head)
-                if no_success(commit):
+                commit = node["beforeCommit"]
+                yield commit
+                events.append(node["id"])
+                if not commit or commit["oid"] in tips:
                     continue
-                lookups += 1
-                require(lookups <= 100, "旧状态查询超出单次核验范围")
-                key = Candidate(n, base, head, "")
+                tip = commit["oid"]
+                tips.add(tip)
+                # 仅追溯尚未进入主线的祖先。即使后页不可读，也处理已经看到的源。
                 try:
-                    last = latest(key)
+                    require(re.fullmatch("[0-9a-f]{40}", tip), "旧提交无效")
+                    seen, total = set(), None
+                    for number in range(1, 1001):
+                        part = read(f"/compare/{base}...{tip}?per_page=100&page={number}")
+                        require(part["base_commit"]["sha"] == base, "祖先基线不符")
+                        count = part["total_commits"]
+                        require(type(count) is int and total in (None, count), "祖先数量已变")
+                        total = count
+                        if total == 0 and part["status"] in ("identical", "behind"):
+                            break
+                        require(part["commits"], "祖先记录缺失")
+                        for row in part["commits"]:
+                            require(row["sha"] not in seen, "祖先页重复")
+                            seen.add(row["sha"])
+                            yield dict(oid=row["sha"])
+                        if len(seen) == part["total_commits"] and tip in seen:
+                            break
+                    else:
+                        yield None
                 except Exception:
-                    incomplete = True
-                    continue
-                old = previous_candidate(head, base, last)
-                if old and old.number == n and last["state"] == "success":
-                    try:
-                        current, from_list = revocation_view(pr)
-                    except Exception:
-                        incomplete = True
-                        continue
-                    if current["head"]["sha"] != source:
-                        change = CandidateChanged("撤销期间源提交已变", confirmed_candidate(current))
-                        change.detail = detail_key(current)
-                        try:
-                            if current["head"]["sha"] != head:
-                                revoke(key, current, last, shared_pending(head))
-                        except Exception as error:
-                            raise change from error
-                        raise change
-                    try:
-                        revoke(key, current, last, shared_pending(head))
-                    except Exception:
-                        incomplete = True
-                    seen = None if from_list else confirmed_candidate(current)
-                    if seen:
-                        require(observed in (None, seen), "清理历史期间候选已变")
-                        observed = seen
-                    elif observed is None and eligible(current):
-                        unconfirmed = current
+                    yield None
             info = page["pageInfo"]
-            if info["hasNextPage"]:
-                require(info["endCursor"] and info["endCursor"] != cursor, "旧提交分页异常")
-                cursors[field] = info["endCursor"]
-            else:
+            if info["hasNextPage"] is False:
                 del cursors[field]
-        if not cursors:
-            require(not incomplete, "旧状态不完整")
-            return observed, unconfirmed
-    raise ValueError("旧提交过多")
+            else:
+                require(info["hasNextPage"] is True and info["endCursor"] and info["endCursor"] != cursor, "旧提交分页异常")
+                cursors[field] = info["endCursor"]
+
+
+def retire_previous(pr):
+    n, base, source = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
+    require(re.fullmatch("[0-9a-f]{40}", source), "无效提交")
+    observed = unconfirmed = None
+    incomplete = False
+    heads, events = {}, []
+    try:
+        for commit in previous_heads(pr, events):
+            if not commit or not re.fullmatch("[a-f0-9]{40}", commit["oid"]):
+                incomplete = True
+            elif commit["oid"] != source:
+                if commit.get("status") or commit["oid"] not in heads:
+                    heads[commit["oid"]] = commit
+    except UnclearBinding:
+        raise
+    except Exception:
+        incomplete = True
+    # 只缓存查不到同名状态的批次。发现成功线索时始终重新核对完整绑定。
+    key = Candidate(n, base, source, "")
+    known, unknown = [], []
+    for head, item in heads.items():
+        statuses = (item.get("status") or {}).get("contexts") or []
+        if not no_success(item):
+            urgent = any((s.get("context") or "").lower() == CONTEXT.lower() for s in statuses)
+            (known if urgent else unknown).append(head)
+    checkpoint = None
+    markers = list(history(key)) if len(unknown) > 64 else []
+    while len(unknown) > 64:
+        group = unknown[:64]
+        stamp = hashlib.sha256(json.dumps([n, base, source, events, group]).encode()).hexdigest()
+        mark = dict(shared_pending(source), description=f"PR #{n} verified history batch {stamp}")
+        if not any(actions(s) and all(s.get(k) == v for k, v in mark.items()) for s in markers):
+            checkpoint, unknown = mark, group
+            break
+        unknown = unknown[64:]
+    for head in known + unknown:
+        key = Candidate(n, base, head, "")
+        try:
+            last = latest(key)
+        except Exception:
+            incomplete = True
+            continue
+        old = previous_candidate(head, base, last)
+        if old and old.number == n and last["state"] == "success":
+            try:
+                current, from_list = revocation_view(pr)
+            except Exception:
+                incomplete = True
+                continue
+            if current["head"]["sha"] != source:
+                change = CandidateChanged("撤销期间源提交已变", confirmed_candidate(current))
+                change.detail = detail_key(current)
+                try:
+                    if current["head"]["sha"] != head:
+                        revoke(key, current, last, shared_pending(head))
+                except Exception as error:
+                    raise change from error
+                raise change
+            try:
+                revoke(key, current, last, shared_pending(head))
+            except Exception:
+                incomplete = True
+            seen = None if from_list else confirmed_candidate(current)
+            if seen:
+                require(observed in (None, seen), "清理历史期间候选已变")
+                observed = seen
+            elif observed is None and eligible(current):
+                unconfirmed = current
+    require(not incomplete, "旧状态不完整")
+    if checkpoint:
+        key = Candidate(n, base, source, "")
+        last = latest(key)
+        require(not last or (last["state"] in ("pending", "success") and (owner(last) or actions(last))), "保留旧阻断")
+        current = read(f"/pulls/{n}")
+        if current["head"]["sha"] != source:
+            change = CandidateChanged("核验期间换源", confirmed_candidate(current))
+            change.detail = detail_key(current)
+            raise change
+        require(eligible(current), "PR 已变")
+        revoke(key, current, last, checkpoint)
+        raise ValueError("等待下批历史核验")
+    return observed, unconfirmed
 
 
 def withdraw_after_list_error():
