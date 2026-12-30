@@ -232,7 +232,7 @@ def send_bundle(s3, bucket, prefix, archive, uncertain, interrupted):
     confirm_upload(s3, bucket, key, metadata, size, lost, interrupted)
     with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
         print(f"artifact-id={key}\nartifact-sha256={sha}", file=out)
-    print(f"Uploaded {key} (sha256 {sha})")
+    print("Upload verified")
 
 
 def select(objects, prefix, attempt, name, pattern, exact):
@@ -535,8 +535,7 @@ def download(s3, bucket, prefix, tmp):
                 stage_archive(archive, dest if flat else dest / label, (staging, dest / private),
                               source, staged, folders, cleanup)
         commit_download(dest, root, source, staged, cleanup, staging, private, quarantine, guard)
-    for key in objects.values():
-        print("Verified " + key)
+    print(f"Downloaded and verified: {len(objects)}")
 
 
 def reject_redirect(response, **kwargs):

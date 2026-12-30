@@ -1,5 +1,5 @@
 """Offline artifact tests."""
-from io import BytesIO
+from io import BytesIO, StringIO
 from itertools import product
 import errno
 import os
@@ -114,6 +114,14 @@ class Transfer(ArtifactTest):
     def assertReceipt(self, key):
         digest = sha(self.objects[key][0])
         self.assertEqual(self.outputs.read_text(), f"artifact-id={key}\nartifact-sha256={digest}\n")
+
+    def test_artifact_logs_omit_object_keys(self):
+        self.source_file()
+        with patch("sys.stdout", StringIO()) as log:
+            self.send()
+            self.receive()
+        self.assertReceipt(APP)
+        self.assertEqual(log.getvalue().splitlines(), ["Upload verified", "Downloaded and verified: 1"])
 
     def test_download_honors_supplied_digest(self):
         self.source_file()
