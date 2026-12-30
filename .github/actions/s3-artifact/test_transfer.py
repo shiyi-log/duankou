@@ -388,7 +388,8 @@ class Transfer(Workflow):
     def test_no_fallback_on_corruption(self):
         self.source_file(b"old")
         self.execute("upload")
-        self.objects[RETRY_APP] = (b"corrupt", self.objects[APP][1])
+        meta = dict(self.objects[APP][1]["Metadata"], attempt="2")
+        self.objects[RETRY_APP] = (b"corrupt", dict(Metadata=meta))
         self.assertNoDownload(ValueError, "checksum", attempt="3")
 
     def test_exact_retry_and_retention(self):
@@ -421,9 +422,13 @@ class Transfer(Workflow):
         self.source_file(b"fixture", "test")
         self.send()
         meta = self.objects[APP][1]["Metadata"]
-        for key in ("sha256", "revision"):
-            with patch.dict(meta, {key: "bad"}):
-                self.assertNoDownload(ValueError)
+        for key in ("sha256", "revision", "repository", "run", "attempt", "version", "upload"):
+            for missing in (True, False):
+                with self.subTest(key=key, missing=missing), patch.dict(meta, {key: "bad"}):
+                    if missing:
+                        del meta[key]
+                    with patch.object(self.store, "download_file", side_effect=AssertionError):
+                        self.assertNoDownload(ValueError, ARTIFACT_ID=APP, attempt="2")
 
     def test_reject_paths(self):
         for name in ("../x", "/x", "x/../y", "x\\y", "c:bad"):
@@ -437,7 +442,8 @@ class Transfer(Workflow):
                 archive.writestr(name, name)
         data = stream.getvalue()
         key = self.prefix + f"1/{label}.zip"
-        metadata = dict(sha256=sha(data), revision=self.env["GITHUB_SHA"])
+        metadata = dict(sha256=sha(data), revision=self.env["GITHUB_SHA"], version=transfer.project_version(),
+                        run="123", attempt="1", repository="1503368162", upload="c" * 32)
         self.objects[key] = (data, dict(Metadata=metadata))
         return key
 

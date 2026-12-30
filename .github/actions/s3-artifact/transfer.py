@@ -107,6 +107,11 @@ def project_version():
     return version
 
 
+def provenance(attempt):
+    return dict(repository=env["GITHUB_REPOSITORY_ID"], run=env["GITHUB_RUN_ID"],
+                attempt=attempt, version=project_version(), revision=env["GITHUB_SHA"])
+
+
 def verify_upload(response, expected, size):
     body = response["Body"]
     try:
@@ -173,9 +178,7 @@ def upload(s3, bucket, prefix, tmp, uncertain=TRANSPORT_ERRORS, interrupted=TRAN
     sha = digest(archive)
     size = archive.stat().st_size
     # A previous upload of identical bytes at the same key must not count.
-    metadata = dict(repository=env["GITHUB_REPOSITORY_ID"], run=env["GITHUB_RUN_ID"],
-                    attempt=env["GITHUB_RUN_ATTEMPT"], version=project_version(),
-                    revision=env["GITHUB_SHA"], sha256=sha, upload=secrets.token_hex(16))
+    metadata = dict(provenance(env["GITHUB_RUN_ATTEMPT"]), sha256=sha, upload=secrets.token_hex(16))
     lost = None
     try:
         s3.upload_file(str(archive), bucket, key, ExtraArgs={
@@ -301,8 +304,10 @@ def download(s3, bucket, prefix, tmp):
             info = s3.head_object(Bucket=bucket, Key=key).get("Metadata") or {}
             if not re.fullmatch(r"[a-f0-9]{64}", info.get("sha256", "")):
                 raise ValueError("Missing or invalid SHA-256 metadata")
-            if info.get("revision") != env["GITHUB_SHA"]:
-                raise ValueError("Artifact revision mismatch")
+            attempt = scope.original_attempt(key, prefix, env["GITHUB_RUN_ATTEMPT"])
+            expected = dict(provenance(attempt), sha256=info["sha256"], upload=info.get("upload"))
+            if info != expected or not re.fullmatch("[0-9a-f]{32}", info.get("upload") or ""):
+                raise ValueError("Artifact provenance mismatch")
             s3.download_file(bucket, key, str(archive))
             if digest(archive) != info.get("sha256"):
                 raise ValueError("Artifact checksum mismatch")
