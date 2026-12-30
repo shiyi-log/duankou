@@ -212,6 +212,13 @@ def local_bundle(env, bundle, store, interrupted):
     require(Path(env["RUNNER_TEMP"]).is_absolute(), "临时目录错误")
     with ExitStack() as stack:
         root = scope.directory_fd(stack, scope.local_path(env["RUNNER_TEMP"]))
+        # One permit from release_history.
+        check = env["ARTIFACT_OP"] == "release-check"
+        proof = name + (".ready" if check else ".checked")
+        require(read_file(root, proof) == bundle.key.encode(), "构建历史不符")
+        if check:
+            check_inventory(store, bundle, interrupted)
+            return scope.rename_exclusive(root, proof, root, name + ".checked")
         if env["ARTIFACT_OP"] == "release-prepare":
             data = pack(scope.local_path(env["ARTIFACT_PATH"]), bundle, env.get("BUILD_ASSETS_SHA256"))
             with scope.new_file(root, name) as output:
@@ -313,9 +320,6 @@ def publish_directory(directory, files):
 def run(store, env, uncertain, interrupted):
     bundle = identity(env)
     op = env["ARTIFACT_OP"]
-    if op == "release-check":
-        check_inventory(store, bundle, interrupted)
-        return
     if op == "release-recover":
         require(env.get("WRITE_STATE") == "success", "缺少原构建写入状态")
         expected = env["EXPECTED_SHA256"]
@@ -328,13 +332,13 @@ def run(store, env, uncertain, interrupted):
         files = read_back(store, bundle, env["EXPECTED_SHA256"], interrupted)
         return publish_directory(directory, files)
 
-    require(op in ("release-prepare", "release-stage", "release-upload") and env["ARTIFACT_DAYS"] == "30",
+    require(op == "release-check" or op in ("release-prepare", "release-stage", "release-upload")
+            and env["ARTIFACT_DAYS"] == "30",
             "操作或保留期不符")
     data = local_bundle(env, bundle, store, interrupted)
-    if op == "release-prepare":
+    if op in ("release-check", "release-prepare"):
         return
     expected = env["EXPECTED_SHA256"]
-    # Serialized by caller. Conflicts are final.
     settling = False
     try:
         store.put_object(Bucket=scope.BUCKET, Key=bundle.key, Body=data, IfNoneMatch="*",

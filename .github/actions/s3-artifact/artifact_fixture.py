@@ -71,16 +71,16 @@ class ArtifactTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.folder = Path(directory.name).resolve()
-        self.src = self.folder / "build"
+        self.root = Path(directory.name).resolve()
+        self.src = self.root / "build"
         self.src.mkdir()
-        self.dest = self.folder / "output"
-        self.outputs = self.folder / "outputs"
+        self.dest = self.root / "output"
+        self.out = self.root / "outputs"
         self.env = dict(
-            GITHUB_OUTPUT=str(self.outputs), GITHUB_SHA=SHA,
+            GITHUB_OUTPUT=str(self.out), GITHUB_SHA=SHA,
             GITHUB_REPOSITORY="shiyi-work/duankou", GITHUB_REPOSITORY_ID="1503368162",
             GITHUB_REF="refs/heads/main", GITHUB_EVENT_NAME="push", GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1",
-            RUNNER_TEMP=str(self.folder), ARTIFACT_BUCKET=BUCKET, ARTIFACT_REGION="ap-southeast-1", ARTIFACT_DAYS="7",
+            RUNNER_TEMP=str(self.root), ARTIFACT_BUCKET=BUCKET, ARTIFACT_REGION="ap-southeast-1", ARTIFACT_DAYS="7",
             ARTIFACT_PATH=str(self.src))
         self.install(transfer, env=self.env)
         self.sleep = Mock()
@@ -91,13 +91,13 @@ class ArtifactTest(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def watch(self, method, effect):
-        return patch.object(self.store, method, wraps=getattr(self.store, method), side_effect=effect)
+        return patch.object(self.s3, method, wraps=getattr(self.s3, method), side_effect=effect)
 
     def reader(self, effect=None):
         return self.watch("get_object", effect)
 
-    def alter_read(self, change):
-        get = self.store.get_object
+    def alter(self, change):
+        get = self.s3.get_object
 
         def changed(**kw):
             result = get(**kw)
@@ -106,30 +106,30 @@ class ArtifactTest(unittest.TestCase):
 
         return self.reader(changed)
 
-    def no_output(self):
-        self.absent(self.outputs)
+    def silent(self):
+        self.absent(self.out)
 
     def expect(self, error, reason=None):
         return self.assertRaisesRegex(error, reason) if reason else self.raises(error)
 
     def pages(self, pages):
-        return patch.object(self.store, "paginate", return_value=pages)
+        return patch.object(self.s3, "paginate", return_value=pages)
 
     @contextmanager
-    def before_request(self, error=ValueError, reason=None, *, store=None):
+    def offline(self, error=ValueError, reason=None, *, store=None):
         if store is None:
-            store = Mock(spec=type(self.store))
-        with patch.object(self, "store", store), self.expect(error, reason):
+            store = Mock(spec=type(self.s3))
+        with patch.object(self, "s3", store), self.expect(error, reason):
             yield store
         self.eq(store.mock_calls, [])
 
     def check_scope(self, *operations):
         changes = dict(ARTIFACT_BUCKET="legacy-bucket", ARTIFACT_REGION="us-east-1",
-                       GITHUB_REPOSITORY="shiyi-log/duankou", GITHUB_REPOSITORY_ID="1447253309",
-                       GITHUB_REF="refs/heads/other", GITHUB_EVENT_NAME="pull_request",
-                       GITHUB_RUN_ID="../456", GITHUB_RUN_ATTEMPT="0", GITHUB_SHA="a" * 39)
+                GITHUB_REPOSITORY="shiyi-log/duankou", GITHUB_REPOSITORY_ID="1447253309",
+                GITHUB_REF="refs/heads/other", GITHUB_EVENT_NAME="pull_request",
+                GITHUB_RUN_ID="../456", GITHUB_RUN_ATTEMPT="0", GITHUB_SHA="a" * 39)
         for op, (field, value) in product(operations, changes.items()):
             with self.case(op=op, field=field), patch.dict(self.env, {field: value, "ARTIFACT_OP": op}):
-                with self.before_request(store=Mock()) as store:
+                with self.offline(store=Mock()) as store:
                     transfer.run(store)
-        self.no_output()
+        self.silent()

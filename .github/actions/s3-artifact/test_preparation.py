@@ -22,37 +22,37 @@ class Preparation(ReleaseTest):
             self.calls(calls, 3)
 
     def stage(self):
-        self.run_op("stage", GITHUB_OUTPUT=str(self.archive.parent))
-        self.no_output()
+        self.op("stage", GITHUB_OUTPUT=str(self.archive.parent))
+        self.silent()
         self.env["WRITE_STATE"] = "success"
-        self.one_put(reads=0)
+        self.wrote(reads=0)
 
-    def test_read_retry_without_build_runner(self):
-        self.store.put_error = ClientError(503, "SlowDown")
+    def test_new_runner(self):
+        self.s3.put_error = ClientError(503, "SlowDown")
         self.stage()
         self.archive.unlink()
         del self.env["RUNNER_TEMP"]
         self.timeout("get_object", "recover")
-        self.no_output()
+        self.silent()
         for attempt in ("2", "3"):
-            self.run_op("recover", GITHUB_RUN_ATTEMPT=attempt)
-            self.consume_receipt(self.env["EXPECTED_SHA256"])
-        self.one_put(reads=2)
+            self.op("recover", GITHUB_RUN_ATTEMPT=attempt)
+            self.consume(self.env["EXPECTED_SHA256"])
+        self.wrote(reads=2)
 
-    def test_preflight_retry_does_not_consume_write(self):
+    def test_preflight_retry(self):
         self.timeout("paginate", "stage")
         self.conflict("stage")
-        self.false(self.store.puts or self.store.reads)
+        self.false(self.s3.puts or self.s3.reads)
         self.stage()
-        self.run_op("recover")
-        self.one_put()
+        self.op("recover")
+        self.wrote()
 
     def no_write(self):
-        self.false(self.store.listed or self.store.puts or self.outputs.exists())
+        self.false(self.s3.listed or self.s3.puts or self.out.exists())
 
-    def test_proof_required_before_storage(self):
+    def test_missing_proof(self):
         cases = dict(EXPECTED_SHA256=["", "1" * 63], ARTIFACT_ID=["", OTHER_RUN, OTHER_ATTEMPT],
-                     GITHUB_SHA=[OTHER_SHA], RELEASE_TAG=["v2.0.0"])
+                GITHUB_SHA=[OTHER_SHA], RELEASE_TAG=["v2.0.0"])
         write = dict(GITHUB_RUN_ATTEMPT=["2"], ARTIFACT_DAYS=["7"])
         read = dict(WRITE_STATE=["", "failure", "skipped", "accepted", "uncertain"])
         for op, extra in (("stage", write), ("upload", write), ("recover", read)):
@@ -61,40 +61,62 @@ class Preparation(ReleaseTest):
                     self.reject(op, error=(RuntimeError, ValueError), **{"WRITE_STATE": "success", field: value})
         self.no_write()
 
-    def test_prepared_zip_is_exclusive_and_immutable(self):
+    def test_pinned_zip(self):
         self.reject("prepare", error=FileExistsError, ARTIFACT_PATH=str(self.src))
         self.reject("stage", "摘要", EXPECTED_SHA256="0" * 64)
         self.archive.write_bytes(b"changed")
         self.reject("stage", "摘要")
         self.no_write()
 
-    def test_definite_failure_has_no_recovery_state(self):
+    def test_definite_failure(self):
         self.env["ARTIFACT_PATH"] = str(self.src)
         for code, name in [(403, "AccessDenied"), (409, "ConditionalRequestConflict"),
-                           (412, "PreconditionFailed"), (503, "Unknown")]:
+                (412, "PreconditionFailed"), (503, "Unknown")]:
             self.prepare()
             with self.watch("put_object", ClientError(code, name)):
                 self.reject("stage", error=ClientError)
-            self.no_output()
+            self.silent()
             self.reject("recover", "状态")
-        self.false(self.store.reads)
+        self.false(self.s3.reads)
 
-    def test_read_conflict_cannot_reissue_write(self):
+    def test_read_conflict(self):
         self.stage()
         self.conflict("recover")
         self.reject("recover", "元数据", EXPECTED_SHA256="0" * 64)
-        self.store.objects.clear()
+        self.s3.objects.clear()
         self.reject("recover", "缺失")
         self.reject("stage", error=FileExistsError)
-        self.no_output()
-        self.one_put()
+        self.silent()
+        self.wrote()
+
+    def test_late_put(self):
+        self.s3.put_error = TimeoutError()
+        self.stage()
+        data = self.objects.pop(KEY)
+        self.reject("recover", "缺失")
+        self.reject("check", error=FileNotFoundError)
+        self.reject("check", error=FileNotFoundError, GITHUB_RUN_ID="456")
+        self.reject("stage", error=FileExistsError)
+        self.silent()
+        self.objects[KEY] = data
+        self.op("recover", GITHUB_RUN_ATTEMPT="2")
+        self.consume(self.s3.digest)
+        self.wrote(1)
+
+    def test_history(self):
+        proof = self.permit("ready")
+        proof.write_text(OTHER_RUN)
+        self.reject("check", "历史")
+        proof.unlink()
+        self.reject("check", error=FileNotFoundError)
+        self.no_write()
 
     def test_read_errors(self):
         self.stage()
         for op, (method, api) in product(("recover", "download"), self.read_apis.items()):
             limit = 4 if op == "recover" and method == "paginate" else 3
             for failures, code, expected in ((1, 503, None), (limit, 503, ConnectionError), (1, 403, ClientError)):
-                dest = self.folder / f"{op}-{method}-{failures}-{code}"
+                dest = self.root / f"{op}-{method}-{failures}-{code}"
                 name = "SlowDown" if code == 503 else "AccessDenied"
                 errors = (ClientError(code, name, api) for _ in range(failures))
                 fault = self.watch(method, chain(errors, repeat(DEFAULT)))
@@ -102,11 +124,11 @@ class Preparation(ReleaseTest):
                     if expected:
                         self.reject(op, error=expected, ARTIFACT_PATH=str(dest))
                         self.calls(calls, failures)
-                        self.false(dest.exists() or self.outputs.exists())
+                        self.false(dest.exists() or self.out.exists())
                     else:
-                        self.run_op(op, ARTIFACT_PATH=str(dest))
+                        self.op(op, ARTIFACT_PATH=str(dest))
                         self.calls(calls, 2 if api == "GetObject" else 3)
                         self.eq(dest.exists(), op == "download")
-                        self.eq(self.outputs.exists(), op == "recover")
-                        self.outputs.unlink(missing_ok=True)
-                    self.one_put()
+                        self.eq(self.out.exists(), op == "recover")
+                        self.out.unlink(missing_ok=True)
+                    self.wrote()
