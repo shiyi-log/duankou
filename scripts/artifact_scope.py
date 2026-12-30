@@ -1,6 +1,10 @@
 """Shared S3 scope."""
 
+from contextlib import suppress
+import os
+from pathlib import Path
 import re
+import stat
 
 from scripts.sync_main import IDS, SOURCE
 
@@ -10,6 +14,35 @@ REGION = "ap-southeast-1"
 PREFIX = f"duankou/v1/{IDS[SOURCE]}/"
 NUMBER = r"[1-9][0-9]*"
 KEY = re.compile(re.escape(PREFIX) + rf"{NUMBER}/({NUMBER})/([^/]+)\.zip")
+
+
+def local_path(name):
+    path = Path(name).absolute()
+    if ".." in path.parts:
+        raise ValueError("Parent path")
+    for item in (*reversed(path.parents), path):
+        try:
+            if stat.S_ISLNK(item.lstat().st_mode):
+                raise ValueError("Symlink in artifact path")
+        except FileNotFoundError:
+            break
+    return path
+
+
+def directory_fd(stack, path, parent=None, *, create=False):
+    # O_NOFOLLOW protects the last component only.
+    for part in path.parts:
+        if create:
+            with suppress(FileExistsError):
+                os.mkdir(part, dir_fd=parent)
+        parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        stack.callback(os.close, parent)
+    return parent
+
+
+def new_file(parent, name):
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
+    return os.fdopen(fd, "wb")
 
 
 def check_name(name, error=ValueError):

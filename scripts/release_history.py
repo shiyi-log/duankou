@@ -1,4 +1,4 @@
-"""Confirm no earlier attempt started this version's formal build, even if no ZIP survived."""
+"""Reject duplicate builds even after artifact expiry."""
 
 import os
 import re
@@ -10,8 +10,7 @@ from scripts.sync_main import IDS, SOURCE, api
 BUILD_STEP = "从锁定的提交构建并核对正式附件"
 
 
-def records(path, field):
-    """Read a stable, complete list. A missing page is not proof of absence."""
+def scan(path, field):
     total = None
     seen = set()
     for page in range(1, 1001):
@@ -28,6 +27,13 @@ def records(path, field):
         if len(seen) == total:
             return
     raise RuntimeError("运行记录超出核验范围")
+
+
+def records(path, field):
+    rows = list(scan(path, field))
+    if len(rows) > 100:
+        require(rows == list(scan(path, field)), "分页核验期间运行或作业记录已变")
+    return rows
 
 
 def verify_skipped(run, attempt):
@@ -54,11 +60,9 @@ def check(env):
             and env["GITHUB_EVENT_NAME"] == "workflow_dispatch" and env["GITHUB_REF"] == "refs/heads/main"
             and re.fullmatch("v" + VERSION_PATTERN, tag) and re.fullmatch("[0-9a-f]{40}", revision)
             and env["GITHUB_SHA"] == revision and min(current, attempt, number) > 0, "正式构建来源不符")
-    # An older rerun sees no gap when a later build has disappeared from the tail.
-    # Only a fresh dispatch supplies a new sequence number. Publisher retries skip this guard.
+    # Only a fresh dispatch detects missing runs at the tail.
     require(attempt == 1, "禁止重跑构建作业。仅发布中断时单独重试原发布作业")
-    runs = list(records("/actions/workflows/release.yml/runs", "workflow_runs"))
-    # The workflow's run_number is monotonic across dispatches, unchanged by retries.
+    runs = records("/actions/workflows/release.yml/runs", "workflow_runs")
     require(len(runs) == number, "当前派发并非最新或运行记录不完整")
     require(all(type(r["run_number"]) is int and type(r["run_attempt"]) is int and r["run_attempt"] > 0
                 for r in runs) and sorted(r["run_number"] for r in runs) == list(range(1, len(runs) + 1)),
@@ -66,7 +70,6 @@ def check(env):
     found = False
     for run in runs:
         require(run["repository"]["id"] == IDS[SOURCE], "运行仓库不符")
-        # Missing dispatch metadata cannot establish that a prior build was out of scope.
         branch = run.get("head_branch")
         if run.get("event") == "push":
             require(run["status"] == "completed" and run["head_repository"]["id"] == IDS[SOURCE]
@@ -87,14 +90,11 @@ def check(env):
             continue
         if (title.startswith(f"publish {tag} @ ")
                 or not re.fullmatch(rf"(?:mirror|publish) v{VERSION_PATTERN} @ [a-f0-9]{{40}}", title)):
-            # An unrecognized historical title cannot establish a different tag.
+            # Unknown titles need job evidence too.
             require(run["status"] == "completed",
                     "同版本发布仍在进行或缺少尝试记录")
-            previous = run["run_attempt"]
-        else:
-            continue
-        for prior in range(1, previous + 1):
-            verify_skipped(run["id"], prior)
+            for prior in range(1, run["run_attempt"] + 1):
+                verify_skipped(run["id"], prior)
     require(found, "缺少当前发布运行")
 
 

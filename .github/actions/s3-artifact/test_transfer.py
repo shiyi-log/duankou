@@ -21,14 +21,6 @@ MERGE_BINS = dict(ARTIFACT_NAME="", ARTIFACT_PATTERN="bin-*", ARTIFACT_MERGE="tr
 NESTED = ("new/sub/first", "new/two/second")
 
 
-def zip_bytes(entries):
-    stream = BytesIO()
-    with ZipFile(stream, "w") as archive:
-        for name, data in entries:
-            archive.writestr(name, data)
-    return stream.getvalue()
-
-
 class Store(Inventory):
     upload_failure = None
     partial_key = None
@@ -153,7 +145,7 @@ class Transfer(Workflow):
         self.assertFalse(self.objects)
 
     def test_listing_must_finish_in_scope_before_download(self):
-        self.put_zip("app", "first")
+        self.put_zip("first")
         first = listing(RUN_PREFIX, APP, more="next")
         endings = [[], [dict(first)], [dict(listing(RUN_PREFIX), KeyCount=1)]]
         for other in (LEGACY, FOREIGN, OTHER_RUN, *(RUN_PREFIX + suffix for suffix in BAD_SUFFIXES)):
@@ -163,9 +155,7 @@ class Transfer(Workflow):
             if ending:
                 ending[0]["ContinuationToken"] = "next"
             with self.subTest(ending=ending), patch.object(self.store, "paginate", return_value=[first] + ending):
-                with self.assertRaises(RuntimeError):
-                    self.execute("download")
-                self.assertFalse(self.dest.exists())
+                self.assertNoDownload(RuntimeError)
 
     def upload_timeout(self, stage):
         self.source_file()
@@ -174,10 +164,14 @@ class Transfer(Workflow):
             self.execute("upload")
         self.assertFalse(self.outputs.exists())
 
-    def assertNoDownload(self, error, **options):
-        with self.assertRaises(error):
+    def assertNoDownload(self, error, message=None, *, empty=False, **options):
+        failure = self.assertRaisesRegex(error, message) if message else self.assertRaises(error)
+        with failure:
             self.execute("download", **options)
-        self.assertFalse(self.dest.exists())
+        if empty:
+            self.assertEqual(list(self.dest.iterdir()), [])
+        else:
+            self.assertFalse(self.dest.exists())
 
     def test_failed_upload_has_no_receipt(self):
         self.upload_timeout("before")
@@ -215,9 +209,7 @@ class Transfer(Workflow):
         self.source_file(b"old")
         self.execute("upload")
         self.objects[RETRY_APP] = (b"corrupt", self.objects[APP][1])
-        with self.assertRaisesRegex(ValueError, "checksum"):
-            self.execute("download", attempt="3")
-        self.assertFalse(self.dest.exists())
+        self.assertNoDownload(ValueError, "checksum", attempt="3")
 
     def test_exact_retry_and_retention(self):
         self.source_file(b"ok")
@@ -250,55 +242,67 @@ class Transfer(Workflow):
         self.send()
         meta = self.objects[APP][1]["Metadata"]
         for key in ("sha256", "revision"):
-            with patch.dict(meta, {key: "bad"}), self.assertRaises(ValueError):
-                self.receive()
-            self.assertFalse(self.dest.exists())
+            with patch.dict(meta, {key: "bad"}):
+                self.assertNoDownload(ValueError)
 
     def test_reject_paths(self):
         for name in ("../x", "/x", "x/../y", "x\\y", "c:bad"):
-            archive = BytesIO(zip_bytes([(name, "fixture")]))
-            with self.assertRaises(ValueError):
-                transfer.stage_archive(archive, self.dest, self.source, {})
+            self.put_zip(name)
+            self.assertNoDownload(ValueError, empty=True)
 
-    def put_zip(self, label, *names):
-        data = zip_bytes((name, name) for name in names)
+    def put_zip(self, *names, label="app"):
+        stream = BytesIO()
+        with ZipFile(stream, "w") as archive:
+            for name in names:
+                archive.writestr(name, name)
+        data = stream.getvalue()
         key = self.prefix + f"1/{label}.zip"
         metadata = dict(sha256=sha(data), revision=self.env["GITHUB_SHA"])
         self.objects[key] = (data, dict(Metadata=metadata))
         return key
 
-    def assertEmptyAfterFailure(self, error, message=None):
-        failure = self.assertRaisesRegex(error, message) if message else self.assertRaises(error)
-        with failure:
-            self.receive()
-        self.assertEqual(list(self.dest.iterdir()), [])
-
     def test_conflicting_archive_paths_leave_no_output(self):
         for names in (("a", "a/b"), ("a/b", "a")):
             with self.subTest(names=names):
                 self.fresh_destination("parent-first" if names[0] == "a" else "child-first")
-                self.put_zip("app", "first", *names)
-                self.assertEmptyAfterFailure((ValueError, FileExistsError))
-                self.put_zip("app", "first", "a")
+                self.put_zip("first", *names)
+                self.assertNoDownload((ValueError, FileExistsError), empty=True)
+                self.put_zip("first", "a")
                 self.retry_files("first", "a")
 
     def fail_second_link(self, replace_first=False):
-        self.put_zip("app", *NESTED)
+        self.put_zip(*NESTED)
         link = os.link
-        linked = []
+        first = self.dest / NESTED[0]
 
-        def interrupted(src, dst):
-            if not linked:
-                link(src, dst)
-                linked.append(Path(dst))
-                return
+        def interrupted(*args, **kwargs):
+            if not first.exists():
+                return link(*args, **kwargs)
             if replace_first:
-                self.source_file(b"other", "replacement").replace(linked[0])
+                self.source_file(b"other", "replacement").replace(first)
             raise OSError("link interrupted")
 
-        with patch.object(transfer.os, "link", interrupted), self.assertRaisesRegex(OSError, "link interrupted"):
+        with patch.object(os, "link", interrupted), self.assertRaisesRegex(OSError, "link interrupted"):
             self.receive()
-        return linked[0]
+        return first
+
+    def test_parent_swapped_at_link_cannot_redirect_output(self):
+        link = os.link
+
+        def swap(*args, **kwargs):
+            parent.rename(moved)
+            parent.symlink_to(self.source, target_is_directory=True)
+            link(*args, **kwargs)
+            self.assertFalse((self.source / "file").exists())
+
+        for name in ("file", "sub/file"):
+            self.fresh_destination("root" if name == "file" else "nested")
+            self.put_zip(name)
+            parent = (self.dest / name).parent
+            moved = parent.with_suffix(".moved")
+            with self.subTest(name=name), patch.object(os, "link", swap), self.assertRaises(ValueError):
+                self.receive()
+            self.assertEqual(list(moved.iterdir()), [])
 
     def test_failed_link_rolls_back_files_and_directories(self):
         self.dest.mkdir()
@@ -317,14 +321,14 @@ class Transfer(Workflow):
         self.assertEqual(list(first.parent.parent.iterdir()), [first.parent])
 
     def test_merge_second_failure_allows_clean_retry(self):
-        self.put_zip("bin-a", "first")
-        second = self.put_zip("bin-b", "second")
+        self.put_zip("first", label="bin-a")
+        second = self.put_zip("second", label="bin-b")
         self.env.update(MERGE_BINS)
         for error, message in ((TimeoutError, "interrupted"), (ValueError, "checksum")):
             with self.subTest(message=message):
                 self.fresh_destination(message)
                 with self.partial_download(second, error):
-                    self.assertEmptyAfterFailure(error, message)
+                    self.assertNoDownload(error, message, empty=True)
                 self.retry_files("first", "second")
 
     def test_extract_never_overwrites_files_or_hard_links(self):
@@ -358,7 +362,7 @@ class Transfer(Workflow):
             dst.write(src.read())
 
         with patch.object(transfer.shutil, "copyfileobj", interrupt):
-            self.assertEmptyAfterFailure(OSError, "interrupted")
+            self.assertNoDownload(OSError, "interrupted", empty=True)
         self.receive()
         self.assertEqual((self.dest / "a").read_bytes(), b"first")
         self.assertEqual((self.dest / "file").read_bytes(), b"complete")
@@ -402,8 +406,7 @@ class Transfer(Workflow):
                 with self.subTest(path=path), self.assertRaises(ValueError):
                     self.send(ARTIFACT_PATH=str(path))
             self.dest = link / "out"
-            with self.assertRaises(ValueError):
-                self.receive()
+            self.assertNoDownload(ValueError)
             (self.source / "link").symlink_to(link, target_is_directory=True)
             with self.assertRaises(ValueError):
                 self.send(ARTIFACT_PATH=str(self.source))
@@ -448,6 +451,4 @@ class Transfer(Workflow):
             key = self.prefix + f"1/{label}.zip"
             self.assertEqual(self.objects[key][1]["Tagging"], f"retention={days}")
         self.objects[key] = (b"corrupted", self.objects[key][1])
-        with self.assertRaisesRegex(ValueError, "checksum"):
-            self.receive()
-        self.assertFalse(self.dest.exists())
+        self.assertNoDownload(ValueError, "checksum")

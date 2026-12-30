@@ -7,6 +7,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import stat
 import sys
@@ -39,25 +40,12 @@ def member_parts(name):
     return parts
 
 
-def local_path(name):
-    path = Path(name).absolute()
-    if ".." in path.parts:
-        raise ValueError("Parent path")
-    for item in (*reversed(path.parents), path):
-        try:
-            if stat.S_ISLNK(item.lstat().st_mode):
-                raise ValueError("Symlink in artifact path")
-        except FileNotFoundError:
-            break
-    return path
-
-
 def files(paths):
     selected, roots = set(), []
     for line in paths.splitlines():
         if not line.strip():
             continue
-        path = local_path(line.strip())
+        path = scope.local_path(line.strip())
         if glob.has_magic(str(path.parent)):
             raise ValueError("Only filename globs are supported")
         wildcard = glob.has_magic(path.name)
@@ -155,63 +143,61 @@ def select(objects, prefix, attempt, name, pattern, exact):
     return {label: pair[1] for label, pair in sorted(chosen.items())}
 
 
-def stage_archive(archive, root, staging, staged):
-    if root.is_symlink():
-        raise ValueError("Refusing symlink extraction root")
-    root = root.resolve()
+def stage_archive(archive, root, staging, source, staged, cleanup):
     with zipfile.ZipFile(archive) as z:
         for entry in z.infolist():
             if entry.is_dir() or (entry.external_attr >> 16) & 0o170000 == 0o120000:
                 raise ValueError("Unexpected archive entry type")
             parts = member_parts(entry.filename)
-            target = root.joinpath(*parts)
-            if target.resolve() != target or target in staged or target.is_relative_to(staging):
+            target = scope.local_path(root.joinpath(*parts))
+            if target in staged or target.is_relative_to(staging):
                 raise ValueError("Linked or duplicate output path")
             if target.exists():
                 raise FileExistsError("Artifact output already exists")
-            pending = staging / str(len(staged))
-            with z.open(entry) as src, pending.open("xb") as dst:
+            pending = str(len(staged))
+            with z.open(entry) as src, scope.new_file(source, pending) as dst:
+                identity = os.fstat(dst.fileno())
+                cleanup.callback(undo_output, source, pending, identity)
                 shutil.copyfileobj(src, dst)
-            staged[target] = pending
+            staged[target] = pending, identity
 
 
-def undo_output(path, identity, directory=False):
+def undo_output(parent, name, identity, directory=False):
     # Preserve replacements during rollback.
     try:
-        if path.resolve() == path and os.path.samestat(path.lstat(), identity):
-            if directory:
-                try:
-                    path.rmdir()
-                except OSError as error:
-                    if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
-                        raise
-            else:
-                path.unlink()
-    except FileNotFoundError:
-        pass
+        if os.path.samestat(os.stat(name, dir_fd=parent, follow_symlinks=False), identity):
+            (os.rmdir if directory else os.unlink)(name, dir_fd=parent)
+    except OSError as error:
+        if error.errno != errno.ENOENT and not (directory and error.errno in (errno.ENOTEMPTY, errno.EEXIST)):
+            raise
 
 
-def commit_download(dest, staged):
+def commit_download(dest, root, source, staged):
     # Preflight every ZIP before writing.
     if any(parent in staged for target in staged for parent in target.parents):
         raise ValueError("File and directory output conflict")
-    with ExitStack() as rollback:
-        for target, pending in staged.items():
+    with ExitStack() as handles, ExitStack() as rollback:
+        folders = {dest: root}
+        for target, (pending, identity) in staged.items():
             parent = dest
             for part in target.parent.relative_to(dest).parts:
+                fd = folders[parent]
                 parent /= part
+                if parent in folders:
+                    continue
                 try:
-                    parent.mkdir()
+                    os.mkdir(part, dir_fd=fd)
                 except FileExistsError:
-                    if parent.is_symlink() or not parent.is_dir():
-                        raise
+                    pass
                 else:
-                    rollback.callback(undo_output, parent, parent.lstat(), directory=True)
-            if target.resolve() != target:
+                    info = os.stat(part, dir_fd=fd, follow_symlinks=False)
+                    rollback.callback(undo_output, fd, part, info, directory=True)
+                folders[parent] = scope.directory_fd(handles, Path(part), fd)
+            fd = folders[parent]
+            os.link(pending, target.name, src_dir_fd=source, dst_dir_fd=fd, follow_symlinks=False)
+            rollback.callback(undo_output, fd, target.name, identity)
+            if not os.path.samestat(scope.local_path(target).lstat(), identity):
                 raise ValueError("Redirected output path")
-            identity = pending.stat()
-            os.link(pending, target)
-            rollback.callback(undo_output, target, identity)
         rollback.pop_all()
 
 
@@ -223,10 +209,9 @@ def download(s3, bucket, prefix, tmp):
         raise ValueError("An artifact name, key or explicit pattern is required")
     if exact:
         scope.original_attempt(exact, prefix, env["GITHUB_RUN_ATTEMPT"])
-    dest = local_path(env["ARTIFACT_PATH"])
+    dest = scope.local_path(env["ARTIFACT_PATH"])
     objects = select(scope.keys(s3, bucket, prefix), prefix, int(env["GITHUB_RUN_ATTEMPT"]), name, pattern, exact)
     flat = bool(name or exact or env["ARTIFACT_MERGE"].lower() == "true")
-    dest = dest.resolve()
     staged = {}
     with ExitStack() as cleanup:
         staging = None
@@ -241,10 +226,13 @@ def download(s3, bucket, prefix, tmp):
             if digest(archive) != info.get("sha256"):
                 raise ValueError("Artifact checksum mismatch")
             if staging is None:
-                dest.mkdir(parents=True, exist_ok=True)
-                staging = Path(cleanup.enter_context(tempfile.TemporaryDirectory(dir=dest)))
-            stage_archive(archive, dest if flat else dest / label, staging, staged)
-        commit_download(dest, staged)
+                root = scope.directory_fd(cleanup, dest, create=True)
+                staging = dest / secrets.token_hex(16)
+                os.mkdir(staging.name, 0o700, dir_fd=root)
+                source = scope.directory_fd(cleanup, Path(staging.name), root)
+                cleanup.callback(undo_output, root, staging.name, os.fstat(source), directory=True)
+            stage_archive(archive, dest if flat else dest / label, staging, source, staged, cleanup)
+        commit_download(dest, root, source, staged)
     for key in objects.values():
         print("Verified " + key)
 

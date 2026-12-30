@@ -15,6 +15,10 @@ from artifact_fixture import BAD_SUFFIXES, BUCKET, PREFIX, SHA, Inventory, Workf
 TAG = "v1.3.1"
 NAME = "duankou-" + TAG + "-" + SHA
 KEY = PREFIX + "123/1/" + NAME + ".zip"
+OTHER_RUN = KEY.replace("/123/", "/456/")
+OTHER_ATTEMPT = KEY.replace("/1/", "/2/")
+OTHER_SHA = "b" * 40
+OUTSIDE = (KEY.removeprefix("duankou/"), KEY.replace("duankou/", "other/"))
 
 
 def sha(data):
@@ -91,6 +95,24 @@ class Recovery(Workflow):
         self.env.update(ARTIFACT_ID=output["artifact-id"], EXPECTED_SHA256=output["artifact-sha256"],
                         ARTIFACT_PATH=str(self.dest))
 
+    def rejected(self, op, reason=None, **values):
+        failure = self.assertRaisesRegex(RuntimeError, reason) if reason else self.assertRaises(RuntimeError)
+        with failure:
+            self.execute(op, **values)
+
+    def assertOnePut(self):
+        self.assertEqual(len(self.store.puts), 1)
+
+    def alter_read(self, change):
+        get = self.store.get_object
+
+        def changed(**kw):
+            result = get(**kw)
+            change(result)
+            return result
+
+        return patch.object(self.store, "get_object", changed)
+
     def test_lost_receipt_same_run_publish(self):
         self.store.objects.update({PREFIX + "121/1/other.zip": None, PREFIX + "122/1/other.zip": None})
         self.execute("check")
@@ -100,9 +122,8 @@ class Recovery(Workflow):
         self.execute("download", GITHUB_RUN_ATTEMPT="2")
         self.assertEqual({p.name: p.read_bytes() for p in self.dest.iterdir()}, assets())
         self.assertEqual(self.store.reads, [KEY, KEY])
-        self.assertEqual(len(self.store.puts), 1)
-        with self.assertRaisesRegex(RuntimeError, "冲突"):
-            self.execute("check", GITHUB_RUN_ATTEMPT="2")
+        self.assertOnePut()
+        self.rejected("check", "冲突", GITHUB_RUN_ATTEMPT="2")
 
     def test_no_receipt_on_definite_failure(self):
         for error in (TimeoutError(), ConnectionError(), FileExistsError(), PermissionError(),
@@ -121,8 +142,7 @@ class Recovery(Workflow):
             raise ConnectionResetError()
 
         with patch.object(self.store, "put_object", side_effect=replace_and_disconnect) as put:
-            with self.assertRaisesRegex(RuntimeError, "元数据"):
-                self.execute("upload")
+            self.rejected("upload", "元数据")
             put.assert_called_once()
         self.assertFalse(self.outputs.exists())
 
@@ -138,7 +158,7 @@ class Recovery(Workflow):
         with patch.object(self.store, "paginate", side_effect=delayed) as calls:
             self.upload()
         self.assertEqual([c.args[0] for c in self.sleep.call_args_list], [1, 2])
-        self.assertEqual(len(self.store.puts), 1)
+        self.assertOnePut()
         self.assertEqual(self.store.reads, [KEY])
 
     def test_ambiguous_put_rejects_partial_listing(self):
@@ -155,24 +175,20 @@ class Recovery(Workflow):
                 raise TimeoutError
 
             with self.subTest(case=case), patch.object(self.store, "put_object", lost):
-                with self.assertRaises(RuntimeError):
-                    self.execute("upload")
+                self.rejected("upload")
                 self.assertEqual(self.sleep.call_count, 3 if case == "missing" else 0)
-                self.assertEqual(len(self.store.puts), 1)
+                self.assertOnePut()
                 self.assertFalse(self.store.reads or self.outputs.exists())
 
     def check_interrupted_stream(self, error, upload):
-        get = self.store.get_object
         streams = []
 
-        def interrupted(**kw):
-            response = get(**kw)
+        def interrupted(response):
             body = response["Body"]
             streams.append(body)
             if len(streams) <= failures:
                 body.read(2)
                 body.read = Mock(side_effect=error)
-            return response
 
         for failures in (3, 1):
             self.store.objects.clear()
@@ -180,7 +196,7 @@ class Recovery(Workflow):
             self.store.reads.clear()
             streams.clear()
             self.sleep.reset_mock()
-            with self.subTest(failures=failures), patch.object(self.store, "get_object", interrupted):
+            with self.subTest(failures=failures), self.alter_read(interrupted):
                 if failures == 3:
                     with self.assertRaises(error):
                         upload()
@@ -191,13 +207,12 @@ class Recovery(Workflow):
                 self.assertEqual(self.store.reads, [KEY] * min(3, failures + 1))
                 self.assertEqual(self.sleep.call_count, min(2, failures))
                 self.assertTrue(all(body.closed for body in streams))
-                self.assertEqual(len(self.store.puts), 1)
+                self.assertOnePut()
 
     def test_reopen_exact_stream_and_close_bodies(self):
         self.check_interrupted_stream(ConnectionResetError, self.upload)
 
     def test_sdk_incomplete_read_retries_only_get(self):
-        # Early EOF is distinct in botocore.
         class IncompleteReadError(Exception):
             pass
 
@@ -228,17 +243,10 @@ class Recovery(Workflow):
         check(503)
 
     def test_validation_failure_stops_retries(self):
-        get = self.store.get_object
-
-        def mismatch(**kw):
-            result = get(**kw)
-            result["Metadata"]["revision"] = "b" * 40
-            return result
-
-        with patch.object(self.store, "get_object", mismatch), self.assertRaisesRegex(RuntimeError, "元数据"):
-            self.execute("upload")
+        with self.alter_read(lambda r: r["Metadata"].update(revision=OTHER_SHA)):
+            self.rejected("upload", "元数据")
         self.assertEqual(self.store.reads, [KEY])
-        self.assertEqual(len(self.store.puts), 1)
+        self.assertOnePut()
         self.sleep.assert_not_called()
         self.assertFalse(self.outputs.exists())
 
@@ -247,15 +255,14 @@ class Recovery(Workflow):
         for failures in (1, 5):
             self.store = Store()
 
-            read_attempt = Mock(side_effect=[OSError("503 SlowDown")] * failures + [None])
+            attempt = Mock(side_effect=[OSError("503 SlowDown")] * failures + [None])
 
             def get(**kw):
-                # Simulate SDK retries.
-                for attempt in range(5):
+                for i in range(5):
                     try:
-                        read_attempt()
+                        attempt()
                     except OSError:
-                        if attempt == 4:
+                        if i == 4:
                             raise
                     else:
                         return self.store.get_object(**kw)
@@ -271,8 +278,8 @@ class Recovery(Workflow):
                 with self.assertRaisesRegex(OSError, "503"):
                     transfer.run(store)
                 self.assertFalse(self.outputs.exists())
-            self.assertEqual(read_attempt.call_count, min(5, failures + 1))
-            self.assertEqual(len(self.store.puts), 1)
+            self.assertEqual(attempt.call_count, min(5, failures + 1))
+            self.assertOnePut()
 
     def test_failed_readback_never_rebuilds(self):
         self.store.put_error = TimeoutError()
@@ -280,9 +287,8 @@ class Recovery(Workflow):
             self.execute("upload")
         self.assertFalse(self.outputs.exists())
         for op in ("check", "upload"):
-            with self.assertRaisesRegex(RuntimeError, "冲突"):
-                self.execute(op, GITHUB_RUN_ATTEMPT="2")
-        self.assertEqual(len(self.store.puts), 1)
+            self.rejected(op, "冲突", GITHUB_RUN_ATTEMPT="2")
+        self.assertOnePut()
 
     def test_check_scope_before_requests(self):
         self.env.update(ARTIFACT_ID=KEY, EXPECTED_SHA256="f" * 64)
@@ -290,14 +296,16 @@ class Recovery(Workflow):
 
     def test_check_outputs_before_listing(self):
         self.upload()
-        changes = dict(GITHUB_EVENT_NAME="push", RELEASE_TAG="v1.3.2", REVISION="b" * 40,
-                       GITHUB_SHA="b" * 40, ARTIFACT_NAME="other", EXPECTED_SHA256="f" * 63,
-                       ARTIFACT_ID=KEY.replace(SHA, "b" * 40))
-        bad_keys = ("", KEY.removeprefix("duankou/"), "other/" + KEY, KEY.replace("duankou/", "other/"),
-                    KEY.replace("/1/", "/2/"), KEY.replace("/123/", "/456/"), KEY.replace("/1503368162/", "/43/"))
+        changes = dict(GITHUB_EVENT_NAME="push", RELEASE_TAG="v1.3.2", REVISION=OTHER_SHA, GITHUB_SHA=OTHER_SHA,
+                       ARTIFACT_NAME="other", EXPECTED_SHA256="f" * 63, ARTIFACT_ID=KEY.replace(SHA, OTHER_SHA))
+        bad_keys = ("", OUTSIDE[0], "other/" + KEY, OUTSIDE[1], OTHER_ATTEMPT, OTHER_RUN,
+                    KEY.replace("/1503368162/", "/43/"))
         cases = [(k, v, RuntimeError) for k, v in changes.items()]
         cases.extend([("EXPECTED_SHA256", "", RuntimeError), ("GITHUB_RUN_ID", "456", ValueError)])
         cases.extend(("ARTIFACT_ID", key, ValueError) for key in bad_keys)
+        link = self.folder / "alias"
+        link.symlink_to(self.folder, target_is_directory=True)
+        cases.extend(("ARTIFACT_PATH", str(path), ValueError) for path in (link, link / self.dest.name))
         for k, value, error in cases:
             with self.subTest(field=k, value=value), patch.object(self, "store", Mock(spec=Store)) as store:
                 with self.assertRaises(error):
@@ -317,32 +325,23 @@ class Recovery(Workflow):
                 else:
                     changed[k] = "mismatch"
                 self.store.objects[KEY] = data, changed
-                with self.subTest(field=k, missing=missing), self.assertRaisesRegex(RuntimeError, "元数据"):
-                    self.execute("download")
+                with self.subTest(field=k, missing=missing):
+                    self.rejected("download", "元数据")
                 self.assertFalse(self.dest.exists())
 
     def test_reject_conflicts_before_writing(self):
-        for conflict in (KEY, KEY.replace("/1/", "/2/"), KEY.replace("/123/", "/456/"),
-                         KEY.replace(TAG, "v1.3.2"), KEY.replace(SHA, "b" * 40)):
+        for conflict in (KEY, OTHER_ATTEMPT, OTHER_RUN, KEY.replace(TAG, "v1.3.2"), KEY.replace(SHA, OTHER_SHA)):
             with self.subTest(key=conflict), patch.dict(self.store.objects, {conflict: None}):
                 for op in ("check", "upload"):
-                    with self.assertRaisesRegex(RuntimeError, "冲突"):
-                        self.execute(op)
+                    self.rejected(op, "冲突")
         self.assertFalse(self.store.puts)
         self.assertFalse(self.outputs.exists())
 
     def test_competing_object_appears_during_readback(self):
-        get = self.store.get_object
-
-        def race(**kwargs):
-            result = get(**kwargs)
-            self.store.objects[KEY.replace("/123/", "/456/")] = None
-            return result
-
-        with patch.object(self.store, "get_object", side_effect=race), self.assertRaisesRegex(RuntimeError, "冲突"):
-            self.execute("upload")
+        with self.alter_read(lambda _: self.store.objects.update({OTHER_RUN: None})):
+            self.rejected("upload", "冲突")
         self.assertFalse(self.outputs.exists())
-        self.assertEqual(len(self.store.puts), 1)
+        self.assertOnePut()
 
     def test_partial_listing_does_not_mean_absence(self):
         page, end = listing(more="same"), listing()
@@ -359,17 +358,15 @@ class Recovery(Workflow):
             for op in ("check", "upload"):
                 self.store = Store()
                 with self.subTest(op=op, pages=pages), patch.object(self.store, "paginate", return_value=pages):
-                    with self.assertRaises(RuntimeError):
-                        self.execute(op)
+                    self.rejected(op)
                     self.assertFalse(self.store.puts)
 
     def test_reject_later_prefix_change(self):
         self.upload()
-        for key in (KEY.removeprefix("duankou/"), KEY.replace("duankou/", "other/")):
+        for key in OUTSIDE:
             pages = [listing(PREFIX, KEY, more="next"), listing(PREFIX, key, ContinuationToken="next")]
             with self.subTest(key=key), patch.object(self.store, "paginate", return_value=pages):
-                with self.assertRaisesRegex(RuntimeError, "范围"):
-                    self.execute("download", GITHUB_RUN_ATTEMPT="2")
+                self.rejected("download", "范围", GITHUB_RUN_ATTEMPT="2")
         self.assertEqual(self.store.reads, [KEY])
         self.assertFalse(self.dest.exists())
 
@@ -377,11 +374,9 @@ class Recovery(Workflow):
         self.upload()
         data, meta = self.store.objects[KEY]
         self.store.objects[KEY] = data + b"changed", meta
-        with self.assertRaisesRegex(RuntimeError, "摘要"):
-            self.execute("download")
+        self.rejected("download", "摘要")
         self.store.objects[KEY] = data, meta
-        with self.assertRaisesRegex(RuntimeError, "元数据"):
-            self.execute("download", EXPECTED_SHA256="0" * 64)
+        self.rejected("download", "元数据", EXPECTED_SHA256="0" * 64)
         self.assertFalse(self.dest.exists())
         self.dest.mkdir()
         path = self.dest / "manifest.json"
@@ -389,7 +384,7 @@ class Recovery(Workflow):
         with self.assertRaises(FileExistsError):
             self.execute("download")
         self.assertEqual(path.read_bytes(), b"keep")
-        self.assertEqual(len(self.store.puts), 1)
+        self.assertOnePut()
 
     def test_verify_inner_files_too(self):
         self.upload()
@@ -403,16 +398,15 @@ class Recovery(Workflow):
                     archive.writestr(label, data)
             raw = bundle.getvalue()
             self.store.objects[KEY] = raw, dict(meta, sha256=sha(raw))
-            with self.subTest(name=name), self.assertRaises(RuntimeError):
-                self.execute("download", EXPECTED_SHA256=sha(raw))
+            with self.subTest(name=name):
+                self.rejected("download", EXPECTED_SHA256=sha(raw))
             self.assertFalse(self.dest.exists())
 
     def test_reject_duplicate_manifest(self):
         path = self.source / "manifest.json"
         original = path.read_text()
         path.write_text('{"revision":"' + "b" * 40 + '",' + original[1:])
-        with self.assertRaisesRegex(RuntimeError, "重复字段"):
-            self.execute("upload")
+        self.rejected("upload", "重复字段")
         self.assertFalse(self.store.puts)
 
     def test_precondition_race_never_replaces_an_object(self):
@@ -425,29 +419,24 @@ class Recovery(Workflow):
         with patch.object(self.store, "put_object", side_effect=competing_write), self.assertRaises(FileExistsError):
             self.execute("upload")
         self.assertEqual(self.store.objects[KEY], (b"keep", {}))
-        self.assertEqual(len(self.store.puts), 1)
+        self.assertOnePut()
         self.assertFalse(self.outputs.exists())
         self.assertFalse(self.store.reads)
 
     def test_read_failures_deny_publish(self):
         self.upload()
-        get = self.store.get_object
 
-        def truncated(**kwargs):
-            response = get(**kwargs)
+        def truncated(response):
             response["ContentLength"] += 1
-            return response
 
-        with patch.object(self.store, "get_object", side_effect=truncated), self.assertRaises(RuntimeError):
-            self.execute("download")
+        with self.alter_read(truncated):
+            self.rejected("download")
         self.store.objects.clear()
-        with self.assertRaisesRegex(RuntimeError, "缺失"):
-            self.execute("download")
+        self.rejected("download", "缺失")
         self.assertFalse(self.dest.exists())
-        self.assertEqual(len(self.store.puts), 1)
+        self.assertOnePut()
 
     def test_missing_attachment_stops_before_upload(self):
         (self.source / "SHA256SUMS").unlink()
-        with self.assertRaises(RuntimeError):
-            self.execute("upload")
+        self.rejected("upload")
         self.assertFalse(self.store.puts)

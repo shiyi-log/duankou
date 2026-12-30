@@ -1,4 +1,4 @@
-"""Exercise the build-to-publisher handoff with in-memory S3 and GitHub."""
+"""Offline publication."""
 from pathlib import Path
 import sys
 import unittest
@@ -31,10 +31,9 @@ class Publication(unittest.TestCase):
         handoff.execute("check")
         store = handoff.store
 
-        # Build the five original files once and verify the upload receipt.
         github = self.fixture(test_release_sync.ReleaseTests())
         original = files(github.dist)
-        handoff.env["ARTIFACT_PATH"] = str(github.dist)
+        handoff.env["ARTIFACT_PATH"] = str(github.dist.resolve())
         handoff.upload()
         self.assertEqual(store.reads, [KEY])
         github.dist.rename(github.dist.with_name("build-only"))

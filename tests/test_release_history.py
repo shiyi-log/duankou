@@ -68,12 +68,12 @@ class BuildHistoryTests(unittest.TestCase):
             with self.subTest(changes=changes), patch.dict(obj, changes):
                 self.assertBlocked()
 
-    def test_first_build_after_skipped_step_is_allowed(self):
+    def test_skipped_build_allows_dispatch(self):
         guard.check(self.env)
         self.pages[PRIOR_JOBS]["jobs"][0].update(conclusion="skipped", steps=[])
         guard.check(self.env)
 
-    def test_empty_bucket_after_build_does_not_allow_rerun(self):
+    def test_no_rerun_after_build(self):
         self.rerun()
         for outcome in ("success", "failure", "cancelled", None):
             with self.subTest(outcome=outcome):
@@ -83,7 +83,7 @@ class BuildHistoryTests(unittest.TestCase):
             with patch.dict(self.current, run_attempt=1), self.assertRaisesRegex(RuntimeError, "正式构建"):
                 guard.check(ENV)
 
-    def test_rerun_cannot_prove_no_newer_build_was_deleted(self):
+    def test_reject_rerun_after_deletion(self):
         self.rerun()
         self.record(42, "skipped")
         # Deleting run 3 hides its build without leaving a gap.
@@ -93,37 +93,37 @@ class BuildHistoryTests(unittest.TestCase):
             with self.subTest(count=count):
                 self.assertBlocked()
 
-    def test_first_attempt_must_be_latest_dispatch(self):
+    def test_require_latest_dispatch(self):
         self.list_runs([dict(NEWER, display_title=MIRROR)])
         self.assertBlocked()
 
-    def test_new_run_cannot_rebuild_same_version_on_different_commit(self):
+    def test_new_sha_cannot_repeat_version(self):
         self.prior.update(run_attempt=2, head_sha="b" * 40, display_title=f"publish {TAG} @ " + "b" * 40)
         self.record(41, "success")
         self.record(41, "skipped", attempt=2)
         self.assertBlocked()
 
-    def test_unknown_title_or_missing_jobs_cannot_hide_an_earlier_build(self):
+    def test_reject_unknown_build(self):
         self.prior["display_title"] = "Release"
         for page in (self.record(41, "success"), dict(total_count=0, jobs=[])):
             with self.subTest(page=page):
                 self.pages[PRIOR_JOBS] = page
                 self.assertBlocked()
 
-    def test_other_versions_and_mirror_do_not_block_first_build(self):
+    def test_unrelated_runs_are_allowed(self):
         del self.pages[PRIOR_JOBS]
         for title in (f"publish v1.3.20 @ {SHA}", MIRROR):
             self.prior.update(display_title=title)
             guard.check(self.env)
 
-    def test_legacy_push_must_identify_a_different_release(self):
+    def test_require_other_legacy_tag(self):
         self.prior.update(event="push", head_branch="v1.3.0")
         guard.check(self.env)
         for ref in (TAG, "main", None):
             self.prior.update(head_branch=ref)
             self.assertBlocked()
 
-    def test_missing_or_ambiguous_evidence_stops(self):
+    def test_require_complete_evidence(self):
         self.reject_changes(self.current, dict(head_sha="c" * 40))
         self.reject_changes(self.env, dict(GITHUB_REF="refs/heads/dev"))
         self.reject_changes(self.prior, dict(status="in_progress"), dict(run_number=2))
@@ -133,7 +133,7 @@ class BuildHistoryTests(unittest.TestCase):
         self.reject_changes(page, dict(total_count=2))
         self.reject_changes(page["jobs"][0], dict(run_id=50), dict(steps=[]))
 
-    def test_partial_run_identity_cannot_hide_same_version_build(self):
+    def test_reject_partial_identity(self):
         self.record(41, "success")
         with patch.dict(self.prior, head_branch="dev"):
             guard.check(self.env)
@@ -141,21 +141,35 @@ class BuildHistoryTests(unittest.TestCase):
             with self.subTest(field=field, value=value), patch.dict(self.prior, {field: value}):
                 self.assertBlocked()
 
-    def test_malformed_attempt_and_skip_records_are_not_proof(self):
+    def test_reject_malformed_skip(self):
         self.reject_changes(self.prior, dict(run_number=True))
         self.reject_changes(self.current, dict(run_attempt=True))
         self.reject_changes(self.pages[PRIOR_JOBS]["jobs"][0], dict(run_attempt=True), dict(conclusion=None),
                             dict(conclusion="skipped", steps=None), dict(conclusion="skipped", steps={}))
 
-    def test_find_prior_build_on_second_page(self):
+    def two_pages(self):
         self.current["run_number"] = 101
         self.env["GITHUB_RUN_NUMBER"] = "101"
         self.list_runs(dict(PRIOR, id=i + 100, run_number=i, display_title=MIRROR) for i in range(2, 101))
+
+    def test_second_page_build(self):
+        self.two_pages()
         self.record(41, "success")
         with self.assertRaisesRegex(RuntimeError, "构建"):
             guard.check(self.env)
 
-    def test_guard_runs_before_formal_build(self):
+    def test_replaced_run_between_pages(self):
+        self.two_pages()
+
+        def changing(repo, path):
+            if path == RUNS + "2":
+                self.pages[RUNS + "1"]["workflow_runs"][0] = dict(PRIOR, id=999, run_number=2)
+            return self.read(repo, path)
+
+        with patch.object(guard, "api", changing):
+            self.assertBlocked()
+
+    def test_guard_before_build(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/release.yml").read_text()
         self.assertNotIn("scripts.release_history", workflow.split("\n  publish:", 1)[1])
         self.assertLess(workflow.index("python3 -m scripts.release_history"),

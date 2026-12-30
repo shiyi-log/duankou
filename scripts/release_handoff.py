@@ -1,7 +1,9 @@
 """One conditional write, then read-only verification of the exact release bundle."""
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 from io import BytesIO
+import os
 from pathlib import Path
 import re
 from time import sleep
@@ -37,7 +39,6 @@ def identity(env):
             and re.fullmatch("v" + VERSION_PATTERN, tag) and revision == env["GITHUB_SHA"]
             and env["ARTIFACT_NAME"] == f"duankou-{tag}-{revision}", "发行来源、版本或提交不符")
     if env["ARTIFACT_OP"] == "release-download":
-        # The original attempt is pinned by the successful build, never inferred from S3.
         attempt = scope.original_attempt(env["ARTIFACT_ID"], prefix, attempt)
     bundle = Bundle(repository, run, attempt, tag, revision)
     if env["ARTIFACT_OP"] == "release-download":
@@ -47,10 +48,9 @@ def identity(env):
 
 
 def inventory(store, bucket, bundle, *, present):
-    """Do not select a winner among attempts or skip an incomplete listing."""
+    """Reject competing attempts."""
     found = False
     for key in scope.keys(store, bucket, scope.PREFIX):
-        # A manual release run is locked to one tag and one revision.
         if key.startswith(scope.PREFIX + bundle.run + "/") or key.rsplit("/", 1)[-1].startswith(f"duankou-{bundle.tag}-"):
             require(present and not found and key == bundle.key, "同版制品已存在或有冲突")
             found = True
@@ -58,7 +58,7 @@ def inventory(store, bucket, bundle, *, present):
 
 
 def check_inventory(store, bucket, bundle, *, present, settling=False):
-    # Only a complete, empty result after an uncertain PUT can mean a write is still in flight.
+    # Wait only for a missing PUT.
     for delay in ((0, 1, 2, 4) if settling else (0,)):
         if delay:
             sleep(delay)
@@ -81,7 +81,7 @@ def pack(directory, bundle):
 
 
 def read_zip(store, bucket, bundle, expected, interrupted):
-    # SDK request retries stop at the response headers. Reopen the exact key after stream failure.
+    # SDK retries stop at headers.
     for attempt in range(3):
         response = store.get_object(Bucket=bucket, Key=bundle.key)
         body = response["Body"]
@@ -117,13 +117,18 @@ def run(store, env, uncertain, interrupted):
     if op == "release-check":
         check_inventory(store, bucket, bundle, present=False)
         return
-    directory = Path(env["ARTIFACT_PATH"])
+    directory = scope.local_path(env["ARTIFACT_PATH"])
     if op == "release-download":
+        if directory.exists():
+            raise FileExistsError(directory)
         files = read_back(store, bucket, bundle, env["EXPECTED_SHA256"], interrupted)
-        directory.mkdir(exist_ok=False)
-        for name, data in files.items():
-            with (directory / name).open("xb") as output:
-                output.write(data)
+        with ExitStack() as handles:
+            parent = scope.directory_fd(handles, directory.parent)
+            os.mkdir(directory.name, dir_fd=parent)
+            destination = scope.directory_fd(handles, Path(directory.name), parent)
+            for name, data in files.items():
+                with scope.new_file(destination, name) as output:
+                    output.write(data)
         return
 
     require(op == "release-upload" and env["ARTIFACT_DAYS"] == "30", "正式制品操作或保留期不符")
@@ -136,7 +141,6 @@ def run(store, env, uncertain, interrupted):
                          Metadata=bundle.metadata(expected), Tagging="retention=30",
                          ServerSideEncryption="AES256", ChecksumAlgorithm="SHA256")
     except uncertain:
-        # A transport failure says nothing about whether S3 committed the write.
         settling = True
         print("未收到上传回执，只读核验本次构建的原对象")
     read_back(store, bucket, bundle, expected, interrupted, settling=settling)
