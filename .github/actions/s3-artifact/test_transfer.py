@@ -62,12 +62,16 @@ class Transfer(Workflow):
         pause = patch.object(transfer, "sleep")
         self.sleep = pause.start()
         self.addCleanup(pause.stop)
+        project = patch.object(transfer, "PROJECT", self.folder)
+        project.start()
+        self.addCleanup(project.stop)
         self.store = Store()
         self.objects = self.store.objects
         self.env.update(ARTIFACT_LEVEL="0", ARTIFACT_MISSING="error", ARTIFACT_NAME="app",
                         ARTIFACT_MERGE="false", ARTIFACT_PATTERN="", ARTIFACT_ID="")
 
     def source_file(self, data=b"original", name="file"):
+        self.env["APPROVED_INPUTS"] = f"{sha(data)}  build/{name}"
         path = self.source / name
         path.write_bytes(data)
         return path
@@ -108,13 +112,35 @@ class Transfer(Workflow):
         self.receive(EXPECTED_SHA256=sha(self.objects[APP][0]))
         self.assertEqual((self.dest / "file").read_bytes(), b"original")
 
+    def test_approval_binds_every_path_and_byte(self):
+        file = self.source_file(b"\x00\xff")
+        approved = self.env["APPROVED_INPUTS"]
+        other = approved + ".copy"
+        for value in ("", approved[:40], approved + "\n" + approved, other, approved + "\n" + other):
+            with self.rejected_before_request():
+                self.send(APPROVED_INPUTS=value)
+        with patch.object(transfer, "PROJECT", self.dest), self.rejected_before_request():
+            self.send(APPROVED_INPUTS=approved)
+        extra = self.source / "other"
+        extra.write_bytes(file.read_bytes())
+        with self.rejected_before_request():
+            self.send()
+        extra.unlink()
+        file.write_bytes(b"unapproved")
+        with self.rejected_before_request():
+            self.send()
+        file.write_bytes(b"\x00\xff")
+        self.send()
+        self.assertReceipt(APP)
+
     def test_unapproved_inputs_block_the_whole_upload(self):
         self.source_file()
+        first = self.env["APPROVED_INPUTS"]
         for name in ("id_ecdsa", "identity.PEM", "credentials", "build.log", "local.conf", "config.ini"):
             with self.subTest(name=name):
                 path = self.source_file(b"fixture", name)
-                with self.assertRaises(ValueError):
-                    self.send()
+                with self.assertRaisesRegex(ValueError, "private artifact"):
+                    self.send(APPROVED_INPUTS=first + "\n" + self.env["APPROVED_INPUTS"])
                 path.unlink()
         # Synthetic marker across a read boundary, no key data.
         self.source_file(b"." * (1024 * 1024 - 5) + b"-----BEGIN CERTIFICATE-----")
@@ -530,7 +556,7 @@ class Transfer(Workflow):
 
     def test_exact_retry_and_retention(self):
         self.source_file(b"ok")
-        self.source_file(b"ignore", ".hidden")
+        (self.source / ".hidden").write_bytes(b"ignore")
         self.execute("upload")
         self.assertReceipt(APP)
         self.assertEqual(self.objects[APP][1]["Tagging"], "retention=7")
@@ -800,8 +826,9 @@ class Transfer(Workflow):
 
     def test_extract_discards_partial_file_before_retry(self):
         self.source_file(b"first", "a")
+        first = self.env["APPROVED_INPUTS"]
         self.source_file(b"complete")
-        self.send()
+        self.send(APPROVED_INPUTS=first + "\n" + self.env["APPROVED_INPUTS"])
 
         def interrupt(src, dst):
             if src.name == "file":
@@ -818,7 +845,8 @@ class Transfer(Workflow):
     def test_glob_roots_and_metadata(self):
         for name in ("a.txt", "b.txt", "ignore.log"):
             self.source_file(b"ok", name)
-        self.send(ARTIFACT_PATH=str(self.source / "*.txt"))
+        inputs = "\n".join(f"{sha(b'ok')}  build/{name}.txt" for name in "ab")
+        self.send(ARTIFACT_PATH=str(self.source / "*.txt"), APPROVED_INPUTS=inputs)
         del self.objects[APP][1]["Metadata"]
         with self.assertRaisesRegex(ValueError, "metadata"):
             self.receive()

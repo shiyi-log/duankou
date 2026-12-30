@@ -48,7 +48,10 @@ def files(paths):
     for line in paths.splitlines():
         if not line.strip():
             continue
-        path = scope.local_path(line.strip())
+        path = Path(line.strip()).absolute()
+        if not path.is_relative_to(PROJECT):
+            raise ValueError("Outside checkout")
+        scope.local_path(path)
         if glob.has_magic(str(path.parent)):
             raise ValueError("Only filename globs are supported")
         wildcard = glob.has_magic(path.name)
@@ -69,7 +72,7 @@ def files(paths):
                 entries.extend(f.iterdir())
             elif not stat.S_ISREG(mode) or not f.resolve().is_relative_to(base.resolve()):
                 raise ValueError("Unexpected file or location")
-            elif not any(p.startswith(".") for p in f.relative_to(base).parts):
+            elif not any(p.startswith(".") for p in f.relative_to(PROJECT).parts):
                 selected.add(f)
     if selected:
         root = Path(os.path.commonpath(roots))
@@ -87,7 +90,7 @@ def files(paths):
 ARMOR_MARKER = b"-----BEGIN "
 
 
-def add_input(archive, path, relative):
+def add_input(archive, path, relative, expected):
     # Re-open every component without following links. Inspect the bytes actually archived.
     with ExitStack() as stack:
         parent = scope.directory_fd(stack, path.parent)
@@ -97,6 +100,7 @@ def add_input(archive, path, relative):
         before = os.fstat(fd)
         if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
             raise ValueError("Expected regular input with a single link")
+        checksum = hashlib.sha256()
         tail = b""
         with archive.open(relative, "w", force_zip64=before.st_size >= zipfile.ZIP64_LIMIT) as target:
             for chunk in iter(lambda: source.read(1024 * 1024), b""):
@@ -104,7 +108,10 @@ def add_input(archive, path, relative):
                 if ARMOR_MARKER in window:
                     raise ValueError("Unexpected armored input")
                 tail = window[-(len(ARMOR_MARKER) - 1):]
+                checksum.update(chunk)
                 target.write(chunk)
+        if checksum.hexdigest() != expected:
+            raise ValueError("Unapproved content")
         after = os.fstat(fd)
         if (not os.path.samestat(before, scope.local_path(path).lstat())
                 or before.st_ctime_ns != after.st_ctime_ns or before.st_size != source.tell()):
@@ -183,10 +190,21 @@ def upload(s3, bucket, prefix, tmp, uncertain=TRANSPORT_ERRORS, interrupted=TRAN
     level = int(env["ARTIFACT_LEVEL"])
     archive = tmp / "artifact.zip"
     method = zipfile.ZIP_DEFLATED if level else zipfile.ZIP_STORED
+    approved = {}
+    for line in env.get("APPROVED_INPUTS", "").splitlines():
+        sha, path = line.split("  ", 1)
+        if path in approved or not re.fullmatch("[0-9a-f]{64}", sha):
+            raise ValueError("Invalid approval")
+        approved[path] = sha
     with zipfile.ZipFile(archive, "w", method, compresslevel=level) as z:
         for f, relative in files(env["ARTIFACT_PATH"]):
             if not f.samefile(archive):
-                add_input(z, f, relative)
+                expected = approved.pop(f.relative_to(PROJECT).as_posix(), None)
+                if not expected:
+                    raise ValueError("Unapproved input")
+                add_input(z, f, relative, expected)
+        if approved:
+            raise ValueError("Missing approved inputs")
         if not z.namelist():
             policy = env["ARTIFACT_MISSING"]
             if policy == "error":
@@ -470,13 +488,16 @@ def main():
     run(storage(client, wrapped), uncertain, uncertain + (ResponseStreamingError, IncompleteReadError))
 
 
+def service_code(error):
+    r = error.response
+    return r.get("ResponseMetadata", {}).get("HTTPStatusCode"), r.get("Error", {}).get("Code")
+
+
 def transient(error):
-    reply = error.response
-    status = reply.get("ResponseMetadata", {}).get("HTTPStatusCode")
-    code = reply.get("Error", {}).get("Code")
-    return (status, code) in {(400, "RequestTimeout"), (408, "RequestTimeout"), (500, "InternalError"),
-                              (502, "BadGateway"), (503, "SlowDown"), (503, "ServiceUnavailable"),
-                              (504, "GatewayTimeout")}
+    return service_code(error) in {
+        (400, "RequestTimeout"), (408, "RequestTimeout"), (500, "InternalError"), (502, "BadGateway"),
+        (503, "SlowDown"), (503, "ServiceUnavailable"), (504, "GatewayTimeout")
+    }
 
 
 def storage(client, wrapped=()):
@@ -510,27 +531,36 @@ def storage(client, wrapped=()):
         return SimpleNamespace(upload_file=upload_file, get_object=get_object)
     reader = client(5)
     if env["ARTIFACT_OP"] == "release-upload":
+        from contextlib import contextmanager
         writer = client(1)
 
-        def put_object(**request):
+        @contextmanager
+        def service(store, operation):
             try:
-                return writer.put_object(**request)
-            except writer.exceptions.ClientError as exc:
-                if exc.operation_name == "PutObject" and transient(exc):
-                    raise ConnectionError("Uncertain PUT") from exc
+                yield
+            except store.exceptions.ClientError as exc:
+                if exc.operation_name == operation:
+                    if transient(exc):
+                        raise ConnectionError(operation) from exc
+                    if operation == "GetObject" and service_code(exc) == (404, "NoSuchKey"):
+                        raise FileNotFoundError(operation) from exc
                 raise
+
+        def put_object(**request):
+            with service(writer, "PutObject"):
+                return writer.put_object(**request)
 
         def get_object(**request):
-            try:
+            with service(reader, "GetObject"):
                 return reader.get_object(**request)
-            except reader.exceptions.ClientError as exc:
-                if (exc.operation_name == "GetObject" and exc.response.get("Error", {}).get("Code") == "NoSuchKey"
-                        and exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 404):
-                    raise FileNotFoundError(request["Key"]) from exc
-                raise
 
-        return SimpleNamespace(get_paginator=reader.get_paginator, get_object=get_object,
-                               put_object=put_object)
+        def paginator(name):
+            def paginate(**request):
+                with service(reader, "ListObjectsV2"):
+                    yield from reader.get_paginator(name).paginate(**request)
+            return SimpleNamespace(paginate=paginate)
+
+        return SimpleNamespace(get_paginator=paginator, get_object=get_object, put_object=put_object)
     protect_writes(reader)
     return reader
 

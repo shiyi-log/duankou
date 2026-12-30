@@ -6,7 +6,7 @@ import os
 import json
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import DEFAULT, Mock, patch
 from zipfile import ZipFile
 
 import transfer
@@ -39,9 +39,8 @@ def assets():
 
 
 class ClientError(Exception):
-    operation_name = "PutObject"
-
-    def __init__(self, status, code):
+    def __init__(self, status, code, operation="PutObject"):
+        self.operation_name = operation
         self.response = dict(Error=dict(Code=code), ResponseMetadata=dict(HTTPStatusCode=status))
 
 
@@ -287,21 +286,18 @@ class Recovery(Workflow):
         self.env["ARTIFACT_OP"] = "release-upload"
         for failures in (1, 5):
             self.store = Store()
-
-            attempt = Mock(side_effect=[OSError("503 SlowDown")] * failures + [None])
+            reader = Mock(exceptions=Store.exceptions, get_paginator=self.store.get_paginator)
+            tries = []
 
             def get(**kw):
                 for i in range(5):
-                    try:
-                        attempt()
-                    except OSError:
-                        if i == 4:
-                            raise
-                    else:
+                    tries.append(i)
+                    if i >= failures:
                         return self.store.get_object(**kw)
+                raise OSError("503 SlowDown")
 
-            clients = {1: self.store, 5: Mock(exceptions=Store.exceptions, get_paginator=self.store.get_paginator, get_object=get)}
-            store = transfer.storage(clients.__getitem__)
+            reader.get_object = get
+            store = transfer.storage({1: self.store, 5: reader}.__getitem__)
             if failures == 1:
                 transfer.run(store)
                 data = self.store.objects[KEY][0]
@@ -311,38 +307,51 @@ class Recovery(Workflow):
                 with self.assertRaisesRegex(OSError, "503"):
                     transfer.run(store)
                 self.assertFalse(self.outputs.exists())
-            self.assertEqual(attempt.call_count, min(5, failures + 1))
+            self.assertEqual(len(tries), min(5, failures + 1))
             self.assertOnePut()
 
-    def test_failed_readback_never_rebuilds(self):
+    def failed_get(self, error, count, expected):
+        self.store = Store()
         self.store.put_error = TimeoutError()
-        with patch.object(self.store, "get_object", side_effect=TimeoutError) as get, self.assertRaises(TimeoutError):
+        self.sleep.reset_mock()
+        with patch.object(self.store, "get_object", side_effect=error) as get, self.assertRaises(expected):
             self.execute("upload")
-        self.assertEqual(get.call_count, 3)
-        self.assertEqual(self.sleep.call_count, 2)
+        self.assertEqual(get.call_count, count)
+        self.assertEqual(self.sleep.call_count, count - 1)
         self.assertFalse(self.outputs.exists())
         for op in ("check", "upload"):
             self.rejected(op, "冲突", GITHUB_RUN_ATTEMPT="2")
         self.assertOnePut()
 
+    def test_failed_readback_never_rebuilds(self):
+        self.failed_get(TimeoutError, 3, TimeoutError)
+        self.failed_get(ClientError(503, "SlowDown", "GetObject"), 3, ConnectionError)
+
+    def test_no_retry_of_unknown_get_errors(self):
+        self.failed_get(ClientError(503, "SlowDown", "PutObject"), 1, ClientError)
+        self.failed_get(ClientError(403, "AccessDenied", "GetObject"), 1, ClientError)
+
     def test_readback_retries_do_not_repeat_write(self):
         for method, fail_at in (("get_object", 1), ("paginate", 2), ("paginate", 3)):
-            self.store = Store()
-            self.store.put_error = TimeoutError()
-            original = getattr(self.store, method)
-
-            def transient(**request):
-                if calls.call_count == fail_at:
-                    raise ConnectionResetError
-                return original(**request)
-
-            fault = patch.object(self.store, method, side_effect=transient)
-            with self.subTest(method=method, fail_at=fail_at), patch.dict(self.env), fault as calls:
-                self.upload()
-                self.assertOnePut()
-                self.assertEqual(calls.call_count, 2 if method == "get_object" else 4)
-                self.assertEqual(self.store.reads, [KEY])
-                self.outputs.unlink()
+            get = method == "get_object"
+            op = "GetObject" if get else "ListObjectsV2"
+            errors = [ConnectionResetError(), ClientError(503, "SlowDown", op)]
+            if get:
+                errors.append(ClientError(404, "NoSuchKey", op))
+            for error in errors:
+                self.store = Store()
+                self.store.put_error = TimeoutError()
+                results = [DEFAULT] * 4
+                results[fail_at - 1] = error
+                fault = patch.object(self.store, method, wraps=getattr(self.store, method), side_effect=results)
+                with self.subTest(at=fail_at, error=error), patch.dict(self.env), fault as calls:
+                    self.upload()
+                    self.assertOnePut()
+                    self.assertEqual(calls.call_count, 2 if get else 4)
+                    if get:
+                        self.assertEqual([c.kwargs for c in calls.call_args_list], [dict(Bucket=BUCKET, Key=KEY)] * 2)
+                    self.assertEqual(self.store.reads, [KEY])
+                    self.outputs.unlink()
 
     def test_truncated_put_response_can_only_recover_the_original(self):
         class Interrupted(Exception):
@@ -574,22 +583,6 @@ class Recovery(Workflow):
                                                                   side_effect=AssertionError("unapproved read")):
             self.rejected("upload")
         self.assertFalse(self.store.puts)
-
-    def test_lost_put_and_transient_missing_get(self):
-        self.store.put_error = TimeoutError()
-        get = self.store.get_object
-
-        def missing(**request):
-            if read.call_count == 1:
-                error = ClientError(404, "NoSuchKey")
-                error.operation_name = "GetObject"
-                raise error
-            return get(**request)
-
-        with patch.object(self.store, "get_object", side_effect=missing) as read:
-            self.upload()
-            self.assertEqual([r.kwargs for r in read.call_args_list], [dict(Bucket=BUCKET, Key=KEY)] * 2)
-        self.assertOnePut()
 
     def test_missing_attachment_stops_before_upload(self):
         (self.source / "SHA256SUMS").unlink()
