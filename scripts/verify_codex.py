@@ -152,7 +152,7 @@ def refs(pr):
 
 
 def listed_candidate(pr):
-    # 列表中的合并 SHA 仅用于发现变化，不能据此放行。
+    # 列表不能证明可合并。
     merge = pr.get("merge_commit_sha")
     if isinstance(merge, str) and SHA.fullmatch(merge):
         return Candidate(*refs(pr), merge)
@@ -351,7 +351,7 @@ def after_cutoff(timestamp, threshold):
 
 
 def return_cutoff(c, evidence, marker, records):
-    # 强推后普通快进返回，以首次确认候选时间为界。摘要暂缺不重置。
+    # 普通快进返回以首次确认时间为界。
     if not evidence or not evidence.forces:
         return marker, False
     event = evidence.forces[0]
@@ -449,7 +449,7 @@ def blocker(c, records):
         old = previous_candidate(c.head, c.base, dict(s, target_url=url), (FAIL,))
         if old and old.number == c.number and old.base == c.base:
             if tagged:
-                # 只忽略落盘时已错过重审的这条失败，继续查更早的阻断。
+                # 仍检查更早的阻断。
                 marker, changed = cutoff(old, records[i + 1:])
                 if changed or since != str(marker["id"] if marker else 0):
                     continue
@@ -457,33 +457,35 @@ def blocker(c, records):
     return None
 
 
+class Superseded(ValueError):
+    pass
+
+
 def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), undo=False):
-    # 仅轮询首页，按运行标记撤销，不重发成功。
-    if undo:
-        for delay in (0, 0, .25, .5, 1, 2, 4, 8):
-            if remaining < 6 or monotonic() + delay + 20 >= deadline:
-                break
+    def snapshot(first=False, *, pre=False):
+        # 撤销只轮询首页，命中后用同一次读取补齐其余页。
+        retry = pre and undo
+        for delay in ((0, 0, .25, .5, 1, 2, 4, 8, 8) if retry else (0, 0)):
             if delay:
+                require(remaining > 5 and monotonic() + delay + 20 < deadline, "撤销预算不足")
                 sleep(delay)
             try:
-                if written(latest(c), c.status(OK)):
-                    break
-            except Exception:
-                pass
-
-    def snapshot(first=False, *, pre=False):
-        def fetch():
-            result = latest(c) if first else list(history(c))
-            require(result or pre and not undo and last is None, "状态历史暂缺")
-            if pre and undo:
-                row = result[0]
-                require(row not in expected and written(row, c.status(OK)) and row.get("id")
-                        and (last is None or row["id"] == last["id"]), "撤销前状态已变")
-            return result
-        try:
-            return fetch()
-        except (TimeoutError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
-            return fetch()
+                rows = history(c)
+                top = next(rows, None)
+                if retry:
+                    if undo == "lost" and top and top["state"] == OK and matches(c, top) and not written(top, c.status(OK)):
+                        chain = list(rows)
+                        if chain and written(chain[0], c.status(OK)) and chain[1:] == expected:
+                            raise Superseded([top, *chain])
+                    require(top and top not in expected and written(top, c.status(OK)) and top["id"]
+                            and (last is None or top["id"] == last["id"]), "撤销前状态已变")
+                require(top or pre and last is None, "状态历史暂缺")
+                return top if first else [top, *rows] if top else []
+            except Superseded:
+                raise
+            except Exception as error:
+                failed = error
+        raise failed
 
     before = snapshot(pre=True)
     if not undo:
@@ -496,9 +498,9 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), undo=F
     if blocker(c, before):
         desired = failure
     if desired["state"] == OK:
-        # 复用上一轮实测开销。额外留出提交、撤销和分页增长的余量。
+        # 预留提交、撤销和分页增长的余量。
         requests, seconds = recheck_cost
-        require(remaining >= 33 + 2 * requests and monotonic() + 60 + 2 * seconds < deadline,
+        require(remaining >= 34 + 2 * requests and monotonic() + 60 + 2 * seconds < deadline,
                 "无复核及撤销余量")
     saved = None
     for attempt in range(2):
@@ -528,7 +530,7 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), undo=F
     except Exception:
         # 回执丢失仍撤销。
         if desired["state"] == OK:
-            write_status(c, c.status(WAIT, renew=True), saved, before, undo=True)
+            write_status(c, c.status(WAIT, renew=True), saved, before, undo="lost")
         raise
 
 
@@ -539,7 +541,7 @@ def reconcile(n, expected_head, *, observed=None):
     # 核对同源完整历史。
     start = remaining
     records = list(history(c))
-    # 撤销最多重读五次状态页，首页已在外层预留。
+    # 分页额外预算。
     with hold_back(5 * max(0, start - remaining - 1), 0):
         return decide(c, records)
 
@@ -565,16 +567,23 @@ def decide(c, records):
         desired["target_url"] += "#since-" + str(marker["id"] if marker else 0)
     unchanged = prior and actions(prior) and prior["state"] == state and (
         matches(c, prior) if state == OK else written(prior, desired) and not returned)
-    # 沿用和新写成功均须二次核验。
-    before, started = remaining, monotonic()
-    if not unchanged or state == OK:
+
+    def confirm(rows):
         require_unique(unique_head(c))
         confirm_candidate(c)
-        # 最后读状态和摘要以缩短窗口。
-        require(list(history(c)) == records and receipt(c) == result, "复核时状态已变")
+        require(list(history(c)) == rows and receipt(c) == result, "复核时状态已变")
+
+    before, started = remaining, monotonic()
+    if not unchanged or state == OK:
+        confirm(records)
     if unchanged:
         return "unchanged"
-    saved = write_status(c, desired, prior, records, recheck_cost=(before - remaining, monotonic() - started))
+    try:
+        cost = before - remaining, monotonic() - started
+        saved = write_status(c, desired, prior, records, recheck_cost=cost)
+    except Superseded as race:
+        confirm(race.args[0])
+        return "unchanged"
     try:
         with hold_back(18, 55):
             confirm_candidate(c)
@@ -707,7 +716,7 @@ def retire(pr, observed=None, *, replacement=None, confirmed=(), moves=0, views=
 
 
 def withdraw(pr, observed=None, *, rechecked=None, transient=None, intermediate=(), **options):
-    # 先处理首尾源，再逐 PR 撤销中间源。
+    # 先处理首尾源。
     views = []
     try:
         withdraw_current(views, pr, observed, rechecked=rechecked, intermediate=intermediate, **options)
@@ -941,9 +950,8 @@ def retire_previous(pr, outer):
         incomplete, markers = True, []
     pages_cost = max(0, start - remaining - 1)
     blocked = markers and markers[0]["state"] == FAIL and blocker(key, markers)
-    # 完成所有强推批次前只能写待定。完成后轮查历史，处理延迟回写。
+    # 完成后轮查历史，处理延迟回写。
     completed, span = [], outer
-    # 按实际比较量截断，已核验前缀通过事件序列和有序目标摘要恢复。
     while tips and not blocked:
         part = tips[:32]
         length = next((i for i in range(1, len(part)+1) if stamp("tips", part[:i]) in verified), 0)
@@ -1024,7 +1032,7 @@ def retire_previous(pr, outer):
         urgent = priority(item, n)
         if urgent is not None:
             (known if urgent else unknown).append(head)
-    # 分页成本不固定。完整验证连续前缀才记进度，已有阻断时轮换起点。
+    # 只记完整连续前缀。
     heads.update(clues)
     urgent = list(dict.fromkeys(known + list(clues)))
     budget = remaining - 60 - 10 * pages_cost
@@ -1059,7 +1067,7 @@ def retire_previous(pr, outer):
     refresh = [] if defer and not offset(2, span) else rotate(cached, 1, span * (2 if ready else 1))
     lookups = list(dict.fromkeys(group + refresh))
 
-    # 成功线索与普通提交分别记录，避免新线索挤掉普通提交的进度。
+    # 分队列记进度。
     def checked(done):
         return progress(done[:len(urgent)], True) if urgent else progress(done, False)
 
@@ -1250,14 +1258,14 @@ def main():
         print(f"无法列出 PR ({type(error).__name__})", file=sys.stderr)
         withdraw_after_list_error()
         return 1
-    # 分开轮转，避免外部 PR 的位置决定同组中谁优先。
+    # 按组轮转。
     queue = []
     for ready in (True, False):
         group = [p for p in pulls if bool(eligible(p)) == ready]
         i = offset(len(group))
         queue.extend((p, len(group)) for p in group[i:] + group[:i])
     for index, (pr, outer) in enumerate(queue):
-        # 保留本轮后续 PR 处理当前源的机会，超限时仍保留部分额度给首个 PR。
+        # 为后续 PR 保留额度。
         later = min(4, len(queue) - index - 1)
         with hold_back(16 * later, 14 * later):
             failed |= review_pull(pr, pulls, outer)

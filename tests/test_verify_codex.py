@@ -157,6 +157,11 @@ class GitHubTests(unittest.TestCase):
 
 class VerifyCodexTests(unittest.TestCase):
     equal = unittest.TestCase.assertEqual
+    raises = unittest.TestCase.assertRaises
+    true = unittest.TestCase.assertTrue
+    false = unittest.TestCase.assertFalse
+    case = unittest.TestCase.subTest
+    excludes = unittest.TestCase.assertNotIn
 
     def setUp(self):
         fork = dict(id=1447253309, full_name="shiyi-log/duankou", private=False, owner=OWNER)
@@ -269,7 +274,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.equal(self.writes, [gate.suspended(number, C.head, C.base, {})])
 
     def idle(self):
-        self.assertFalse(self.writes)
+        self.false(self.writes)
 
     def states(self, *states):
         self.equal([s["state"] for s in self.writes], list(states))
@@ -303,7 +308,7 @@ class VerifyCodexTests(unittest.TestCase):
 
     @contextmanager
     def scenario(self, initial=None, **params):
-        with self.subTest(**params):
+        with self.case(**params):
             self.reset(initial)
             yield
 
@@ -315,7 +320,7 @@ class VerifyCodexTests(unittest.TestCase):
             def run(self):
                 for values in product(*axes.values()):
                     params = dict(zip(axes, values))
-                    with self.subTest(**params):
+                    with self.case(**params):
                         if initial is not OMITTED:
                             self.reset(initial)
                         test(self, **params)
@@ -360,10 +365,10 @@ class VerifyCodexTests(unittest.TestCase):
                             (self.pr["head"], dict(ref="main")), (self.pr["head"], dict(repo=None)),
                             (self.pr["base"], dict(ref="other")), (self.pr, dict(state="closed"))]:
             with patch.dict(obj, change):
-                self.assertFalse(gate.eligible(self.pr))
+                self.false(gate.eligible(self.pr))
         for change in [dict(GITHUB_EVENT_NAME="pull_request"), dict(GITHUB_REPOSITORY=gate.PERSONAL),
                        dict(GITHUB_REF="refs/heads/other")]:
-            with patch.dict(os.environ, change), self.assertRaises(ValueError):
+            with patch.dict(os.environ, change), self.raises(ValueError):
                 gate.main()
         self.idle()
 
@@ -405,7 +410,7 @@ class VerifyCodexTests(unittest.TestCase):
                             (self.merge, dict(tree=dict(sha=C.base))), (self.pr, dict(mergeable=None)),
                             (os.environ, dict(GITHUB_SHA=C.head)),
                             (self.data, {COMMENTS: None})]:
-            with patch.dict(obj, change), self.assertRaises(ValueError):
+            with patch.dict(obj, change), self.raises(ValueError):
                 gate.reconcile(7, C.head)
         self.idle()
 
@@ -417,8 +422,8 @@ class VerifyCodexTests(unittest.TestCase):
             self.renew()
         legacy = saved(FAIL, OWNER,
                       description=f"Codex failure on PR #7, candidate {C.merge}")
-        self.assertTrue(gate.matches(C, legacy))
-        self.assertFalse(gate.matches(C, dict(legacy, creator=WRITER)))
+        self.true(gate.matches(C, legacy))
+        self.false(gate.matches(C, dict(legacy, creator=WRITER)))
 
     def test_missing_evidence_invalidates_legacy_success(self):
         self.seed(writer=OWNER)
@@ -628,7 +633,7 @@ class VerifyCodexTests(unittest.TestCase):
             with self.scenario(prior, prior=prior):
                 self.scan(1, times=2)
                 self.withdrawn()
-                self.assertFalse(gate.matches(C, self.rows[0]))
+                self.false(gate.matches(C, self.rows[0]))
 
     def test_shared_switch_rejects_old_receipt(self):
         self.seed()
@@ -732,7 +737,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.seed()
         with self.stale_listing(failed_by=OWNER) as pr:
             lost = Candidate(7, C.base, "9" * 40, C.merge)
-            with replies({log_path(lost.head): repeat(TimeoutError)}), self.assertRaises(ValueError):
+            with replies({log_path(lost.head): repeat(TimeoutError)}), self.raises(ValueError):
                 gate.withdraw(pr, lost, rechecked=C, shared=True)
         self.withdrawn()
 
@@ -754,7 +759,7 @@ class VerifyCodexTests(unittest.TestCase):
             self.scan(1)
             self.scan(0)
             self.revoked(posts, head)
-        self.assertTrue(all(s["state"] == WAIT for s in self.writes))
+        self.true(all(s["state"] == WAIT for s in self.writes))
 
     def test_blocked_draft_rotates_without_writing_progress(self):
         head = self.long_history()[-1]["commit"]["oid"]
@@ -763,19 +768,19 @@ class VerifyCodexTests(unittest.TestCase):
             with patch.dict(self.pr, draft=draft), self.track({head: [saved()]}) as posts:
                 for i in ("1", "2"):
                     self.scan(1, environment(GITHUB_RUN_NUMBER=i))
-                self.assertTrue(posts[head])
+                self.true(posts[head])
             self.idle()
 
     def test_unbounded_fallback_stops_without_approval(self):
         nodes = self.long_history()
         self.seed(FAIL, candidate=OTHER_PR)
         self.scan(1)
-        self.assertTrue(all(s["state"] == WAIT for s in self.writes))
+        self.true(all(s["state"] == WAIT for s in self.writes))
         self.scan(1, patch.dict(self.rows[1], creator=OWNER))
         lost = nodes[0]["commit"]
         with self.track({lost["oid"]: [saved()]}) as posts:
             self.scan(0)
-            self.assertTrue(posts[lost["oid"]])
+            self.true(posts[lost["oid"]])
         lost["node"] = "prior"
         status = dict(contexts=[dict(context=gate.CONTEXT, state="SUCCESS")])
         other = nodes[-1]["commit"]
@@ -783,7 +788,7 @@ class VerifyCodexTests(unittest.TestCase):
         for self.ancestor in (None, lost, dict(lost, status=dict(contexts=[dict(state="SUCCESS")]))):
             with self.track({h["oid"]: [saved()] for h in (other, lost)}) as posts:
                 self.scan(1)
-                self.assertTrue(all(posts.values()))
+                self.true(all(posts.values()))
         self.ancestor = dict(lost, status=dict(contexts=[dict(context="CI", state="SUCCESS")]))
         self.scan(0, replies({log_path(nodes[40]["commit"]["oid"]): repeat(TimeoutError)}))
         self.ancestor = dict(lost, status=status)
@@ -794,9 +799,9 @@ class VerifyCodexTests(unittest.TestCase):
         self.check_replays()
 
     def test_low_budget_does_not_publish_success(self):
-        with patch.object(gate, "remaining", 10), self.assertRaises(ValueError):
+        with patch.object(gate, "remaining", 10), self.raises(ValueError):
             self.expect()
-        self.assertFalse(self.writes)
+        self.idle()
 
     def budgeted(self, respond, *, commits=None, pushes=None, enforce=True, calls=None):
         def counted(route, payload=None):
@@ -837,9 +842,9 @@ class VerifyCodexTests(unittest.TestCase):
             self.assertGreater(len(requests) - before_post, 25)
             self.reset()
             gate.remaining = before_post + 25
-            with self.assertRaises(ValueError):
+            with self.raises(ValueError):
                 self.expect()
-            self.assertFalse(self.writes)
+            self.idle()
 
     def test_external_pulls_never_consume_history_budget(self):
         pulls = []
@@ -873,7 +878,7 @@ class VerifyCodexTests(unittest.TestCase):
                 return self.github(route, payload)
 
             for number, state in ((7, OK), (8, OK), (7, FAIL)):
-                with self.subTest(field=field, number=number, state=state):
+                with self.case(field=field, number=number, state=state):
                     binding = MOVED if number == 7 else PEER_MOVED
                     records = [saved(state, candidate=binding)]
                     page = gql_page([node])
@@ -933,7 +938,7 @@ class VerifyCodexTests(unittest.TestCase):
             with self.budgeted(statuses, enforce=False):
                 self.scan(1)
                 self.revoked(posts, head)
-                self.assertTrue(gate.batch_suffix(self.rows[0]))
+                self.true(gate.batch_suffix(self.rows[0]))
                 rows.insert(0, saved(id=71))
                 self.scan(0)
                 self.equal(posts[head], [gate.shared_pending(head)] * 2)
@@ -1018,7 +1023,7 @@ class VerifyCodexTests(unittest.TestCase):
             with self.track({tip: [saved()]}) as posts:
                 self.scan(1)
                 self.revoked(posts, tip)
-        self.assertFalse(self.writes)
+        self.idle()
 
     def test_nested_rotation_and_costly_tips(self):
         cases = [(64, 5, 4, True, 1), (64, 5, 8, True, 2), (32, 500, 448, True, 1),
@@ -1081,7 +1086,7 @@ class VerifyCodexTests(unittest.TestCase):
                             break
                     self.assertGreaterEqual(gate.remaining, 0)
             self.revoked(posts, lost)
-            self.assertTrue(all(set(group[:-1]) <= seen for group in ids.values()))
+            self.true(all(set(group[:-1]) <= seen for group in ids.values()))
             self.equal(self.rows[0]["state"], FAIL if blocked else OK)
 
     def test_timeout_after_write_and_source_move(self):
@@ -1261,7 +1266,7 @@ class VerifyCodexTests(unittest.TestCase):
             self.pending_result()
 
     def test_repeated_full_page_stops(self):
-        with patch.object(gate, "read", return_value=[self.report] * 100) as read, self.assertRaises(ValueError):
+        with patch.object(gate, "read", return_value=[self.report] * 100) as read, self.raises(ValueError):
             list(gate.pages("/test"))
         self.equal(read.call_count, 2)
 
@@ -1378,7 +1383,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.seed()
         for change in (dict(number=8), dict(head=dict(draft["head"], sha="f" * 40)),
                        dict(base=dict(draft["base"], sha="e" * 40))):
-            with self.subTest(change=change):
+            with self.case(change=change):
                 lists = iter([[draft], [dict(draft, **change)]])
                 self.scan(1, replies({DETAIL: repeat(TimeoutError), PULLS: lists}))
                 self.idle()
@@ -1553,23 +1558,33 @@ class VerifyCodexTests(unittest.TestCase):
                 self.fresh(when=at("14:15:00"))
                 self.equal(len(self.writes), 2)
 
-    @cases(initial=None, lost=(False, True, "partial"), block=(False, True))
-    def test_delayed_success(self, lost, block):
+    @cases(initial=None, lost=(False, True, "partial"), block=(False, True), gap=((), (DEFAULT,)))
+    def test_delayed_success(self, lost, block, gap):
         self.reset_base()
         self.seed(WAIT, id=22)
         race = self.race_post(saved(FAIL, id=44) if block else None, lost=lost, advance="post")
-        reads = chain(repeat(DEFAULT, 3), repeat(self.rows.copy(), 5), repeat(DEFAULT))
+        stale = self.rows.copy()
+        reads = chain(repeat(DEFAULT, 3), [stale]*2, gap, [stale]*3, repeat(DEFAULT))
         with patch.object(gate, "sleep"):
-            self.scan(1, race, replies({STATUSES: reads}), timeout_at("withdraw"))
+            self.scan(1, race, replies({STATUSES: reads}))
         self.states(OK, FAIL if block else WAIT)
 
-    def test_other_run_keeps_its_success(self):
-        self.seed(id=9)
-        with patch.object(gate, "RUN", "#run-" + "f" * 32), patch.object(gate, "sleep"):
-            with self.assertRaises(ValueError):
-                gate.write_status(C, C.status(WAIT), None, [], undo=True)
-            self.expect("unchanged")
-        self.idle()
+    @cases(initial=None, writer=(OWNER, WRITER), lost=(True, False))
+    def test_other_run_keeps_its_success(self, writer, lost):
+        with patch.object(gate, "RUN", "#run-" + "f" * 32):
+            peer = saved(writer=writer, id=9)
+
+        def race(route, payload=None):
+            result = self.github(route, payload)
+            if payload and payload.get("state") == OK:
+                self.rows.insert(0, peer)
+                if lost:
+                    raise TimeoutError
+            return result
+
+        self.scan(0, mock_calls(race))
+        self.single(OK)
+        self.equal(self.rows[0], peer)
 
     def test_undo_request_timeout(self):
         with self.race_post(advance="post") as post:
@@ -1650,7 +1665,7 @@ class VerifyCodexTests(unittest.TestCase):
         unknown = dict(self.pr, **UNCONFIRMED)
         for _ in range(2):
             self.scan(1, self.detail_reads(unknown))
-        self.equal(self.writes, [])
+        self.idle()
         self.expect()
 
     def test_unconfirmed_switch_keeps_renewal(self):
@@ -1672,7 +1687,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.after_renewal()
         self.scan(1, read_once(PULLS, conflict_at, [self.alternate]))
         self.pending()
-        self.assertNotIn(C.status(WAIT, renew=True), self.writes)
+        self.excludes(C.status(WAIT, renew=True), self.writes)
         self.expect()
 
     def test_unstable_list_preserves_review_time(self):
@@ -1680,7 +1695,7 @@ class VerifyCodexTests(unittest.TestCase):
         for _ in range(3):
             self.scan(1, replies({PULLS: cycle(([self.alternate], DEFAULT))}))
         self.assertLessEqual(len(self.writes), 1)
-        self.assertNotIn(C.status(WAIT, renew=True), self.writes)
+        self.excludes(C.status(WAIT, renew=True), self.writes)
 
     @cases(prior=(OK, FAIL, None))
     def test_list_timeout_uses_issues_to_revoke(self, prior):
@@ -1783,9 +1798,9 @@ class VerifyCodexTests(unittest.TestCase):
                 return [saved(FAIL, OWNER)]
             raise AssertionError(path)
 
-        with stub("read", moving), self.assertRaises(ValueError):
+        with stub("read", moving), self.raises(ValueError):
             gate.retire(self.pr)
-        self.assertTrue(3 <= calls < 12)
+        self.true(3 <= calls < 12)
         self.idle()
 
     @cases(initial=None, turn=(2, 3), state=(OK, WAIT, FAIL))
@@ -1897,6 +1912,6 @@ class VerifyCodexTests(unittest.TestCase):
         other = Candidate(7, C.base, C.head, "e" * 40)
         for name, responses in [("candidate", [C, other]), ("receipt", [gate.receipt(C), (WAIT, None)]),
                                 ("history", [[], [saved(FAIL, OWNER)]])]:
-            with stub(name, responses), self.assertRaises(ValueError):
+            with stub(name, responses), self.raises(ValueError):
                 gate.reconcile(7, C.head)
         self.idle()
