@@ -1,5 +1,3 @@
-"""Shared S3 scope."""
-
 from contextlib import contextmanager, suppress
 import ctypes
 import os
@@ -8,6 +6,7 @@ from pathlib import Path
 import re
 import secrets
 import stat
+from zipfile import ZIP_STORED, ZIP_DEFLATED
 
 from scripts.package_release import VERSION_PATTERN
 from scripts.sync_main import IDS, SOURCE
@@ -22,9 +21,19 @@ NUMBER = r"[1-9][0-9]*"
 KEY = re.compile(re.escape(PREFIX) + rf"{NUMBER}/({NUMBER})/([^/]+)\.zip")
 
 
+MAX_BYTES = 64 << 20
+MAX_FILES = 4096
+
+
+def remaining(limit, size):
+    if type(size) is not int or not 0 <= size <= limit:
+        raise ValueError("Artifact limit")
+    return limit - size
+
+
 def project_version():
     if not stat.S_ISREG(VERSION_FILE.lstat().st_mode):
-        raise ValueError("Expected regular VERSION file")
+        raise ValueError("Invalid VERSION")
     version = VERSION_FILE.read_text(encoding="ascii").strip()
     if not re.fullmatch(VERSION_PATTERN, version):
         raise ValueError("Invalid VERSION")
@@ -65,13 +74,12 @@ def directory_fd(stack, path, parent=None, *, create=False):
 
 
 def private_dir(handles, root, prefix=""):
-    # The runner and processes with its UID are trusted.
     name = prefix + secrets.token_hex(16)
     os.mkdir(name, 0o700, dir_fd=root)
     fd = directory_fd(handles, Path(name), root)
     info = os.fstat(fd)
     if info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise ValueError("Unexpected directory owner or mode")
+        raise ValueError("Unsafe directory")
     return name, fd, info
 
 
@@ -121,7 +129,8 @@ def new_file(parent, name):
 
 
 def member_name(entry):
-    if (entry.filename != entry.orig_filename or entry.is_dir() or entry.external_attr & 0x18
+    if (entry.filename != entry.orig_filename or entry.is_dir() or entry.compress_type not in (ZIP_STORED, ZIP_DEFLATED)
+            or entry.external_attr & 0x18
             or stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG)):
         raise ValueError("Unexpected ZIP entry")
     return entry.filename
@@ -140,21 +149,21 @@ def run_prefix(env):
             or env.get("GITHUB_EVENT_NAME") not in ("workflow_dispatch", "push")
             or not re.fullmatch("[a-f0-9]{40}", env.get("GITHUB_SHA", ""))
             or not all(re.fullmatch(NUMBER, env.get(k, "")) for k in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"))):
-        raise ValueError("Unexpected duankou artifact destination or workflow context")
+        raise ValueError("Invalid context")
     return PREFIX + env["GITHUB_RUN_ID"] + "/"
 
 
 def original_attempt(key, prefix, current):
     match = key.startswith(prefix) and KEY.fullmatch(key)
     if not match or int(match[1]) > int(current):
-        raise ValueError("Unexpected artifact key or attempt")
+        raise ValueError("Invalid object key")
     check_name(match[2])
     return match[1]
 
 
 def keys(store, bucket, prefix):
     if bucket != BUCKET or not re.fullmatch(re.escape(PREFIX) + f"(?:{NUMBER}/)?", prefix):
-        raise ValueError("Invalid artifact inventory scope")
+        raise ValueError("Invalid scope")
     complete = False
     token, tokens, seen = None, set(), set()
     for page in store.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):

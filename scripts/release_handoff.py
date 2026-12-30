@@ -1,4 +1,4 @@
-"""One conditional write per key. The caller serializes releases and checks build history."""
+"""Single-write release handoff."""
 
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
@@ -82,11 +82,11 @@ def identity(env):
             and env["ARTIFACT_NAME"] == f"duankou-{tag}-{revision}", "发行来源、版本或提交不符")
     if op in ("release-recover", "release-download"):
         attempt = scope.original_attempt(env.get("ARTIFACT_ID", ""), prefix, attempt)
-    require(attempt == "1", "重试与单次构建要求冲突，仅可重试发布原制品")
+    require(attempt == "1", "重试冲突")
     bundle = Bundle(env["GITHUB_REPOSITORY_ID"], run, attempt, tag, revision)
     if op not in ("release-check", "release-prepare"):
         require(env.get("ARTIFACT_ID") == bundle.key and re.fullmatch("[0-9a-f]{64}", env.get("EXPECTED_SHA256", "")),
-                "缺少可信的原对象键或完整摘要")
+                "对象键或摘要错误")
     return bundle
 
 
@@ -125,7 +125,8 @@ def read_file(root, name, before=None):
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
     with os.fdopen(fd, "rb") as stream:
         require(samestat(before, os.fstat(fd)), "附件已替换")
-        data = stream.read()
+        require(before.st_size <= scope.MAX_BYTES, "附件超限")
+        data = stream.read(before.st_size + 1)
         now = os.lstat(name, dir_fd=root)
         require(samestat(before, now) and now.st_ctime_ns == before.st_ctime_ns
                 and len(data) == before.st_size, "附件已变")
@@ -139,6 +140,7 @@ def pack(directory, bundle, expected):
         require(set(os.listdir(root)) == names, "附件缺失或未知")
         files = {name: read_file(root, name) for name in names}
         require(set(os.listdir(root)) == names and samestat(directory.lstat(), os.fstat(root)), "构建目录已变")
+    require(sum(map(len, files.values())) <= scope.MAX_BYTES, "附件超限")
     verify(files, bundle.tag, bundle.revision)
     require(assets_digest(files, bundle.tag, bundle.revision) == expected, "构建摘要不符")
     result = BytesIO()
@@ -147,6 +149,7 @@ def pack(directory, bundle, expected):
         archive.comment = secrets.token_hex(16).encode("ascii")
         for name in sorted(files):
             archive.writestr(name, files[name])
+    require(result.tell() <= scope.MAX_BYTES, "ZIP 超限")
     return result.getvalue()
 
 
@@ -156,13 +159,15 @@ def read_zip(store, bundle, expected, interrupted):
         try:
             response = store.get_object(Bucket=scope.BUCKET, Key=bundle.key)
             body = response["Body"]
-            require(response["Metadata"] == bundle.metadata(expected), "原对象来源或摘要元数据不符")
-            data = body.read()
+            require(response["Metadata"] == bundle.metadata(expected), "元数据不符")
+            size = response.get("ContentLength")
+            scope.remaining(scope.MAX_BYTES, size)
+            data = body.read(size + 1)
         except interrupted:
             if attempt == 2:
                 raise
         else:
-            require(len(data) == response["ContentLength"] and digest(data) == expected, "原对象长度或摘要不符")
+            require(len(data) == size and digest(data) == expected, "原对象长度或摘要不符")
             return data
         finally:
             if body is not None:
@@ -172,9 +177,16 @@ def read_zip(store, bundle, expected, interrupted):
 
 def unpack(data, bundle):
     with ZipFile(BytesIO(data)) as archive:
-        names = [scope.member_name(e) for e in archive.infolist()]
-        require(sorted(names) == sorted(filenames(bundle.tag)), "ZIP 附件缺失、重复或未知")
-        files = {name: archive.read(name) for name in names}
+        entries = archive.infolist()
+        names = [scope.member_name(e) for e in entries]
+        require(sorted(names) == sorted(filenames(bundle.tag)), "ZIP 附件异常")
+        scope.remaining(scope.MAX_BYTES, sum(e.file_size for e in entries))
+        files = {}
+        for entry in entries:
+            with archive.open(entry) as stream:
+                data = stream.read(entry.file_size + 1)
+                require(len(data) == entry.file_size, "附件不完整")
+                files[entry.filename] = data
     verify(files, bundle.tag, bundle.revision)
     return files
 
@@ -194,7 +206,7 @@ def evidence(env, bundle, expected):
 
 def local_bundle(env, bundle, store, interrupted):
     name = f"duankou-{bundle.run}-{bundle.attempt}.zip"
-    require(Path(env["RUNNER_TEMP"]).is_absolute(), "缺少受信临时目录")
+    require(Path(env["RUNNER_TEMP"]).is_absolute(), "临时目录错误")
     with ExitStack() as stack:
         root = scope.directory_fd(stack, scope.local_path(env["RUNNER_TEMP"]))
         if env["ARTIFACT_OP"] == "release-prepare":
@@ -261,7 +273,7 @@ def publish_directory(directory, files):
         def check_files(name):
             root = scope.local_path(directory.parent / name)
             require(samestat(root.lstat(), os.fstat(dest)) and set(os.listdir(dest)) == files.keys()
-                    and all(map(unchanged, written)), "发行目录或附件已变")
+                    and all(map(unchanged, written)), "附件已变")
 
         def verify_dir(name):
             check_files(name)
@@ -314,7 +326,7 @@ def run(store, env, uncertain, interrupted):
         return publish_directory(directory, files)
 
     require(op in ("release-prepare", "release-stage", "release-upload") and env["ARTIFACT_DAYS"] == "30",
-            "正式制品操作或保留期不符")
+            "操作或保留期不符")
     data = local_bundle(env, bundle, store, interrupted)
     if op == "release-prepare":
         return
@@ -326,7 +338,7 @@ def run(store, env, uncertain, interrupted):
                          ServerSideEncryption="AES256", ChecksumAlgorithm="SHA256")
     except uncertain + interrupted:
         settling = True
-        print("未收到上传回执，只读核验本次构建的原对象")
+        print("只读核验原对象")
     if op == "release-stage":
         return
     read_back(store, bundle, expected, interrupted, settling=settling)

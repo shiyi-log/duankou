@@ -1,4 +1,3 @@
-"""Shared offline workflow context and paginated in-memory object inventory."""
 from contextlib import contextmanager
 from itertools import product
 from pathlib import Path
@@ -58,13 +57,13 @@ class Inventory:
 
 class ArtifactTest(unittest.TestCase):
     case = unittest.TestCase.subTest
-    equal = unittest.TestCase.assertEqual
+    eq = equal = unittest.TestCase.assertEqual
     false = unittest.TestCase.assertFalse
     true = unittest.TestCase.assertTrue
     raises = unittest.TestCase.assertRaises
 
     def calls(self, mock, n):
-        self.equal(mock.call_count, n)
+        self.eq(mock.call_count, n)
 
     def absent(self, path):
         self.false(path.exists())
@@ -73,17 +72,16 @@ class ArtifactTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.folder = Path(directory.name).resolve()
-        self.source = self.folder / "build"
-        self.source.mkdir()
+        self.src = self.source = self.folder / "build"
+        self.src.mkdir()
         self.dest = self.folder / "output"
-        self.prefix = RUN_PREFIX
         self.outputs = self.folder / "outputs"
         self.env = dict(
             GITHUB_OUTPUT=str(self.outputs), GITHUB_SHA=SHA,
             GITHUB_REPOSITORY="shiyi-work/duankou", GITHUB_REPOSITORY_ID="1503368162",
             GITHUB_REF="refs/heads/main", GITHUB_EVENT_NAME="push", GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1",
             RUNNER_TEMP=str(self.folder), ARTIFACT_BUCKET=BUCKET, ARTIFACT_REGION="ap-southeast-1", ARTIFACT_DAYS="7",
-            ARTIFACT_PATH=str(self.source))
+            ARTIFACT_PATH=str(self.src))
         self.install(transfer, env=self.env)
         self.sleep = Mock()
 
@@ -123,7 +121,7 @@ class ArtifactTest(unittest.TestCase):
             store = Mock(spec=type(self.store))
         with patch.object(self, "store", store), self.expect(error, reason):
             yield store
-        self.equal(store.mock_calls, [])
+        self.eq(store.mock_calls, [])
 
     def check_scope(self, *operations):
         changes = dict(ARTIFACT_BUCKET="legacy-bucket", ARTIFACT_REGION="us-east-1",
