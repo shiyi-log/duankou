@@ -102,7 +102,6 @@ def inventory(store, bundle, *, present):
 
 
 def check_inventory(store, bundle, interrupted, present=False, settling=False):
-    # Restart an interrupted listing from page one. Only a lost PUT can settle.
     delays = (0, 1, 2, 4) if settling else (0, 1, 2)
     for delay in delays:
         if delay:
@@ -144,7 +143,7 @@ def pack(directory, bundle, expected):
     require(assets_digest(files, bundle.tag, bundle.revision) == expected, "构建摘要不符")
     result = BytesIO()
     with ZipFile(result, "w", compression=ZIP_DEFLATED) as archive:
-        # Bind even byte-identical builds to one PUT via a transport-only nonce.
+        # Separate identical builds.
         archive.comment = secrets.token_hex(16).encode("ascii")
         for name in sorted(files):
             archive.writestr(name, files[name])
@@ -218,35 +217,38 @@ def publish_directory(directory, files):
     with ExitStack() as handles, ExitStack() as cleanup:
         parent = scope.directory_fd(handles, directory.parent)
         staging, vault, owner = scope.private_dir(handles, parent, ".duankou-")
-        dest, written = None, {}
+        dest, owned, written = None, None, {}
 
-        def unchanged(key, partial=False):
+        def unchanged(key, held=None):
             fd, before = written[key]
-            now = os.lstat(key, dir_fd=dest)
-            return (samestat(now, before) and now.st_nlink == 1 and now.st_size == before.st_size
-                    and now.st_ctime_ns == before.st_ctime_ns and now.st_mtime_ns == before.st_mtime_ns
-                    and (now.st_size == len(files[key]) if not partial else
-                         os.pread(fd, len(files[key]) + 1, 0) == files[key][:now.st_size]))
+            now = os.lstat(held or key, dir_fd=vault if held else dest)
+            if not (samestat(now, before) and now.st_nlink == 1 and now.st_size == before.st_size
+                    and now.st_mtime_ns == before.st_mtime_ns):
+                return False
+            if held:
+                return now.st_size <= len(files[key]) and os.pread(fd, now.st_size, 0) == files[key][:now.st_size]
+            return now.st_ctime_ns == before.st_ctime_ns
 
         def discard():
-            # Keep edited bundles.
-            if not samestat(os.lstat(staging, dir_fd=parent), owner):
+            if not scope.same(parent, staging, owner):
                 return
             if entries := os.listdir(vault):
-                if (entries != ["bundle"] or dest is None
-                        or not samestat(os.lstat("bundle", dir_fd=vault), os.fstat(dest))
-                        or set(os.listdir(dest)) != written.keys() or not all(unchanged(k, True) for k in written)):
+                if entries != ["bundle"] or not owned or not scope.same(vault, "bundle", owned):
+                    return
+                if dest is not None and (set(os.listdir(dest)) != written.keys() or not all(map(unchanged, written))):
                     return
                 for key in written:
-                    if not unchanged(key, True):
-                        return
-                    os.unlink(key, dir_fd=dest)
-                os.rmdir("bundle", dir_fd=vault)
+                    with scope.isolate(dest, key, vault) as held:
+                        require(unchanged(key, held), "附件已变")
+                        os.unlink(held, dir_fd=vault)
+                scope.remove_empty(vault, "bundle", owned)
             scope.remove_empty(parent, staging, owner)
 
         cleanup.callback(discard)
         os.mkdir("bundle", 0o700, dir_fd=vault)
+        owned = os.lstat("bundle", dir_fd=vault)
         dest = scope.directory_fd(handles, Path("bundle"), vault)
+        require(samestat(owned, os.fstat(dest)), "目录已变")
         for name, data in files.items():
             output = handles.enter_context(scope.new_file(dest, name))
             fd = output.fileno()
@@ -272,24 +274,18 @@ def publish_directory(directory, files):
         try:
             scope.rename_exclusive(vault, "bundle", parent, directory.name)
             verify_dir(directory.name)
-            require(samestat(os.lstat(staging, dir_fd=parent), owner), "暂存目录已变")
+            require(scope.same(parent, staging, owner), "暂存目录已变")
             removing = True
             scope.remove_empty(parent, staging, owner)
             check_files(directory.name)
             cleanup.pop_all()
         except BaseException:
-            # Restore a replacement caught during rename.
-            owned = os.fstat(dest)
-            try:
-                current = samestat(os.lstat(staging, dir_fd=parent), owner)
-            except FileNotFoundError:
-                removing, current = True, False
-            if removing and not current:
+            if not os.fstat(vault).st_nlink or removing and not scope.same(parent, staging, owner):
                 staging, vault, owner = scope.private_dir(handles, parent, ".duankou-")
             try:
-                if samestat(os.lstat(directory.name, dir_fd=parent), owned):
+                if scope.same(parent, directory.name, owned):
                     scope.rename_exclusive(parent, directory.name, vault, "bundle")
-                    if not samestat(os.lstat("bundle", dir_fd=vault), owned):
+                    if not scope.same(vault, "bundle", owned):
                         scope.rename_exclusive(vault, "bundle", parent, directory.name)
             except FileNotFoundError:
                 pass

@@ -485,12 +485,14 @@ class Recovery(ReleaseTest):
             (dest / "keep").write_bytes(b"new")
 
         def fail(name, *args, **kw):
+            if race == "open" and name == "bundle":
+                raise OSError("read")
             if dest.exists() and name in names:
                 if race == "read" or (race == "swap" and name == last):
                     replace()
                 if race == "gone":
                     dest.rename(old)
-                if race in reads:
+                if race in reads or race == "file":
                     raise OSError("read")
                 if name == last and race == "extra":
                     (dest / "extra").touch()
@@ -506,12 +508,18 @@ class Recovery(ReleaseTest):
                 (vault / "keep").touch()
             if a == dest.name and race == "move":
                 replace()
+            if race == "file" and a == first:
+                os.rename(a, "old", src_dir_fd=src, dst_dir_fd=src)
+                os.mkdir(a, dir_fd=src)
             move(src, a, dst, b)
+            if race == "gc" and a == vault.name and dest.exists():
+                raise KeyboardInterrupt("moved")
             if race == "lost" and b == dest.name:
                 raise KeyboardInterrupt("moved")
 
-        errors = {(OSError, "read"): reads, (RuntimeError, "已变"): ("swap", "extra", "edit", "stage"),
-                  (KeyboardInterrupt, "moved"): ("lost",)}
+        errors = {(OSError, "read"): ("open", *reads),
+                  (RuntimeError, "已变"): ("swap", "extra", "edit", "stage", "file"),
+                  (KeyboardInterrupt, "moved"): ("lost", "gc")}
         for (error, reason), race in variants(errors):
             root = self.folder / str(race)
             root.mkdir()
@@ -529,8 +537,12 @@ class Recovery(ReleaseTest):
                 self.true((vault / "keep").is_file())
                 self.check_assets(old / "bundle")
                 continue
-            if race in ("lost", None):
-                self.absent(vault)
+            self.false(list(root.glob(".gc-*")))
+            if race == "file":
+                self.true((vault / "bundle" / first).is_dir())
+                continue
+            if race in ("lost", "gc", "open", None):
+                self.false(vault.exists(), race)
             elif race == "extra":
                 self.true((vault / "bundle/extra").exists())
             elif race == "edit":

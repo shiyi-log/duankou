@@ -25,7 +25,7 @@ finally:
     sys.path.pop(0)
 
 env = os.environ
-TRANSPORT_ERRORS = (TimeoutError, ConnectionError)
+IO_ERRORS = (TimeoutError, ConnectionError)
 
 
 def check(ok, message):
@@ -35,11 +35,11 @@ def check(ok, message):
 
 def hash_stream(source):
     source.seek(0)
-    checksum = sha256()
+    digest = sha256()
     for chunk in iter(lambda: source.read(1024 * 1024), b""):
-        checksum.update(chunk)
+        digest.update(chunk)
     source.seek(0)
-    return checksum.hexdigest()
+    return digest.hexdigest()
 
 
 def member_parts(name):
@@ -103,16 +103,16 @@ def add_input(archive, path, relative, expected):
         before = os.fstat(fd)
         if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
             raise ValueError("Expected regular input with a single link")
-        checksum = sha256()
+        digest = sha256()
         tail = b""
         with archive.open(relative, "w", force_zip64=before.st_size >= zipfile.ZIP64_LIMIT) as target:
             for chunk in iter(lambda: source.read(1024 * 1024), b""):
                 window = tail + chunk
                 check(ARMOR_MARKER not in window, "Unexpected armored input")
                 tail = window[-(len(ARMOR_MARKER) - 1):]
-                checksum.update(chunk)
+                digest.update(chunk)
                 target.write(chunk)
-        check(checksum.hexdigest() == expected, "Unapproved content")
+        check(digest.hexdigest() == expected, "Unapproved content")
         after = os.fstat(fd)
         if (not samestat(before, scope.local_path(path).lstat())
                 or before.st_ctime_ns != after.st_ctime_ns or before.st_size != source.tell()):
@@ -144,16 +144,16 @@ def verify_upload(response, expected, size):
         check(response.get("Metadata") == expected, "Upload metadata mismatch")
         length = response.get("ContentLength")
         check(type(length) is int and length == size and length, "Upload length mismatch")
-        checksum = sha256()
+        digest = sha256()
         received = 0
         while True:
             chunk = body.read(1024 * 1024)
             check(isinstance(chunk, bytes) and received + len(chunk) <= size, "Invalid upload body")
             if not chunk:
                 break
-            checksum.update(chunk)
+            digest.update(chunk)
             received += len(chunk)
-        check(received == size and checksum.hexdigest() == expected["sha256"], "Upload checksum mismatch")
+        check(received == size and digest.hexdigest() == expected["sha256"], "Upload checksum mismatch")
     finally:
         body.close()
 
@@ -175,7 +175,7 @@ def confirm_upload(s3, bucket, key, expected, size, lost, interrupted):
         sleep(2 ** attempt)
 
 
-def upload(s3, bucket, prefix, tmp, uncertain=TRANSPORT_ERRORS, interrupted=TRANSPORT_ERRORS):
+def upload(s3, bucket, prefix, tmp, uncertain=IO_ERRORS, interrupted=IO_ERRORS):
     verify_destination(bucket, prefix)
     with tempfile.TemporaryFile(dir=tmp) as archive:
         send_bundle(s3, bucket, prefix, archive, uncertain, interrupted)
@@ -259,15 +259,15 @@ def stage_archive(archive, root, private, source, staged, folders, cleanup):
             with z.open(entry) as src, scope.new_file(source, slot) as dst:
                 inode = os.fstat(dst.fileno())
                 cleanup.callback(discard_staging, source, slot, inode, source)
-                checksum = sha256()
+                digest = sha256()
 
                 def write(chunk):
-                    checksum.update(chunk)
+                    digest.update(chunk)
                     if dst.write(chunk) != len(chunk):
                         raise OSError("Short staging write")
 
                 shutil.copyfileobj(src, SimpleNamespace(write=write))
-            staged[target] = slot, inode, entry.file_size, checksum.digest()
+            staged[target] = slot, inode, entry.file_size, digest.digest()
 
 
 def verify(parent, name, item, handles, links=1):
@@ -277,47 +277,35 @@ def verify(parent, name, item, handles, links=1):
     before = os.fstat(fd)
     if not samestat(before, inode) or before.st_size != size or before.st_nlink != links:
         raise ValueError("Changed output file")
-    checksum = sha256()
+    digest = sha256()
     while chunk := os.read(fd, min(size + 1, 1024 * 1024)):
-        checksum.update(chunk)
+        digest.update(chunk)
         size -= len(chunk)
-    if size or checksum.digest() != expected or os.fstat(fd).st_ctime_ns != before.st_ctime_ns:
+    if size or digest.digest() != expected or os.fstat(fd).st_ctime_ns != before.st_ctime_ns:
         raise ValueError("Changed output contents")
     return before
 
 
 def undo_output(parent, name, inode, vault, directory=False, item=None):
-    held = secrets.token_hex(16)
     try:
         if not samestat(os.stat(name, dir_fd=parent, follow_symlinks=False), inode):
             return
         if vault is None:
-            raise RuntimeError("Rollback unavailable: output still present")
-        scope.rename_exclusive(parent, name, vault, held)
-    except FileNotFoundError:
-        try:
-            current = os.lstat(name, dir_fd=parent)
-        except FileNotFoundError:
-            return
-        if samestat(current, inode):
-            raise RuntimeError("Rollback failed: output still present")
-        return
-    removed = False
-    try:
-        info = os.lstat(held, dir_fd=vault)
-        if samestat(info, inode):
-            # Check in-place edits too.
+            raise RuntimeError("Rollback unavailable")
+        with scope.isolate(parent, name, vault) as held:
+            info = os.lstat(held, dir_fd=vault)
+            if not samestat(info, inode):
+                raise FileNotFoundError
             if item:
                 with ExitStack() as handles:
                     verify(vault, held, item, handles, info.st_nlink)
             (os.rmdir if directory else os.unlink)(held, dir_fd=vault)
-            removed = True
+    except FileNotFoundError:
+        if scope.same(parent, name, inode):
+            raise RuntimeError("Rollback failed")
     except OSError as error:
         if not directory or error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
             raise
-    finally:
-        if not removed:
-            scope.rename_exclusive(vault, held, parent, name)
 
 
 def discard_staging(*args):
@@ -332,17 +320,10 @@ def commit_download(dest, root, source, staged, cleanup, staging, private, vault
     folders = {}
 
     def rearm():
-        # rmdir may raise after removal.
         nonlocal vault
         name, info = private, os.fstat(vault)
-        previous, vault = vault, None
-        try:
-            same = samestat(os.lstat(name, dir_fd=root), info)
-        except FileNotFoundError:
-            same = False
-        if same:
-            vault = previous
-        else:
+        if not scope.same(root, name, info):
+            vault = None
             name, vault, info = scope.private_dir(guard, root)
         guard.callback(scope.remove_empty, root, name, info)
 
@@ -532,7 +513,7 @@ def main():
     if env["ARTIFACT_OP"] == "upload":
         from boto3.exceptions import S3UploadFailedError
         wrapped = S3UploadFailedError
-    errors = TRANSPORT_ERRORS + (ConnectionClosedError, ReadTimeoutError, ConnectTimeoutError,
+    errors = IO_ERRORS + (ConnectionClosedError, ReadTimeoutError, ConnectTimeoutError,
                                  EndpointConnectionError, ResponseStreamingError, IncompleteReadError)
     run(storage(client, wrapped), errors, errors)
 
@@ -620,7 +601,7 @@ def storage(client, wrapped=()):
     return reader
 
 
-def run(s3, uncertain=TRANSPORT_ERRORS, interrupted=TRANSPORT_ERRORS):
+def run(s3, uncertain=IO_ERRORS, interrupted=IO_ERRORS):
     prefix = scope.run_prefix(env)
     op = env["ARTIFACT_OP"]
     if op in RELEASE_IO + ("release-check", "release-prepare"):

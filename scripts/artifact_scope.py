@@ -1,6 +1,6 @@
 """Shared S3 scope."""
 
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 import ctypes
 import os
 import sys
@@ -86,18 +86,33 @@ def rename_exclusive(src_fd, src_name, dst_fd, dst_name):
         raise OSError(code, os.strerror(code))
 
 
-def remove_empty(root, name, info):
-    # Isolate the entry before inspecting it. Never rmdir the exposed name.
-    held = ".gc-" + secrets.token_hex(16)
-    rename_exclusive(root, name, root, held)
+def same(root, name, info):
     try:
-        if not os.path.samestat(os.lstat(held, dir_fd=root), info):
+        return os.path.samestat(os.lstat(name, dir_fd=root), info)
+    except FileNotFoundError:
+        return False
+
+
+@contextmanager
+def isolate(root, name, vault):
+    held = ".gc-" + secrets.token_hex(16)
+    try:
+        rename_exclusive(root, name, vault, held)
+        yield held
+    except BaseException:
+        try:
+            os.lstat(name, dir_fd=root)
+        except FileNotFoundError:
+            with suppress(FileNotFoundError):
+                rename_exclusive(vault, held, root, name)
+        raise
+
+
+def remove_empty(root, name, info):
+    with isolate(root, name, root) as held:
+        if not same(root, held, info):
             raise ValueError("Directory replaced")
         os.rmdir(held, dir_fd=root)
-    except BaseException:
-        with suppress(FileNotFoundError):
-            rename_exclusive(root, held, root, name)
-        raise
 
 
 def new_file(parent, name):
