@@ -927,7 +927,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertEqual(self.writes[-1]["state"], "pending")
 
     def test_nested_rotation_and_costly_tips(self):
-        for total, count, rounds, blocked in ((64, 5, 4, True), (32, 500, 300, False)):
+        for total, count, rounds, blocked in ((64, 5, 4, True), (32, 500, 448, True), (32, 500, 300, False)):
             tips = [f"{i:040x}" for i in range(total)]
             status = dict(contexts=[dict(context=review.CONTEXT, state="PENDING")])
             nodes = [dict(id=h, beforeCommit=dict(oid=h, status=status)) for h in tips]

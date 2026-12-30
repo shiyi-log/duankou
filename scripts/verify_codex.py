@@ -773,12 +773,15 @@ def previous_heads(pr, events):
                 cursors[field] = info["endCursor"]
 
 
-def ancestors(base, tip):
+def ancestors(base, tip, first=None):
     require(re.fullmatch("[0-9a-f]{40}", tip), "旧提交无效")
     seen, total = set(), None
     for number in range(1, 1001):
-        reserve()
-        part = read(f"/compare/{base}...{tip}?per_page=100&page={number}")
+        if number == 1 and first is not None:
+            part = first
+        else:
+            reserve()
+            part = read(f"/compare/{base}...{tip}?per_page=100&page={number}")
         require(part["base_commit"]["sha"] == base, "祖先基线不符")
         count = part["total_commits"]
         require(type(count) is int and total in (None, count), "祖先数量已变")
@@ -844,10 +847,22 @@ def retire_previous(pr):
             break
         completed.append(part[:length])
         tips = tips[length:]
+    first_pages = {}
     final_batch = bool(tips and completed)
     if blocked:
         span = max(1, (len(tips)+31)//32)
         tips = rotate(tips)
+        # 失败不能写进度。先测量本组成本，过大的组按单个目标轮转。
+        for tip in tips:
+            try:
+                reserve()
+                first_pages[tip] = read(f"/compare/{base}...{tip}?per_page=100&page=1")
+            except Exception:
+                incomplete = True
+        if sum(p["total_commits"] for p in first_pages.values()) > 1000:
+            tip = tips[offset(len(tips), span)]
+            span *= len(tips)
+            tips = [tip]
     elif not tips and completed:
         span = len(completed)
         tips = completed[offset(span)]
@@ -855,7 +870,7 @@ def retire_previous(pr):
     volume = 0
     for tip in tips[:32]:
         try:
-            for row in ancestors(base, tip):
+            for row in ancestors(base, tip, first_pages.get(tip)):
                 collect((row,))
                 volume += 1
             scanned.append(tip)
