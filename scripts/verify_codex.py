@@ -975,8 +975,10 @@ def retire_previous(pr, outer):
         start = (offset(groups, span) * width + offset(width, span * groups)) % len(queue)
         queue = queue[start:] + queue[:start]
     group = queue[:width]
-    # 已核完的批次先留一轮给当前候选，之后再轮查延迟回写。
-    refresh = [] if not group and markers and batch_suffix(markers[0]) in verified else rotate(cached, 1, span)
+    # 进度标记可能不被消费。草稿持续轮查，待审 PR 至多隔一轮刷新。
+    ready = eligible(pr)
+    defer = ready and not group and markers and batch_suffix(markers[0]) in verified
+    refresh = [] if defer and not offset(2, span) else rotate(cached, 1, span * (2 if ready else 1))
     lookups = list(dict.fromkeys(group + refresh))
 
     # 成功线索与普通提交分别记录，避免新线索挤掉普通提交的进度。
