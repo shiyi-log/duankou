@@ -739,7 +739,7 @@ def previous_heads(pr, events):
                         for row in part["commits"]:
                             require(row["sha"] not in seen, "祖先页重复")
                             seen.add(row["sha"])
-                            yield dict(oid=row["sha"])
+                            yield dict(oid=row["sha"], node=row.get("node_id"))
                         if len(seen) == part["total_commits"] and tip in seen:
                             break
                     else:
@@ -788,6 +788,14 @@ def retire_previous(pr):
         if not any(actions(s) and all(s.get(k) == v for k, v in mark.items()) for s in markers):
             checkpoint, unknown = mark, group
             break
+        # compare 没有状态，复用旧进度前批量回查这些祖先。
+        extra = [h for h in group if "node" in heads[h]]
+        if extra:
+            query = "query($ids:[ID!]!){nodes(ids:$ids){... on Commit{oid status{contexts{context state}}}}}"
+            data = call("graphql", dict(query=query, variables=dict(ids=[heads[h]["node"] for h in extra])))
+            rows = data["data"]["nodes"]
+            require(not data.get("errors") and [r["oid"] for r in rows] == extra, "祖先状态缺失")
+            known.extend(r["oid"] for r in rows if r["status"] and not no_success(r))
         unknown = unknown[64:]
     for head in known + unknown:
         key = Candidate(n, base, head, "")
@@ -826,13 +834,15 @@ def retire_previous(pr):
     if checkpoint:
         key = Candidate(n, base, source, "")
         last = latest(key)
-        require(not last or (last["state"] in ("pending", "success") and (owner(last) or actions(last))), "保留旧阻断")
         current = read(f"/pulls/{n}")
         if current["head"]["sha"] != source:
             change = CandidateChanged("核验期间换源", confirmed_candidate(current))
             change.detail = detail_key(current)
             raise change
         require(eligible(current), "PR 已变")
+        key = confirmed_candidate(current) or key
+        if last and last["state"] == "failure":
+            require(actions(last) and key.merge and not blocker(key, markers), "保留旧阻断")
         revoke(key, current, last, checkpoint)
         raise ValueError("等待下批历史核验")
     return observed, unconfirmed

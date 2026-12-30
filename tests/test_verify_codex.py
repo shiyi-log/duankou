@@ -165,6 +165,8 @@ class VerifyCodexTests(unittest.TestCase):
 
     def github(self, route, payload=None):
         if route == "graphql":
+            if "ids" in payload["variables"]:
+                return dict(data=dict(nodes=[self.ancestor]))
             if "beforeCommit" in payload["query"]:
                 return {"data": {"repository": {"pullRequest": self.past}}}
             report = "id" in payload["variables"]
@@ -678,11 +680,18 @@ class VerifyCodexTests(unittest.TestCase):
         self.past["commits"] = dict(nodes=nodes, pageInfo=dict(hasNextPage=False))
         for row in nodes:
             self.data[status_path(row["commit"]["oid"])] = []
+        self.seed("failure", candidate=ALTERNATE)
         self.assertScan(1)
         self.assertTrue(all(s["state"] == "pending" for s in self.writes))
         with patch.dict(self.statuses[1], creator=OWNER):
             self.assertScan(1)
-        self.assertScan(0)
+        lost = nodes[0]["commit"]
+        lost["node"] = "prior"
+        status = dict(contexts=[dict(context=review.CONTEXT, state="SUCCESS")])
+        self.ancestor = dict(lost, status=status)
+        with self.track_heads({lost["oid"]: [saved()]}) as posts:
+            self.assertScan(0)
+            self.assertEqual(posts[lost["oid"]], [review.shared_pending(lost["oid"])])
         self.assertRenewal()
         self.check_replayed_summaries()
 
