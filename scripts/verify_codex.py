@@ -433,11 +433,13 @@ def write_status(c, desired, last, expected=None):
     require(all(saved.get(k) == v for k, v in desired.items()) and actions(saved)
             and after and after[0]["id"] == saved["id"], "无法确认回写结果")
     if after[1:] != before:
-        if desired["state"] != "failure" and blocker(c, after):
+        blocked = blocker(c, after)
+        if desired["state"] == "success" or (blocked and desired["state"] != "failure"):
+            restore = failure if blocked else c.status("pending", renew=True)
             verify_base(c)
             require(latest(c) == after[0], "恢复阻断前状态已变")
-            restored = call(route, failure)
-            require(actions(restored) and restored["state"] == "failure"
+            restored = call(route, restore)
+            require(actions(restored) and all(restored.get(k) == v for k, v in restore.items())
                     and latest(c)["id"] == restored["id"], "无法恢复并发阻断")
         raise CandidateChanged("回写期间审查历史已变")
 
@@ -702,11 +704,24 @@ def priority(commit):
     return bool(states)
 
 
+def reserve():
+    require(remaining > 110 and monotonic() + 100 < deadline, "预留撤销额度")
+
+
+def rotate(items):
+    if not items:
+        return []
+    run = int(os.environ.get("GITHUB_RUN_NUMBER", "1"))
+    start = (run - 1) % ((len(items) + 31) // 32) * 32
+    return items[start:start + 32]
+
+
 def previous_heads(pr, events):
     n, base, source = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
     tips = set()
     cursors = {"commits": None, "pushes": None}
     while cursors:
+        reserve()
         data = call("graphql", {"query": PRIOR, "variables": dict(cursors, number=n)})
         require(not data.get("errors"), "无法查询旧提交")
         snapshot = data["data"]["repository"]["pullRequest"]
@@ -729,6 +744,7 @@ def previous_heads(pr, events):
                     require(re.fullmatch("[0-9a-f]{40}", tip), "旧提交无效")
                     seen, total = set(), None
                     for number in range(1, 1001):
+                        reserve()
                         part = read(f"/compare/{base}...{tip}?per_page=100&page={number}")
                         require(part["base_commit"]["sha"] == base, "祖先基线不符")
                         count = part["total_commits"]
@@ -774,7 +790,7 @@ def retire_previous(pr):
         incomplete = True
     # 只缓存查不到同名状态的批次。发现成功线索时始终重新核对完整绑定。
     key = Candidate(n, base, source, "")
-    known, unknown = [], []
+    known, unknown, cached = [], [], []
     for head, item in heads.items():
         urgent = priority(item)
         if urgent is not None:
@@ -791,10 +807,7 @@ def retire_previous(pr):
         if not any(actions(s) and all(s.get(k) == v for k, v in mark.items()) for s in markers):
             # 已有失败时不能用进度覆盖它。按工作流序号轮查后批，仅做撤销。
             if markers and markers[0]["state"] == "failure":
-                tail = unknown[64:]
-                run = int(os.environ.get("GITHUB_RUN_NUMBER", "1"))
-                start = (run - 1) % ((len(tail) + 31) // 32) * 32
-                group.extend(tail[start:start + 32])
+                group.extend(rotate(unknown[64:]))
             checkpoint, unknown = mark, group
             break
         # compare 没有状态，复用旧进度前批量回查这些祖先。
@@ -802,6 +815,7 @@ def retire_previous(pr):
         if extra:
             try:
                 query = "query($ids:[ID!]!){nodes(ids:$ids){... on Commit{oid status{contexts{context state}}}}}"
+                reserve()
                 ids = [heads[h]["node"] for h in extra]
                 data = call("graphql", dict(query=query, variables=dict(ids=ids)))
                 rows = data["data"]["nodes"]
@@ -815,8 +829,12 @@ def retire_previous(pr):
             except Exception:
                 known.extend(extra)
                 incomplete = True
+        cached.extend(group)
         unknown = unknown[64:]
-    for head in known + unknown:
+    for head in dict.fromkeys(known + unknown + rotate(cached)):
+        if remaining < 20 or monotonic() + 45 >= deadline:
+            incomplete = True
+            break
         key = Candidate(n, base, head, "")
         try:
             last = latest(key)
@@ -845,10 +863,12 @@ def retire_previous(pr):
                 incomplete = True
             seen = None if from_list else confirmed_candidate(current)
             if seen:
-                require(observed in (None, seen), "清理历史期间候选已变")
+                incomplete |= observed not in (None, seen)
                 observed = seen
-            elif observed is None and eligible(current):
-                unconfirmed = current
+            elif eligible(current):
+                if observed and listed_candidate(current) not in (None, observed):
+                    incomplete = True
+                unconfirmed = unconfirmed or current
     require(not incomplete, "旧状态不完整")
     if checkpoint:
         key = Candidate(n, base, source, "")
