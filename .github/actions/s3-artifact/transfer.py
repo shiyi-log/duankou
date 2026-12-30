@@ -84,6 +84,9 @@ def files(paths):
             yield f, relative
 
 
+ARMOR_MARKER = b"-----BEGIN "
+
+
 def add_input(archive, path, relative):
     # Re-open every component without following links. Inspect the bytes actually archived.
     with ExitStack() as stack:
@@ -98,9 +101,9 @@ def add_input(archive, path, relative):
         with archive.open(relative, "w", force_zip64=before.st_size >= zipfile.ZIP64_LIMIT) as target:
             for chunk in iter(lambda: source.read(1024 * 1024), b""):
                 window = tail + chunk
-                if b"-----BEGIN " in window:
+                if ARMOR_MARKER in window:
                     raise ValueError("Unexpected armored input")
-                tail = window[-128:]
+                tail = window[-(len(ARMOR_MARKER) - 1):]
                 target.write(chunk)
         after = os.fstat(fd)
         if (not os.path.samestat(before, scope.local_path(path).lstat())

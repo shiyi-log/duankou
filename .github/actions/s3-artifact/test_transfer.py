@@ -122,6 +122,17 @@ class Transfer(Workflow):
             self.send()
         self.assertFalse(self.objects or self.outputs.exists())
 
+    def test_armored_marker_at_every_read_boundary(self):
+        # Only a synthetic prefix. Include both unsplit placements and all ten splits.
+        marker = b"-----BEGIN "
+        for before in range(len(marker) + 1):
+            with self.subTest(bytes_before_boundary=before):
+                self.source_file(b"." * (1024 * 1024 - before) + marker + b"fixture")
+                with patch.object(self.store, "upload_file", side_effect=AssertionError):
+                    with self.assertRaisesRegex(ValueError, "armored input"):
+                        self.send()
+                self.assertFalse(self.objects or self.outputs.exists())
+
     def test_input_changed_after_selection(self):
         src = self.source_file()
         other = self.folder / "other"
