@@ -558,7 +558,14 @@ class Recovery(Workflow):
 
     def test_unknown_names_never_opened(self):
         (self.source / "unknown").write_text("fixture")
-        with patch.object(type(self.source), "read_bytes", side_effect=AssertionError("unapproved read")):
+        open_fd = os.open
+
+        def directory_only(name, flags, **kw):
+            self.assertTrue(flags & os.O_DIRECTORY)
+            return open_fd(name, flags, **kw)
+
+        with patch.object(os, "open", directory_only), patch.object(type(self.source), "read_bytes",
+                                                                  side_effect=AssertionError("unapproved read")):
             self.rejected("upload")
         self.assertFalse(self.store.puts)
 
