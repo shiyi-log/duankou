@@ -345,15 +345,22 @@ def after_cutoff(timestamp, threshold):
         return False
 
 
-def needs_return_marker(c, evidence, marker):
-    # 强制回退后可普通快进返回，时间线没有这次快进的时间。
-    # 此时用返回后首次确认候选的待审记录为界，拒绝途中完成的审查。
+def needs_return_marker(c, evidence, marker, records):
+    # 强推后普通快进返回，按首次确认候选时间重审。
     if evidence is None or not evidence.forces:
         return False
     event = evidence.forces[0]
     if (event["afterCommit"] or {}).get("oid") == c.head:
         return False
-    return not marker or not after_cutoff(marker.get("created_at"), event["createdAt"])
+    if marker and after_cutoff(marker.get("created_at"), event["createdAt"]):
+        return False
+    # 首轮核验中断也保留同一候选的待审时间。
+    for row in records:
+        if not matches(c, row):
+            break
+        if written(row, c.status("pending")) and after_cutoff(row.get("created_at"), event["createdAt"]):
+            return not fresh_code_review(c, evidence, row["created_at"])
+    return True
 
 
 def unique_head(c, prior=None, *, check_merge=True):
@@ -484,9 +491,12 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), undo=F
     try:
         saved = call(route, desired)
     except Exception:
-        if desired["state"] == "pending":
+        if undo and snapshot() == before:
+            saved = call(route, desired)
+        elif desired["state"] == "pending":
             raise
-        saved = None
+        else:
+            saved = None
     try:
         after = snapshot()
         require(after and written(after[0], desired) and
@@ -531,7 +541,7 @@ def decide(c, records):
     marker, changed = cutoff(c, records)
     result = receipt(c)
     state, evidence = result
-    returned = needs_return_marker(c, evidence, marker)
+    returned = needs_return_marker(c, evidence, marker, records)
     if blocked:
         state = "failure"
     elif changed or returned or (marker and state in ("success", "failure")
@@ -554,11 +564,16 @@ def decide(c, records):
     if unchanged:
         return "unchanged"
     saved = write_status(c, desired, prior, records, recheck_cost=(before - remaining, monotonic() - started))
+    interrupted = False
     try:
-        confirm_candidate(c)
-        if state == "success":
-            require_unique(unique_head(c))
-            require(receipt(c) == result, "回写后审查摘要已变")
+        with hold_back(10, 55):
+            confirm_candidate(c)
+            if state == "success":
+                require_unique(unique_head(c))
+                require(receipt(c) == result, "回写后审查摘要已变")
+    except (TimeoutError, subprocess.SubprocessError):
+        interrupted = True
+        raise
     finally:
         if state == "success":
             try:
@@ -566,6 +581,8 @@ def decide(c, records):
             except Exception:
                 write_status(c, c.status("pending", renew=True), saved, records, undo=True)
                 raise
+            if interrupted:
+                write_status(c, c.status("pending"), saved, records, undo=True)
     return state
 
 
