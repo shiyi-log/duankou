@@ -853,13 +853,18 @@ def retire_previous(pr):
         span = max(1, (len(tips)+31)//32)
         tips = rotate(tips)
         # 失败不能写进度。先测量本组成本，过大的组按单个目标轮转。
+        cost = 0
         for tip in tips:
             try:
                 reserve()
-                first_pages[tip] = read(f"/compare/{base}...{tip}?per_page=100&page=1")
+                page = read(f"/compare/{base}...{tip}?per_page=100&page=1")
+                count = page["total_commits"]
+                require(type(count) is int and count >= 0, "无效数量")
+                cost += count
+                first_pages[tip] = page
             except Exception:
                 incomplete = True
-        if sum(p["total_commits"] for p in first_pages.values()) > 1000:
+        if cost > 1000:
             tip = tips[offset(len(tips), span)]
             span *= len(tips)
             tips = [tip]

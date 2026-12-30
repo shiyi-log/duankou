@@ -926,6 +926,17 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertEqual(posts[MOVED.head], [review.shared_pending(MOVED.head)])
         self.assertEqual(self.writes[-1]["state"], "pending")
 
+    def test_missing_counts_keep_revocations(self):
+        self.seed("failure")
+        tip = MOVED.head
+        self.past["pushes"] = dict(nodes=[dict(id="f", beforeCommit=dict(oid=tip))], pageInfo=dict(hasNextPage=False))
+        for page in ({}, dict(total_commits=None)):
+            self.data[f"/compare/{C.base}...{tip}?per_page=100&page=1"] = page
+            with self.track_heads({tip: [saved()]}) as posts:
+                self.assertScan(1)
+                self.assertEqual(posts[tip], [review.shared_pending(tip)])
+        self.assertFalse(self.writes)
+
     def test_nested_rotation_and_costly_tips(self):
         for total, count, rounds, blocked in ((64, 5, 4, True), (32, 500, 448, True), (32, 500, 300, False)):
             tips = [f"{i:040x}" for i in range(total)]
