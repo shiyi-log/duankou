@@ -306,8 +306,16 @@ def undo_output(parent, name, identity, quarantine, directory=False):
     try:
         if not os.path.samestat(os.stat(name, dir_fd=parent, follow_symlinks=False), identity):
             return
+        if quarantine is None:
+            raise RuntimeError("Rollback unavailable: output still present")
         scope.rename_exclusive(parent, name, quarantine, held)
     except FileNotFoundError:
+        try:
+            current = os.lstat(name, dir_fd=parent)
+        except FileNotFoundError:
+            return
+        if os.path.samestat(current, identity):
+            raise RuntimeError("Rollback failed: output still present")
         return
     removed = False
     try:
@@ -330,8 +338,23 @@ def discard_staging(*args):
         raise
 
 
-def commit_download(dest, root, source, staged, cleanup, staging, quarantine, guard):
+def commit_download(dest, root, source, staged, cleanup, staging, private, quarantine, guard):
     folders = {}
+
+    def rearm():
+        # rmdir may have succeeded before raising. Reuse only a live binding.
+        nonlocal quarantine
+        name, info = private, os.fstat(quarantine)
+        previous, quarantine = quarantine, None
+        try:
+            same = os.path.samestat(os.lstat(name, dir_fd=root), info)
+        except FileNotFoundError:
+            same = False
+        if same:
+            quarantine = previous
+        else:
+            name, quarantine, info = private_dir(guard, root)
+        guard.callback(remove_empty, root, name, info)
 
     def open_parent(path, create=False):
         # Keep identities, not a descriptor per directory. Recheck every hop.
@@ -446,6 +469,8 @@ def commit_download(dest, root, source, staged, cleanup, staging, quarantine, gu
             pass
         else:
             raise ValueError("Staging directory not removed")
+        rollback.callback(rearm)
+        guard.close()
         verified = {}
         for target, item in staged.items():
             with ExitStack() as handles:
@@ -456,7 +481,6 @@ def commit_download(dest, root, source, staged, cleanup, staging, quarantine, gu
             current = scope.local_path(target).lstat()
             if not os.path.samestat(before, current) or current.st_ctime_ns != before.st_ctime_ns:
                 raise ValueError("Changed output path")
-        guard.close()
         rollback.pop_all()
 
 
@@ -503,7 +527,7 @@ def download(s3, bucket, prefix, tmp):
                     cleanup.callback(discard_staging, root, tmp_name, info, quarantine, True)
                 stage_archive(archive, dest if flat else dest / label, (staging, dest / private),
                               source, staged, folders, cleanup)
-        commit_download(dest, root, source, staged, cleanup, staging, quarantine, guard)
+        commit_download(dest, root, source, staged, cleanup, staging, private, quarantine, guard)
     for key in objects.values():
         print("Verified " + key)
 

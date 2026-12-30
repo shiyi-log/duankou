@@ -753,16 +753,17 @@ class Transfer(ArtifactTest):
 
     def test_cleanup_failure_rolls_back_batch(self):
         self.put_zip("one", "two")
-        move = transfer.scope.rename_exclusive
-        for mode in ("link", "directory", "replace", "edit", "extra"):
-            self.fresh_destination(mode)
+        move, remove = transfer.scope.rename_exclusive, os.rmdir
+        for case in ("link", "directory", "replace", "edit", "extra", "final-lost", "final-edit", "final-replace"):
+            self.fresh_destination(case)
+            final, _, mode = case.rpartition("-")
             first, second = self.dest / "one", self.dest / "two"
             triggered = False
 
             def interrupt(src, name, dst, held):
                 nonlocal triggered
                 target = name == "1" if mode == "link" else len(name) == 32
-                if target and not triggered and first.exists() and second.exists():
+                if not final and target and not triggered and first.exists() and second.exists():
                     triggered = True
                     if mode == "replace":
                         self.source_file(b"keep").replace(first)
@@ -774,9 +775,24 @@ class Transfer(ArtifactTest):
                         raise OSError("cleanup")
                 move(src, name, dst, held)
 
-            with self.subTest(mode=mode):
-                error = ValueError if mode in ("edit", "extra") else OSError
-                with patch("transfer.scope.rename_exclusive", interrupt), patch("builtins.print") as log:
+            def finish(name, *, dir_fd):
+                nonlocal triggered
+                remove(name, dir_fd=dir_fd)
+                if final and not triggered and os.path.samestat(os.fstat(dir_fd), self.dest.stat()):
+                    triggered = True
+                    if mode == "lost":
+                        raise TimeoutError("removed")
+                    if mode == "edit":
+                        first.write_bytes(b"bad")
+                    else:
+                        self.source_file(b"keep").replace(first)
+
+            with self.subTest(case=case):
+                error = ValueError if case in ("edit", "extra", "final-edit", "final-replace") else OSError
+                if case == "final-lost":
+                    error = TimeoutError
+                with patch("transfer.scope.rename_exclusive", interrupt), patch("os.rmdir", finish), \
+                        patch("builtins.print") as log:
                     with self.assertRaises(error):
                         self.receive()
                     log.assert_not_called()
