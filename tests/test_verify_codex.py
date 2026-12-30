@@ -141,7 +141,7 @@ def summary(code=CLEAN, security=DISABLED):
 
 
 class GitHubTests(unittest.TestCase):
-    def test_scan_budget_stops_before_call(self):
+    def test_request_budget(self):
         with environment(GH_TOKEN="offline"), mock_gate("remaining", 1), \
                 patch("subprocess.run") as run:
             run.return_value.stdout = "{}"
@@ -393,7 +393,7 @@ class VerifyCodexTests(unittest.TestCase):
             self.one_of(WAIT, "unchanged")
         self.single(WAIT)
 
-    def test_verdict_requires_current_unambiguous_completion(self):
+    def test_verdict_schema(self):
         for body in ("👍", summary() * 2, summary().replace("v1 ", "v2 "), summary({}),
                      summary().replace('"status":', '"status":"failed","status":'),
                      summary(dict(CLEAN, commit_sha=C.base)), summary(dict(CLEAN, status="failed")),
@@ -402,13 +402,11 @@ class VerifyCodexTests(unittest.TestCase):
         self.eq(gate.verdict(summary(dict(CLEAN, has_any_findings=True)), C.head), FAIL)
         self.bad_security(dict(CLEAN, has_unresolved_findings=True))
 
-    def test_local_and_cloud_blockers(self):
-        self.seed(FAIL, writer=OWNER)
-        self.expect("local")
-        self.idle()
-        self.seed(writer=OWNER)
+    @cases(prior=(None, OK), lost=(False, True, "partial", "empty"))
+    def test_current_failure(self, prior, lost):
+        self.seed(prior, writer=OWNER)
         self.set_report(summary(dict(CLEAN, has_unresolved_findings=True)))
-        self.expect(FAIL)
+        self.scan(int(bool(lost)), self.race_post(lost=lost, state=FAIL))
         expected = C.status(FAIL)
         expected["target_url"] += "#since-0"
         self.eq(self.writes, [expected])
@@ -423,7 +421,7 @@ class VerifyCodexTests(unittest.TestCase):
                 gate.reconcile(7, C.head)
         self.idle()
 
-    def test_old_success_does_not_cover_another_candidate(self):
+    def test_success_scope(self):
         self.data[COMMENTS] = []
         for base, merge in (("d" * 40, C.merge), (C.base, "e" * 40)):
             old = Candidate(C.number, base, C.head, merge)
@@ -454,7 +452,10 @@ class VerifyCodexTests(unittest.TestCase):
             self.rescan(self.routes(data))
             self.pending()
 
-    def test_trusted_failures_cannot_be_overwritten(self):
+    def test_trusted_failures(self):
+        self.seed(FAIL, writer=OWNER)
+        self.expect("local")
+        self.idle()
         other = Candidate(8, C.base, C.head, "a" * 40)
         for writer, candidate in ((WRITER, C), (WRITER, ALT), (OWNER, C), (OWNER, other)):
             self.seed(FAIL, writer=writer, candidate=candidate)
@@ -908,7 +909,7 @@ class VerifyCodexTests(unittest.TestCase):
             list(gate.previous_heads(self.pr, []))
             read.assert_not_called()
 
-    def test_force_push_history_resumes_with_real_budget(self):
+    def test_force_push_budget(self):
         tips = [f"{i:040x}" for i in range(130)]
         calls = []
         for tip in tips:
@@ -997,7 +998,7 @@ class VerifyCodexTests(unittest.TestCase):
             self.last_status(OK)
             self.true(gate.remaining > 0)
 
-    def test_many_foreign_bindings_do_not_starve_current_review(self):
+    def test_foreign_bindings(self):
         self.foreign_history(0, 250, explicit=True)
 
     @cases(prior=(None, OK, WAIT, FAIL), budget=(18, 70, 120, 127))
@@ -1169,7 +1170,7 @@ class VerifyCodexTests(unittest.TestCase):
     def detail_reads(self, *items, then=DEFAULT):
         return replies({DETAIL: chain(items, repeat(then))})
 
-    def test_candidate_seen_while_retiring_an_earlier_commit(self):
+    def test_retirement_snapshot(self):
         commits = []
         for k, writer in (("e", WRITER), ("9", OWNER)):
             former = Candidate(7, C.base, k * 40, "d" * 40)
@@ -1305,7 +1306,7 @@ class VerifyCodexTests(unittest.TestCase):
 
     @cases(key=("has_any_findings", "has_unresolved_findings"),
            value=(0, 1, "false", "true", None, OMITTED, False, True))
-    def test_security_flags_must_be_boolean(self, key, value):
+    def test_boolean_security_flags(self, key, value):
         self.check_security_status(with_field(CLEAN, key, value), OK if value is False else WAIT)
 
     def check_stale_run(self):
@@ -1336,11 +1337,11 @@ class VerifyCodexTests(unittest.TestCase):
 
         self.rescan(stub("receipt", change_after_read))
 
-    def test_unchanged_success_rechecks_deleted_receipt(self):
+    def test_deleted_receipt(self):
         self.change_after_receipt(lambda: self.data.update({COMMENTS: []}))
         self.single(WAIT)
 
-    def test_recheck_success_and_ownership(self):
+    def test_recheck_owner(self):
         self.change_after_receipt(self.switch)
         self.one_renewal(gate.candidate(7))
         self.restore_sha()
@@ -1512,7 +1513,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.scan(1, race, self.routes({COMMENTS: []}), timeout_at("withdraw"))
         self.states(WAIT, FAIL)
 
-    def test_concurrent_renewal_cannot_be_hidden_by_success(self):
+    def test_renewal_race(self):
         self.completed()
         self.scan(1, self.race_post(renewal(LATE, id=44)))
         self.renewed()
@@ -1841,7 +1842,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.eq(posts[final], [shared_pending(final)] if state == OK else [])
         self.eq(posts[middle], [] if prior else [shared_pending(middle)])
 
-    def test_unstable_source_stops_after_bounded_rechecks(self):
+    def test_unstable_source_limit(self):
         calls = 0
 
         def moving(path):
@@ -1953,11 +1954,11 @@ class VerifyCodexTests(unittest.TestCase):
                 self.scan(0, override(self.pr, change))
         self.idle()
 
-    def test_complete_security_review_requires_full_commit(self):
+    def test_security_sha(self):
         for sha in ("", C.head[:7], None, "z" * 40, OMITTED, C.base):
             self.bad_security(with_field(CLEAN, "commit_sha", sha))
 
-    def test_single_new_receipt_restores_withdrawn_candidate(self):
+    def test_restore_withdrawn(self):
         self.seed()
         gate.withdraw(self.pr)
         self.last_status(WAIT)

@@ -517,9 +517,10 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), guard=
                         break
             after = snapshot()
         require(written(after[0], desired) and (not saved or after[0]["id"] == saved["id"]), "回写未确认")
-        if saved and after[1:] == before and written(saved, desired):
-            return after[0]
-        if desired["state"] != OK:
+        if after[1:] == before:
+            if saved and written(saved, desired):
+                return after[0]
+        elif desired["state"] != OK:
             blocked = blocker(c, after)
             if desired["state"] != (FAIL if blocked else WAIT):
                 if not blocked:
