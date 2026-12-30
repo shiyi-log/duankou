@@ -467,6 +467,8 @@ def reject_redirect(response, **kwargs):
 
 def main():
     scope.run_prefix(env)
+    if env["ARTIFACT_OP"] == "release-prepare":
+        return run(None)
     sys.path.insert(0, env["ARTIFACT_LIB"])
     import boto3
     from botocore.config import Config
@@ -533,9 +535,8 @@ def storage(client, wrapped=()):
 
         return SimpleNamespace(upload_file=upload_file, get_object=get_object)
     reader = client(5)
-    if env["ARTIFACT_OP"] == "release-upload":
+    if env["ARTIFACT_OP"] in ("release-upload", "release-stage", "release-recover"):
         from contextlib import contextmanager
-        writer = client(1)
 
         @contextmanager
         def service(store, operation):
@@ -563,6 +564,9 @@ def storage(client, wrapped=()):
                     yield from reader.get_paginator(name).paginate(**request)
             return SimpleNamespace(paginate=paginate)
 
+        if env["ARTIFACT_OP"] == "release-recover":
+            return SimpleNamespace(get_paginator=paginator, get_object=get_object)
+        writer = client(1)
         return SimpleNamespace(get_paginator=paginator, get_object=get_object, put_object=put_object)
     protect_writes(reader)
     return reader
@@ -570,7 +574,8 @@ def storage(client, wrapped=()):
 
 def run(s3, uncertain=TRANSPORT_ERRORS, interrupted=TRANSPORT_ERRORS):
     prefix = scope.run_prefix(env)
-    if env["ARTIFACT_OP"] in ("release-check", "release-upload", "release-download"):
+    if env["ARTIFACT_OP"] in ("release-check", "release-prepare", "release-stage", "release-recover",
+                              "release-upload", "release-download"):
         return release_handoff.run(s3, env, uncertain, interrupted)
     bucket = scope.BUCKET
     op = env["ARTIFACT_OP"]

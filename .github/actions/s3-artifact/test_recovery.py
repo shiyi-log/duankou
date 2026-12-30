@@ -5,6 +5,7 @@ import io
 import os
 import json
 import sys
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import DEFAULT, Mock, patch
 from zipfile import ZipFile
@@ -89,8 +90,20 @@ class Recovery(Workflow):
         self.env.update(GITHUB_EVENT_NAME="workflow_dispatch", RELEASE_TAG=TAG, REVISION=SHA,
                         ARTIFACT_NAME=NAME, ARTIFACT_DAYS="30")
 
+    def prepare(self):
+        # Each simulated build has its own runner. Only step outputs cross jobs.
+        self.env["RUNNER_TEMP"] = tempfile.mkdtemp(dir=self.folder)
+        result = self.folder / "preparation"
+        result.unlink(missing_ok=True)
+        with patch.dict(self.env, ARTIFACT_OP="release-prepare", GITHUB_OUTPUT=str(result)):
+            transfer.main()
+        pinned = dict(line.split("=", 1) for line in result.read_text().splitlines())
+        self.env.update(ARTIFACT_ID=pinned["artifact-id"], EXPECTED_SHA256=pinned["artifact-sha256"])
+
     def execute(self, op, **values):
         with patch.dict(self.env, ARTIFACT_OP="release-" + op, **values):
+            if op == "upload":
+                self.prepare()
             transfer.run(transfer.storage(lambda _: self.store) if op == "upload" else self.store)
 
     def upload(self):
@@ -255,8 +268,12 @@ class Recovery(Workflow):
         self.store.meta = Mock()
         self.env.update(ARTIFACT_LIB="offline", ARTIFACT_OP="release-upload",
                         AWS_ACCESS_KEY_ID="mock", AWS_SECRET_ACCESS_KEY="mock", AWS_SESSION_TOKEN="mock")
+        def upload():
+            self.prepare()
+            transfer.main()
+
         with patch.dict(sys.modules, sdk), patch.object(sys, "path", sys.path[:]):
-            self.check_interrupted_stream(IncompleteReadError, transfer.main)
+            self.check_interrupted_stream(IncompleteReadError, upload)
         configs = sdk["botocore.config"].Config.call_args_list
         self.assertEqual([c.kwargs["retries"]["total_max_attempts"] for c in configs], [5, 1, 5, 1])
         hooks = self.store.meta.events.register_first
@@ -285,6 +302,7 @@ class Recovery(Workflow):
     def test_read_retries_do_not_repeat_put(self):
         self.env["ARTIFACT_OP"] = "release-upload"
         for failures in (1, 5):
+            self.prepare()
             self.store = Store()
             reader = Mock(exceptions=Store.exceptions, get_paginator=self.store.get_paginator)
             tries = []
@@ -359,6 +377,7 @@ class Recovery(Workflow):
 
         self.store.put_error = Interrupted()
         self.env["ARTIFACT_OP"] = "release-upload"
+        self.prepare()
         transfer.run(self.store, interrupted=(Interrupted,))
         self.assertOnePut()
         self.assertEqual(self.store.reads, [KEY])
@@ -449,9 +468,17 @@ class Recovery(Workflow):
 
         def fail(name, flags, *args, **kw):
             if self.dest.exists() and name in assets():
-                if race == "read":
+                if race == "read" or (race == "swap" and name == max(assets())):
                     replace()
-                raise OSError("read")
+                if race in ("read", "move", None):
+                    raise OSError("read")
+                if name == max(assets()) and race != "swap":
+                    path = self.dest / min(assets())
+                    if race == "extra":
+                        (self.dest / "extra").touch()
+                    else:
+                        path.write_bytes(b"x" * path.stat().st_size)
+                        os.utime(path, (1, 1))  # Also model a coarse filesystem clock.
             return real_open(name, flags, *args, **kw)
 
         def rename(src, a, dst, b):
@@ -459,13 +486,14 @@ class Recovery(Workflow):
                 replace()
             move(src, a, dst, b)
 
-        for race in ("read", "move", None):
+        for race in ("read", "move", "swap", "extra", "edit", None):
             self.dest = self.folder / str(race)
             self.env["ARTIFACT_PATH"] = str(self.dest)
+            error = OSError if race in ("read", "move", None) else RuntimeError
             with patch.object(os, "open", fail), patch.object(transfer.scope, "rename_exclusive", rename), \
-                    self.assertRaisesRegex(OSError, "read"):
+                    self.assertRaisesRegex(error, "read" if error is OSError else "已变"):
                 self.execute("download")
-            if race:
+            if race in ("read", "move", "swap"):
                 self.assertEqual((self.dest / "keep").read_bytes(), b"new")
                 (self.folder / "old").rename(self.folder / ("old-" + race))
             else:
@@ -490,8 +518,19 @@ class Recovery(Workflow):
                     self.rejected("download", "元数据")
                 self.assertFalse(self.dest.exists())
 
+    def test_unrelated_objects_can_coexist(self):
+        unrelated = (KEY.replace(NAME, "other"), KEY.replace(SHA, "source"),
+                     OTHER_RUN.replace(SHA, SHA + "-logs"), OTHER_RUN.replace(TAG, TAG + "0"))
+        self.store.objects.update(dict.fromkeys(unrelated))
+        self.execute("check")
+        self.upload()
+        self.execute("download")
+        self.assertEqual(self.store.reads, [KEY, KEY])
+        self.assertOnePut()
+
     def test_reject_conflicts_before_writing(self):
-        for conflict in (KEY, OTHER_ATTEMPT, OTHER_RUN, KEY.replace(TAG, "v1.3.2"), KEY.replace(SHA, OTHER_SHA)):
+        for conflict in (KEY, OTHER_ATTEMPT, OTHER_RUN, OTHER_RUN.replace(SHA, OTHER_SHA),
+                         KEY.replace(TAG, "v1.3.2"), KEY.replace(SHA, OTHER_SHA)):
             with self.subTest(key=conflict), patch.dict(self.store.objects, {conflict: None}):
                 for op in ("check", "upload"):
                     self.rejected(op, "冲突")

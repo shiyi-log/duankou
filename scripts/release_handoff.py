@@ -38,18 +38,19 @@ class Bundle:
 
 def identity(env):
     prefix = scope.run_prefix(env)
+    op = env["ARTIFACT_OP"]
     tag, revision = env["RELEASE_TAG"], env["REVISION"]
     repository = env["GITHUB_REPOSITORY_ID"]
     run, attempt = env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"]
     require(env["GITHUB_EVENT_NAME"] == "workflow_dispatch"
             and tag == "v" + scope.project_version() and revision == env["GITHUB_SHA"]
             and env["ARTIFACT_NAME"] == f"duankou-{tag}-{revision}", "发行来源、版本或提交不符")
-    if env["ARTIFACT_OP"] == "release-download":
-        attempt = scope.original_attempt(env["ARTIFACT_ID"], prefix, attempt)
+    if op in ("release-recover", "release-download"):
+        attempt = scope.original_attempt(env.get("ARTIFACT_ID", ""), prefix, attempt)
     require(attempt == "1", "重试与单次构建要求冲突，仅可重试发布原制品")
     bundle = Bundle(repository, run, attempt, tag, revision)
-    if env["ARTIFACT_OP"] == "release-download":
-        require(env["ARTIFACT_ID"] == bundle.key and re.fullmatch("[0-9a-f]{64}", env["EXPECTED_SHA256"]),
+    if op not in ("release-check", "release-prepare"):
+        require(env.get("ARTIFACT_ID") == bundle.key and re.fullmatch("[0-9a-f]{64}", env.get("EXPECTED_SHA256", "")),
                 "缺少可信的原对象键或完整摘要")
     return bundle
 
@@ -58,7 +59,9 @@ def inventory(store, bucket, bundle, *, present):
     """Reject competing attempts."""
     found = False
     for key in scope.keys(store, bucket, scope.PREFIX):
-        if key.startswith(scope.PREFIX + bundle.run + "/") or key.rsplit("/", 1)[-1].startswith(f"duankou-{bundle.tag}-"):
+        _, run, _, name = key.rsplit("/", 3)
+        release = re.fullmatch(rf"duankou-(v{scope.VERSION_PATTERN})-[a-f0-9]{{40}}\.zip", name)
+        if release and (run == bundle.run or release[1] == bundle.tag):
             require(present and not found and key == bundle.key, "同版制品已存在或有冲突")
             found = True
     return found
@@ -133,17 +136,53 @@ def read_zip(store, bucket, bundle, expected, interrupted):
         sleep(2 ** attempt)
 
 
-def read_back(store, bucket, bundle, expected, interrupted, *, settling=False):
-    check_inventory(store, bucket, bundle, present=True, settling=settling, interrupted=interrupted)
-    # A lost write can settle while GET still reports absence. Only retry the pinned key.
-    errors = interrupted + (FileNotFoundError,) if settling else interrupted
-    data = read_zip(store, bucket, bundle, expected, errors)
+def unpack(data, bundle):
     with ZipFile(BytesIO(data)) as archive:
         require(sorted(archive.namelist()) == sorted(filenames(bundle.tag)), "ZIP 附件缺失、重复或未知")
         files = {name: archive.read(name) for name in archive.namelist()}
     verify(files, bundle.tag, bundle.revision)
+    return files
+
+
+def read_back(store, bucket, bundle, expected, interrupted, *, settling=False):
+    check_inventory(store, bucket, bundle, present=True, settling=settling, interrupted=interrupted)
+    # A lost write can settle while GET still reports absence. Only retry the pinned key.
+    errors = interrupted + (FileNotFoundError,) if settling else interrupted
+    files = unpack(read_zip(store, bucket, bundle, expected, errors), bundle)
     check_inventory(store, bucket, bundle, present=True, interrupted=interrupted)
     return files
+
+
+def evidence(env, bundle, expected):
+    with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+        print("artifact-id=" + bundle.key, file=output)
+        print("artifact-sha256=" + expected, file=output)
+
+
+def local_bundle(env, bundle):
+    """Pin the preparation output before any write. A failed writer cannot send it twice."""
+    name = f"duankou-{bundle.run}-{bundle.attempt}.zip"
+    require(Path(env["RUNNER_TEMP"]).is_absolute(), "缺少受信临时目录")
+    with ExitStack() as stack:
+        root = scope.directory_fd(stack, scope.local_path(env["RUNNER_TEMP"]))
+        if env["ARTIFACT_OP"] == "release-prepare":
+            data = pack(scope.local_path(env["ARTIFACT_PATH"]), bundle)
+            with scope.new_file(root, name) as output:
+                require(output.write(data) == len(data), "预备制品写入不完整")
+                output.flush()
+                os.fsync(output.fileno())
+            return evidence(env, bundle, digest(data))
+
+        before = os.lstat(name, dir_fd=root)
+        require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1, "预备制品类型不符")
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+        with os.fdopen(fd, "rb") as stream:
+            require(os.path.samestat(before, os.fstat(fd)), "预备制品已替换")
+            data = stream.read()
+        require(digest(data) == env["EXPECTED_SHA256"], "预备制品摘要不符")
+        unpack(data, bundle)
+        scope.new_file(root, name + ".used").close()
+        return data
 
 
 def run(store, env, uncertain, interrupted):
@@ -153,8 +192,14 @@ def run(store, env, uncertain, interrupted):
     if op == "release-check":
         check_inventory(store, bucket, bundle, present=False)
         return
-    directory = scope.local_path(env["ARTIFACT_PATH"])
+    if op == "release-recover":
+        state = env.get("WRITE_STATE")
+        require(state in ("accepted", "uncertain"), "缺少原构建写入状态")
+        expected = env["EXPECTED_SHA256"]
+        read_back(store, bucket, bundle, expected, interrupted, settling=state == "uncertain")
+        return evidence(env, bundle, expected)
     if op == "release-download":
+        directory = scope.local_path(env["ARTIFACT_PATH"])
         if directory.exists():
             raise FileExistsError(directory)
         files = read_back(store, bucket, bundle, env["EXPECTED_SHA256"], interrupted)
@@ -172,17 +217,24 @@ def run(store, env, uncertain, interrupted):
                     output.flush()
                     written[name] = os.fstat(output.fileno())
 
-            def verify_directory(name):
-                root = scope.local_path(directory.parent / name)
-                require(os.path.samestat(root.lstat(), os.fstat(destination))
-                        and set(os.listdir(destination)) == set(files), "发行目录已变")
+            def check_entries(name):
                 for filename, expected in written.items():
-                    current = os.stat(filename, dir_fd=destination, follow_symlinks=False)
-                    require(os.path.samestat(current, expected) and current.st_size == len(files[filename]),
-                            "发行附件已变")
-                    fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=destination)
+                    current = os.lstat(filename, dir_fd=destination)
+                    require(os.path.samestat(current, expected) and current.st_size == len(files[filename])
+                            and current.st_ctime_ns == expected.st_ctime_ns
+                            and current.st_mtime_ns == expected.st_mtime_ns, "发行附件已变")
+                root = scope.local_path(directory.parent / name)
+                require(set(os.listdir(destination)) == set(files)
+                        and os.path.samestat(root.lstat(), os.fstat(destination)), "发行目录已变")
+
+            def verify_directory(name):
+                check_entries(name)
+                for filename, expected in written.items():
+                    fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=destination)
                     with os.fdopen(fd, "rb") as stream:
-                        require(stream.read() == files[filename], "发行附件回读失败")
+                        require(os.path.samestat(os.fstat(fd), expected) and stream.read() == files[filename],
+                                "发行附件回读失败")
+                check_entries(name)
 
             verify_directory(staging)
             scope.rename_exclusive(parent, staging, parent, directory.name)
@@ -199,9 +251,12 @@ def run(store, env, uncertain, interrupted):
                 raise
         return
 
-    require(op == "release-upload" and env["ARTIFACT_DAYS"] == "30", "正式制品操作或保留期不符")
-    data = pack(directory, bundle)
-    expected = digest(data)
+    require(op in ("release-prepare", "release-stage", "release-upload") and env["ARTIFACT_DAYS"] == "30",
+            "正式制品操作或保留期不符")
+    data = local_bundle(env, bundle)
+    if op == "release-prepare":
+        return
+    expected = env["EXPECTED_SHA256"]
     check_inventory(store, bucket, bundle, present=False)
     settling = False
     try:
@@ -211,7 +266,9 @@ def run(store, env, uncertain, interrupted):
     except uncertain + interrupted:
         settling = True
         print("未收到上传回执，只读核验本次构建的原对象")
+    if op == "release-stage":
+        with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            print("write-state=" + ("uncertain" if settling else "accepted"), file=output)
+        return
     read_back(store, bucket, bundle, expected, interrupted, settling=settling)
-    with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-        print("artifact-id=" + bundle.key, file=output)
-        print("artifact-sha256=" + expected, file=output)
+    evidence(env, bundle, expected)
