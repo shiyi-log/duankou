@@ -448,15 +448,17 @@ def blocker(c, records):
 
 def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0)):
     # 状态不能条件写入，前后均核对完整历史。
-    def snapshot(first=False):
+    def snapshot(first=False, *, needed=True):
         def fetch():
-            return latest(c) if first else list(history(c))
+            result = latest(c) if first else list(history(c))
+            require(result or not needed, "状态历史暂缺")
+            return result
         try:
             return fetch()
-        except (TimeoutError, subprocess.SubprocessError):
+        except (TimeoutError, subprocess.SubprocessError, ValueError):
             return fetch()
 
-    before = snapshot()
+    before = snapshot(needed=last is not None)
     require((before[0] if before else None) == last and (expected is None or before == expected),
             "回写前历史已变")
     route = f"repos/{ORG}/statuses/{c.head}"
@@ -470,31 +472,36 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0)):
         requests, seconds = recheck_cost
         require(remaining >= 25 + 2 * requests and monotonic() + 60 + 2 * seconds < deadline,
                 "无复核及撤销余量")
-    lost = False
     try:
         saved = call(route, desired)
     except Exception:
         if desired["state"] == "pending":
             raise
-        saved = snapshot(True)
-        if not saved:
-            raise
-        lost = True
-    after = snapshot()
-    require(written(saved, desired) and after and written(after[0], desired)
-            and after[0]["id"] == saved["id"], "无法确认回写结果")
-    if lost or after[1:] != before:
-        blocked = blocker(c, after)
-        if desired["state"] != ("failure" if blocked else "pending"):
-            restore = failure if blocked else c.status("pending", renew=True)
-            if desired["state"] != "success":
+        saved = None
+    try:
+        after = snapshot()
+        require(after and written(after[0], desired) and
+                (saved is None or written(saved, desired) and after[0]["id"] == saved["id"]),
+                "无法确认回写结果")
+        if saved is not None and after[1:] == before:
+            return after[0]
+        if desired["state"] != "success":
+            blocked = blocker(c, after)
+            if desired["state"] != ("failure" if blocked else "pending"):
                 verify_base(c)
-            require(snapshot(True) == after[0], "恢复阻断前状态已变")
-            restored = call(route, restore)
-            require(written(restored, restore)
-                    and snapshot(True)["id"] == restored["id"], "无法恢复并发阻断")
+                restore = failure if blocked else c.status("pending", renew=True)
+                require(snapshot(True) == after[0], "恢复阻断前状态已变")
+                restored = call(route, restore)
+                require(written(restored, restore) and snapshot(True)["id"] == restored["id"], "无法恢复并发阻断")
         raise CandidateChanged("回写期间审查历史已变")
-    return after[0]
+    except Exception:
+        # 即使回执或首次回读丢失，也要在离开写入保护前撤销本次成功。
+        if desired["state"] == "success":
+            live = snapshot(True)
+            if (live and live != last and written(live, desired)
+                    and (saved is None or live["id"] == saved["id"])):
+                write_status(c, c.status("pending", renew=True), live)
+        raise
 
 
 def reconcile(n, expected_head, *, observed=None):
