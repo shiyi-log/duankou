@@ -410,8 +410,10 @@ def blocker(c, records):
     failures = [s for s in records if s["state"] == "failure"]
     if any(owner(s) for s in failures):
         return "local"
-    if any(actions(s) and matches(c, s) for s in failures):
-        return "blocked"
+    for failure in failures:
+        old = previous_candidate(c.head, c.base, failure, ("failure",))
+        if old and old.number == c.number and old.base == c.base:
+            return "blocked"
     return None
 
 
@@ -493,12 +495,11 @@ def reconcile(n, expected_head, *, observed=None):
     return state
 
 
-def previous_candidate(head, base, last):
-    # 先校验本项目作者、描述和目标地址。
-    if not last or last["state"] not in ("success", "pending"):
+def previous_candidate(head, base, last, states=("success", "pending")):
+    if not last or last["state"] not in states:
         return None
     match = re.fullmatch(
-        r"Codex (?:success|pending|new review required) on PR #([1-9][0-9]*), "
+        r"Codex (?:success|pending|failure|new review required) on PR #([1-9][0-9]*), "
         r"(?:base ([0-9a-f]{40}), )?candidate ([0-9a-f]{40})",
         last.get("description") or "")
     if match:
@@ -696,7 +697,7 @@ def withdraw_current(views, pr, observed, *, hint=None, switched=False, shared=F
 
 
 def priority(commit):
-    # 仅当同名状态明确非成功时跳过 REST。缺失或矛盾的摘要不能证明没有放行。
+    # 只跳过同名且明确非成功的状态。
     items = (commit.get("status") or {}).get("contexts") or []
     states = [s.get("state") for s in items if (s.get("context") or "").lower() == CONTEXT.lower()]
     if len(states) == 1 and states[0] in ("PENDING", "FAILURE", "ERROR", "EXPECTED"):
@@ -741,7 +742,7 @@ def previous_heads(pr, events):
                     continue
                 tip = commit["oid"]
                 tips.add(tip)
-                # 仅追溯尚未进入主线的祖先。即使后页不可读，也处理已经看到的源。
+                # 后页失败也要撤销已知源。
                 try:
                     require(re.fullmatch("[0-9a-f]{40}", tip), "旧提交无效")
                     seen, total = set(), None
@@ -790,7 +791,7 @@ def retire_previous(pr):
         raise
     except Exception:
         incomplete = True
-    # 只缓存查不到同名状态的批次。发现成功线索时始终重新核对完整绑定。
+    # 成功线索始终回查绑定。
     key = Candidate(n, base, source, "")
     known, unknown, cached = [], [], []
     for head, item in heads.items():
@@ -932,7 +933,7 @@ def main():
     for pr in sorted(pulls[i:] + pulls[:i], key=lambda p: not eligible(p)):
         n = pr["number"]
         try:
-            # 外部作者从未具备本项目成功绑定的资格，但其当前提交仍须检查复用。
+            # 外部 PR 仅核对当前源。
             prior, uncertain = retire_previous(pr) if actor(pr["user"], OWNER, "shiyi-log", "User") else (None, None)
         except Exception as error:
             failed = True

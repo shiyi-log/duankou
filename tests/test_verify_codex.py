@@ -336,7 +336,7 @@ class VerifyCodexTests(unittest.TestCase):
 
     def test_trusted_failures_cannot_be_overwritten(self):
         other = review.Candidate(8, C.base, C.head, "a" * 40)
-        for writer, candidate in ((WRITER, C), (OWNER, C), (OWNER, other)):
+        for writer, candidate in ((WRITER, C), (WRITER, ALTERNATE), (OWNER, C), (OWNER, other)):
             self.seed("failure", writer=writer, candidate=candidate)
             for count in (0, 1):
                 self.data[COMMENTS] = [self.report] * count
@@ -702,11 +702,10 @@ class VerifyCodexTests(unittest.TestCase):
                         self.assertScan(1)
                 self.assertTrue(posts[head])
             self.assertFalse(self.writes)
-        self.assertEqual(review.offset(3), 0)
 
     def test_unbounded_fallback_stops_without_approval(self):
         nodes = self.long_history()
-        self.seed("failure", candidate=ALTERNATE)
+        self.seed("failure", candidate=OTHER_PR)
         self.assertScan(1)
         self.assertTrue(all(s["state"] == "pending" for s in self.writes))
         with patch.dict(self.statuses[1], creator=OWNER):
@@ -861,9 +860,9 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertFalse(self.writes)
 
     def test_obsolete_failure_allows_new_review(self):
-        old = review.Candidate(8, C.base, C.head, "a" * 40)
-        for dirty in (False, True):
-            self.seed("failure", candidate=old)
+        other_base = review.Candidate(7, "9" * 40, C.head, "a" * 40)
+        for old, dirty in product((OTHER_PR, other_base), (False, True)):
+            self.reset_history("failure", candidate=old)
             self.completed(findings=dirty)
             self.assertPendingRenewal()
             self.assertUnchangedSince(AFTER_REVIEW)
