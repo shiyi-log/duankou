@@ -467,6 +467,8 @@ class Superseded(ValueError):
 
 
 def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), guard=(0, 0), undo=False):
+    route = f"repos/{ORG}/statuses/{c.head}"
+
     def snapshot(first=False, *, pre=False):
         # 撤销命中后续读同一快照。
         retry = pre and undo
@@ -486,6 +488,17 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), guard=
                     require(written(top, c.status(OK)) and top["id"]
                             and (last is None or top["id"] == last["id"]), "撤销前状态已变")
                 require(top or pre and last is None, "状态历史暂缺")
+                if (pre and top and top["state"] == OK and desired["state"] == WAIT
+                        and (undo or expected is None and last == top)):
+                    try:
+                        with hold_back(4, 15):
+                            return [top, *rows]
+                    except Exception:
+                        if not undo:
+                            verify_base(c)
+                        require(previous_candidate(c.head, c.base, top) and latest(c) == top, "撤销时状态已变")
+                        call(route, shared_pending(c.head))
+                        raise
                 return top if first else [top, *rows] if top else []
             except Superseded:
                 raise
@@ -497,7 +510,6 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), guard=
     if not undo:
         require((before[0] if before else None) == last and (expected is None or before == expected),
                 "回写前历史已变")
-    route = f"repos/{ORG}/statuses/{c.head}"
     failure = c.status(FAIL) if c.merge else dict(
         shared_pending(c.head), state=FAIL, description="Independent review blocked this commit")
     if blocker(c, before):
@@ -1271,17 +1283,20 @@ def main():
     for p in pulls:
         group = outside if not owned(p) else ready if eligible(p) else other
         group.append(p)
-    for group in (outside, ready, other):
-        i = offset(len(group))
-        queue.extend((p, len(group)) for p in group[i:] + group[:i])
+    groups = [g for g in (outside, ready, other) if g]
+    span = len(groups)
+    start = offset(span)
+    for group in groups[start:] + groups[:start]:
+        i = offset(len(group), span)
+        queue.extend((p, span * len(group)) for p in group[i:] + group[:i])
     for index, (pr, outer) in enumerate(queue):
         later = len(queue) - index - 1
 
         def hold(total, cap):
+            if not index:
+                return min(cap * later, total // 3)
             fair = total * later // (later + 1)
-            if index < len(outside):
-                return fair
-            return min(cap * later, total // 3 if index == len(outside) else fair)
+            return min(cap * later, fair) if owned(pr) else fair
 
         with hold_back(hold(remaining, 16), hold(max(0, deadline - monotonic()), 14)):
             failed |= review_pull(pr, pulls, outer)
