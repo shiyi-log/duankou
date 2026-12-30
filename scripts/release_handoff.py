@@ -126,9 +126,15 @@ def run(store, env, uncertain, interrupted):
             parent = scope.directory_fd(handles, directory.parent)
             os.mkdir(directory.name, dir_fd=parent)
             destination = scope.directory_fd(handles, Path(directory.name), parent)
+            written = {}
             for name, data in files.items():
                 with scope.new_file(destination, name) as output:
                     output.write(data)
+                    output.flush()
+                    written[name] = os.fstat(output.fileno())
+            require(all(os.path.samestat(os.stat(n, dir_fd=destination, follow_symlinks=False), st) for n, st in written.items())
+                    and os.path.samestat(scope.local_path(directory).lstat(), os.fstat(destination)),
+                    "发行输出已变")
         return
 
     require(op == "release-upload" and env["ARTIFACT_DAYS"] == "30", "正式制品操作或保留期不符")

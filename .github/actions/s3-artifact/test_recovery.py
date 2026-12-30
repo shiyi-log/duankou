@@ -313,6 +313,21 @@ class Recovery(Workflow):
                 self.assertEqual(store.mock_calls, [])
         self.assertFalse(self.dest.exists())
 
+    def test_replaced_download_directory(self):
+        self.upload()
+        create = transfer.scope.new_file
+
+        def swap(fd, name):
+            moved = self.folder / "moved"
+            if not moved.exists():
+                self.dest.rename(moved)
+                self.dest.mkdir()
+            return create(fd, name)
+
+        with patch.object(transfer.scope, "new_file", swap), self.assertRaises(RuntimeError):
+            self.execute("download")
+        self.assertFalse(list(self.dest.iterdir()))
+
     def test_all_source_metadata_must_match(self):
         self.upload()
         data, meta = self.store.objects[KEY]
