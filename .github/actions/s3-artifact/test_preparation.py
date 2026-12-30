@@ -70,7 +70,8 @@ class Preparation(ReleaseTest):
 
     def test_definite_failure_has_no_recovery_state(self):
         self.env["ARTIFACT_PATH"] = str(self.src)
-        for code, name in [(403, "AccessDenied"), (412, "PreconditionFailed"), (503, "Unknown")]:
+        for code, name in [(403, "AccessDenied"), (409, "ConditionalRequestConflict"),
+                           (412, "PreconditionFailed"), (503, "Unknown")]:
             self.prepare()
             with self.watch("put_object", ClientError(code, name)):
                 self.reject("stage", error=ClientError)

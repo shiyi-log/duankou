@@ -70,6 +70,11 @@ def offline_sdk(env, client, operation, *, connect=TimeoutError, stream=OSError)
         yield sdk["botocore.config"].Config
 
 
+class Fragments(io.BytesIO):
+    def read(self, size):
+        return super().read(min(size, 53))
+
+
 class Store(Inventory):
     prefixes = (PREFIX,)
     exceptions = SimpleNamespace(ClientError=ClientError)
@@ -102,7 +107,7 @@ class Store(Inventory):
         assert (Bucket, Key) == (BUCKET, KEY)
         self.reads.append(Key)
         data, meta = self.objects[Key]
-        return dict(Body=io.BytesIO(data), Metadata=meta, ContentLength=len(data))
+        return dict(Body=Fragments(data), Metadata=meta, ContentLength=len(data))
 
 
 def two_pages(first, last):

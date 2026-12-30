@@ -162,12 +162,15 @@ def read_zip(store, bundle, expected, interrupted):
             require(response["Metadata"] == bundle.metadata(expected), "元数据不符")
             size = response.get("ContentLength")
             scope.remaining(scope.MAX_BYTES, size)
-            data = body.read(size + 1)
+            data = bytearray()
+            while chunk := body.read(min(1 << 20, size + 1 - len(data))):
+                scope.remaining(size, len(data) + len(chunk))
+                data.extend(chunk)
         except interrupted:
             if attempt == 2:
                 raise
         else:
-            require(len(data) == size and digest(data) == expected, "原对象长度或摘要不符")
+            require(len(data) == size and digest(data) == expected, "长度或摘要不符")
             return data
         finally:
             if body is not None:
@@ -331,6 +334,7 @@ def run(store, env, uncertain, interrupted):
     if op == "release-prepare":
         return
     expected = env["EXPECTED_SHA256"]
+    # Serialized by caller. Conflicts are final.
     settling = False
     try:
         store.put_object(Bucket=scope.BUCKET, Key=bundle.key, Body=data, IfNoneMatch="*",
