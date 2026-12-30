@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 from time import sleep
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -84,9 +85,23 @@ def check_inventory(store, bucket, bundle, *, present, settling=False, interrupt
 
 def pack(directory, bundle):
     require(directory.is_dir() and not directory.is_symlink(), "需要构建输出目录")
-    paths = list(directory.iterdir())
-    require(all(not p.is_symlink() and p.is_file() for p in paths), "附件必须是普通文件")
-    files = {p.name: p.read_bytes() for p in paths}
+    names = sorted(filenames(bundle.tag))
+    files = {}
+    with ExitStack() as handles:
+        root = scope.directory_fd(handles, directory)
+        require(sorted(os.listdir(root)) == names, "附件缺失或未知")
+        for name in names:
+            before = os.lstat(name, dir_fd=root)
+            require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1, "附件必须是独立普通文件")
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+            with os.fdopen(fd, "rb") as stream:
+                require(os.path.samestat(before, os.fstat(fd)), "附件已替换")
+                files[name] = stream.read()
+                now = os.lstat(name, dir_fd=root)
+                require(os.path.samestat(before, now) and now.st_ctime_ns == before.st_ctime_ns
+                        and len(files[name]) == before.st_size, "附件已变")
+        require(sorted(os.listdir(root)) == names and
+                os.path.samestat(directory.lstat(), os.fstat(root)), "构建目录已变")
     verify(files, bundle.tag, bundle.revision)
     result = BytesIO()
     with ZipFile(result, "w", compression=ZIP_DEFLATED) as archive:
@@ -120,7 +135,9 @@ def read_zip(store, bucket, bundle, expected, interrupted):
 
 def read_back(store, bucket, bundle, expected, interrupted, *, settling=False):
     check_inventory(store, bucket, bundle, present=True, settling=settling, interrupted=interrupted)
-    data = read_zip(store, bucket, bundle, expected, interrupted)
+    # A lost write can settle while GET still reports absence. Only retry the pinned key.
+    errors = interrupted + (FileNotFoundError,) if settling else interrupted
+    data = read_zip(store, bucket, bundle, expected, errors)
     with ZipFile(BytesIO(data)) as archive:
         require(sorted(archive.namelist()) == sorted(filenames(bundle.tag)), "ZIP 附件缺失、重复或未知")
         files = {name: archive.read(name) for name in archive.namelist()}

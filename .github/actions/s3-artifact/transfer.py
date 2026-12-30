@@ -510,7 +510,16 @@ def storage(client, wrapped=()):
                     raise ConnectionError("Uncertain PUT") from exc
                 raise
 
-        return SimpleNamespace(get_paginator=reader.get_paginator, get_object=reader.get_object,
+        def get_object(**request):
+            try:
+                return reader.get_object(**request)
+            except reader.exceptions.ClientError as exc:
+                if (exc.operation_name == "GetObject" and exc.response.get("Error", {}).get("Code") == "NoSuchKey"
+                        and exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 404):
+                    raise FileNotFoundError(request["Key"]) from exc
+                raise
+
+        return SimpleNamespace(get_paginator=reader.get_paginator, get_object=get_object,
                                put_object=put_object)
     protect_writes(reader)
     return reader

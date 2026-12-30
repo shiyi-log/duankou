@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import os
 import json
 import sys
 from types import SimpleNamespace
@@ -298,7 +299,7 @@ class Recovery(Workflow):
                     else:
                         return self.store.get_object(**kw)
 
-            clients = {1: self.store, 5: Mock(get_paginator=self.store.get_paginator, get_object=get)}
+            clients = {1: self.store, 5: Mock(exceptions=Store.exceptions, get_paginator=self.store.get_paginator, get_object=get)}
             store = transfer.storage(clients.__getitem__)
             if failures == 1:
                 transfer.run(store)
@@ -547,6 +548,34 @@ class Recovery(Workflow):
         self.store.objects.clear()
         self.rejected("download", "缺失")
         self.assertFalse(self.dest.exists())
+        self.assertOnePut()
+
+    def test_extra_links_rejected_before_packaging(self):
+        path = self.source / "SHA256SUMS"
+        os.link(path, self.folder / "other")
+        self.rejected("upload")
+        self.assertFalse(self.store.puts or self.outputs.exists())
+
+    def test_unknown_names_never_opened(self):
+        (self.source / "unknown").write_text("fixture")
+        with patch.object(type(self.source), "read_bytes", side_effect=AssertionError("unapproved read")):
+            self.rejected("upload")
+        self.assertFalse(self.store.puts)
+
+    def test_lost_put_and_transient_missing_get(self):
+        self.store.put_error = TimeoutError()
+        get = self.store.get_object
+
+        def missing(**request):
+            if read.call_count == 1:
+                error = ClientError(404, "NoSuchKey")
+                error.operation_name = "GetObject"
+                raise error
+            return get(**request)
+
+        with patch.object(self.store, "get_object", side_effect=missing) as read:
+            self.upload()
+            self.assertEqual([r.kwargs for r in read.call_args_list], [dict(Bucket=BUCKET, Key=KEY)] * 2)
         self.assertOnePut()
 
     def test_missing_attachment_stops_before_upload(self):
