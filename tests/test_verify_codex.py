@@ -478,7 +478,7 @@ class VerifyCodexTests(unittest.TestCase):
     def early(self, findings=False):
         self.completed(findings=findings, when=EARLY)
 
-    def check_renewal_after_switch(self, candidate):
+    def after_switch(self, candidate):
         self.early()
         self.scan(0)
         self.renewed(candidate)
@@ -506,14 +506,14 @@ class VerifyCodexTests(unittest.TestCase):
         self.data[f"/git/commits/{new.merge}"] = dict(self.merge, sha=new.merge)
         return new
 
-    def test_first_wait_precedes_late_summary(self):
+    def test_late_summary(self):
         with self.routes({COMMENTS: []}):
             self.expect(WAIT)
             self.single(WAIT)
         self.renew(self.switch())
         self.ignored(since=AFTER_REVIEW)
 
-    def test_renewal_survives_replay(self):
+    def test_replayed_renewal(self):
         self.seed()
         new = self.switch()
         self.early()
@@ -532,7 +532,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.expect(FAIL)
         self.expect("blocked")
 
-    def test_latest_trusted_renewal_across_pages(self):
+    def test_paginated_renewal(self):
         marker = renewal()
         self.rows[:] = [saved(WAIT)] + [dict(context="OTHER_PR")] * 99
         self.data[PAGE_TWO] = [
@@ -567,17 +567,17 @@ class VerifyCodexTests(unittest.TestCase):
         self.unchanged()
         self.check_replays()
 
-    def test_first_error_then_stale_summary(self):
+    def test_stale_after_error(self):
         self.scan(1, self.routes({COMMENTS: None}), times=2)
         self.single(WAIT)
-        self.check_renewal_after_switch(self.switch())
+        self.after_switch(self.switch())
 
     def test_initial_tree_timeout(self):
         self.scan(1, timeout_at("verify_tree"))
         self.single(WAIT)
         self.expect()
 
-    def test_candidate_changes_during_first_error(self):
+    def test_first_error_move(self):
         self.scan(1, timeout_at("receipt", self.switch))
         self.one_renewal(gate.candidate(7))
         self.ignored(since=LATE)
@@ -815,7 +815,7 @@ class VerifyCodexTests(unittest.TestCase):
             self.expect()
         self.idle()
 
-    def budgeted(self, respond, *, commits=None, pushes=None, enforce=True, calls=None):
+    def budgeted(self, respond, *, commits=None, pushes=None, enforce=True, calls=None, noise=0):
         def counted(route, payload=None):
             if enforce and gate.remaining <= 0:
                 raise ValueError("exhausted")
@@ -826,9 +826,14 @@ class VerifyCodexTests(unittest.TestCase):
                 for field, nodes, size in (("commits", commits, 100), ("pushes", pushes, 20)):
                     if nodes is not None:
                         self.past[field] = page_for(nodes, payload["variables"], field, size)
+            if noise and STATUSES in route:
+                return self.noisy(route, noise)
             return respond(route, payload)
 
         return stub("call", counted)
+
+    def noisy(self, route, count):
+        return (self.rows + [dict(context=str(i)) for i in range(count)])[self.page(route)]
 
     def page(self, route):
         start = (int(route.partition("&page=")[2] or 1) - 1) * 100
@@ -917,9 +922,9 @@ class VerifyCodexTests(unittest.TestCase):
             list(gate.previous_heads(self.pr, []))
             read.assert_not_called()
 
-    @cases(case=((130, 0, 12), (3, 7, 1), (130, 12, 20)))
+    @cases(case=((130, 0, 12, 0), (3, 7, 1, 0), (130, 12, 20, 0), (3, 7, 3, 500), (24, 7, 4, 300)))
     def test_force_push_budget(self, case):
-        count, drafts, rounds = case
+        count, drafts, rounds, noise = case
         self.external(drafts, True)
         tips = [f"{i:040x}" for i in range(count)]
         calls = []
@@ -930,7 +935,7 @@ class VerifyCodexTests(unittest.TestCase):
 
         nodes = [dict(id=h, beforeCommit=dict(oid=h)) for h in tips]
         tracking = self.track({MOVED.head: [saved()]})
-        with tracking as posts, self.budgeted(gate.call, pushes=nodes, calls=calls):
+        with tracking as posts, self.budgeted(gate.call, pushes=nodes, calls=calls, noise=noise):
             for run in range(1, rounds + 1):
                 with environment(GITHUB_RUN_NUMBER=str(run)):
                     if gate.main() == 0:
@@ -992,8 +997,7 @@ class VerifyCodexTests(unittest.TestCase):
                     return [self.report]
                 return [dict(user=OWNER, id=route)] * 100
             if count == 130 and STATUSES in route:
-                rows = self.rows + [dict(context=str(i)) for i in range(400)]
-                return rows[self.page(route)]
+                return self.noisy(route, 400)
             return self.github(route, payload)
 
         counted = self.budgeted(crowded, commits=nodes)
@@ -1259,7 +1263,7 @@ class VerifyCodexTests(unittest.TestCase):
             self.expect("blocked")
             self.eq(gate.blocker(ALT, list(gate.history(C))), "blocked")
 
-    def test_unknown_merge_keeps_trusted_binding(self):
+    def test_binding_during_recalc(self):
         for prior in (C, ALT):
             self.seed(candidate=prior)
             self.scan(1, self.unknown_merge())
@@ -1301,12 +1305,12 @@ class VerifyCodexTests(unittest.TestCase):
             self.seed()
             self.pending_result()
 
-    def test_repeated_full_page_stops(self):
+    def test_stuck_page(self):
         with mock_gate("read", return_value=[self.report] * 100) as read, self.raises(ValueError):
             list(gate.pages("/test"))
         self.eq(read.call_count, 2)
 
-    def test_invalid_security_is_not_a_blocker(self):
+    def test_invalid_security_retries(self):
         dirty = dict(CLEAN, has_any_findings=True)
         for security in (OMITTED, None, {}, dict(status=None), dict(CLEAN, status=None),
                          dict(CLEAN, has_any_findings=0), dict(CLEAN, commit_sha=C.base)):
@@ -1321,13 +1325,13 @@ class VerifyCodexTests(unittest.TestCase):
 
     @cases(key=("has_any_findings", "has_unresolved_findings"),
            value=(0, 1, "false", "true", None, OMITTED, False, True))
-    def test_boolean_security_flags(self, key, value):
+    def test_security_flags(self, key, value):
         self.check_security(with_field(CLEAN, key, value), OK if value is False else WAIT)
 
     def check_stale_run(self):
         self.scan(1, environment(GITHUB_SHA="e" * 40))
 
-    def test_stale_run_never_withdraws_new_success(self):
+    def test_stale_run(self):
         self.seed()
         self.check_stale_run()
         self.idle()
@@ -1364,7 +1368,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.eq(self.writes[-1], shared_pending(C.head))
 
     @cases(case=((OK, 1), (WAIT, 1), (WAIT, 2), (None, 1)))
-    def test_recheck_remembers_round_trip(self, case):
+    def test_recheck_round_trip(self, case):
         prior, count = case
         sequence = [C] * count + [ALT]
         self.reset(prior)
@@ -1387,7 +1391,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.scan(1, fault, timeout_at("withdraw"))
         self.states(OK, WAIT)
 
-    def test_paginated_comments_require_one_report(self):
+    def test_paginated_report(self):
         normal = dict(user=OWNER, body="ordinary")
         for first, second, expected in ((0, 1, OK), (1, 0, OK), (1, 1, WAIT)):
             self.data[COMMENTS] = [normal] * (100 - first) + [self.report] * first
@@ -1404,7 +1408,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.rebound()
 
     @cases(state=(OK, FAIL, None))
-    def test_draft_timeout_rechecks_list(self, state):
+    def test_draft_timeout(self, state):
         self.reset(state)
         draft = dict(self.other, draft=True)
         routes = {"/pulls/8": repeat(TimeoutError), PULLS: repeat([draft])}
@@ -1424,7 +1428,7 @@ class VerifyCodexTests(unittest.TestCase):
                 self.scan(1, replies({DETAIL: repeat(TimeoutError), PULLS: lists}))
                 self.idle()
 
-    def test_ineligible_retires_trusted_only(self):
+    def test_ineligible_trust(self):
         self.pr["draft"] = True
         for records in ([], [saved(FAIL, OWNER)], [saved(writer=dict(WRITER, id=5))],
                         [saved(target_url="other")]):
@@ -1452,7 +1456,7 @@ class VerifyCodexTests(unittest.TestCase):
                 self.rebound()
 
     @cases(initial=OK, listed_draft=BOOL)
-    def test_draft_rejects_other_pr_success(self, listed_draft):
+    def test_draft_other_pr(self, listed_draft):
         listed = dict(self.other, draft=listed_draft)
         current = dict(listed, draft=not listed_draft)
         self.scan_revoke(int(not listed_draft), self.routes({"/pulls/8": current, PULLS: [listed]}))
@@ -1534,7 +1538,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.renewed()
         self.unchanged()
 
-    def test_unconfirmed_source_keeps_first_binding(self):
+    def test_unconfirmed_binding(self):
         moved = self.moved(mergeable=None, merge_commit_sha=MOVED.merge)
         self.scan_revoke(1, self.detail_reads(DEFAULT, then=moved))
         self.switch()
@@ -1776,7 +1780,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.scan(1, replies({PULLS: repeat(TimeoutError), OPEN_ISSUES: repeat(issues)}), times=2)
         self.withdrawn(expected=prior != FAIL)
 
-    def test_ownership_check_detects_deletion(self):
+    def test_deletion_race(self):
         def delete(c, prior=None, **kwargs):
             self.data[COMMENTS] = []
             return True
@@ -1785,7 +1789,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.single(WAIT)
 
     @cases(issues=BOOL, missing=(True, False))
-    def test_unavailable_merge_before_source_move(self, issues, missing):
+    def test_move_from_unknown(self, issues, missing):
         moved = self.moved()
         first = dict(self.pr, **(MISSING_MERGE if missing else {}))
         routes = {PULLS: repeat(TimeoutError if issues else [first]),
@@ -1832,16 +1836,16 @@ class VerifyCodexTests(unittest.TestCase):
         self.check_move("withdraw", [], unavailable=True)
 
     @cases(path=("draft", "shared", "issues"), prior=(None, FAIL, "timeout"))
-    def test_moved_draft_checks_new_head_without_old_success(self, path, prior):
+    def test_moved_draft_no_success(self, path, prior):
         self.check_move(path, [shared_pending(MOVED.head)], prior=prior)
 
     @cases(path=("ready", "draft", "issues", "withdraw"))
-    def test_moved_head_missing_candidate_preserves_renewal(self, path):
+    def test_moved_head_renewal(self, path):
         self.check_move(path, [], binding=MOVED, state=WAIT, missing=True)
         self.check_move(path, [MOVED.status(WAIT)], binding=MOVED, missing=True)
 
     @cases(prior=(None, FAIL, "timeout"), state=(OK, FAIL), draft=BOOL)
-    def test_follow_moves_past_status_errors(self, prior, state, draft):
+    def test_move_after_error(self, prior, state, draft):
         middle, final = MOVED.head, "f" * 40
         other = Candidate(8, C.base, final, C.merge)
         records = {middle: [saved(FAIL, OWNER)] if prior == FAIL else [],
@@ -1935,7 +1939,7 @@ class VerifyCodexTests(unittest.TestCase):
             return
         self.withdrawn()
         new = C if path == "roundtrip" else self.switch()
-        self.check_renewal_after_switch(new)
+        self.after_switch(new)
 
     @cases(turn=range(1, 5), prior=(OK, WAIT))
     def test_return_keeps_candidate_switch(self, turn, prior):

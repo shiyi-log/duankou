@@ -121,11 +121,15 @@ def actor(obj, uid, name, kind="Bot"):
     return (obj.get("id"), obj.get("login"), obj.get("type")) == (uid, name, kind)
 
 
+def owned(pr):
+    return actor(pr["user"], OWNER, "shiyi-log", "User")
+
+
 def eligible(pr, *, allow_draft=False):
     head, base = pr["head"], pr["base"]
     fork = head.get("repo") or {}
     return (pr["state"] == "open" and (pr["draft"] is False or (allow_draft and pr["draft"] is True))
-            and actor(pr["user"], OWNER, "shiyi-log", "User")
+            and owned(pr)
             and base["ref"] == "main" and base["repo"]["id"] == SOURCE
             and base["repo"]["full_name"] == ORG and base["repo"]["private"] is False
             and head["ref"] not in ("main", "HEAD", "") and fork.get("id") == FORK
@@ -1185,7 +1189,7 @@ def review_pull(pr, pulls, outer):
     try:
         prior, uncertain, defer = None, None, False
         with hold_back(14, 25):
-            if actor(pr["user"], OWNER, "shiyi-log", "User"):
+            if owned(pr):
                 prior, uncertain, defer = retire_previous(pr, outer)
     except Exception as error:
         failed = True
@@ -1263,22 +1267,23 @@ def main():
         print(f"无法列出 PR ({type(error).__name__})", file=sys.stderr)
         withdraw_after_list_error()
         return 1
-    queue = []
-    for ready in (True, False):
-        group = [p for p in pulls if bool(eligible(p)) == ready]
+    outside, ready, other, queue = [], [], [], []
+    for p in pulls:
+        group = outside if not owned(p) else ready if eligible(p) else other
+        group.append(p)
+    for group in (outside, ready, other):
         i = offset(len(group))
         queue.extend((p, len(group)) for p in group[i:] + group[:i])
     for index, (pr, outer) in enumerate(queue):
         later = len(queue) - index - 1
 
-        def reserve_for_peers(total, cap):
-            # 轮值首项可推进历史，其余按剩余队列均分。
+        def hold(total, cap):
             fair = total * later // (later + 1)
-            if not index:
-                fair = total * 2 // 5
-            return min(cap * later, fair)
+            if index < len(outside):
+                return max(fair, total - cap)
+            return min(cap * later, total // 3 if index == len(outside) else fair)
 
-        with hold_back(reserve_for_peers(remaining, 16), reserve_for_peers(max(0, deadline - monotonic()), 14)):
+        with hold_back(hold(remaining, 16), hold(max(0, deadline - monotonic()), 14)):
             failed |= review_pull(pr, pulls, outer)
     return int(failed)
 
