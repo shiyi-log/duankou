@@ -226,7 +226,94 @@ class Transfer(Workflow):
             with zipfile.ZipFile(archive, "w") as z:
                 z.writestr(name, "fixture")
             with self.assertRaises(ValueError):
-                transfer.extract(archive, self.dest, set())
+                transfer.stage_archive(archive, self.dest, self.source, {})
+
+    def put_zip(self, label, *names):
+        stream = BytesIO()
+        with zipfile.ZipFile(stream, "w") as archive:
+            for name in names:
+                archive.writestr(name, name)
+        data = stream.getvalue()
+        key = self.prefix + "1/" + label + ".zip"
+        metadata = dict(sha256=hashlib.sha256(data).hexdigest(), revision=self.env["GITHUB_SHA"])
+        self.store.objects[key] = (data, dict(Metadata=metadata))
+        return key
+
+    def test_conflicting_archive_paths_leave_no_files_or_directories(self):
+        for names in (("a", "a/b"), ("a/b", "a")):
+            with self.subTest(names=names):
+                self.dest = self.folder / ("parent-first" if names[0] == "a" else "child-first")
+                self.dest.mkdir()
+                self.put_zip("app", "first", *names)
+                with self.assertRaises((ValueError, FileExistsError)):
+                    self.receive()
+                self.assertEqual(list(self.dest.iterdir()), [])
+                self.put_zip("app", "first", "a")
+                self.receive()
+                for name in ("first", "a"):
+                    self.assertEqual((self.dest / name).read_text(), name)
+
+    def fail_second_link(self, replace_first=False):
+        self.put_zip("app", "new/sub/first", "new/two/second")
+        link = os.link
+        linked = []
+
+        def interrupted(src, dst):
+            if not linked:
+                link(src, dst)
+                linked.append(Path(dst))
+                return
+            if replace_first:
+                replacement = self.source / "replacement"
+                replacement.write_bytes(b"other")
+                replacement.replace(linked[0])
+            raise OSError("link interrupted")
+
+        with patch.object(transfer.os, "link", interrupted), self.assertRaisesRegex(OSError, "link interrupted"):
+            self.receive()
+        return linked[0]
+
+    def test_failed_link_rolls_back_files_and_directories(self):
+        self.dest.mkdir()
+        keep = self.dest / "keep"
+        keep.write_bytes(b"original")
+        self.fail_second_link()
+        self.assertEqual(list(self.dest.iterdir()), [keep])
+        self.assertEqual(keep.read_bytes(), b"original")
+        self.receive()
+        for name in ("new/sub/first", "new/two/second"):
+            self.assertEqual((self.dest / name).read_text(), name)
+        self.assertEqual(keep.read_bytes(), b"original")
+
+    def test_rollback_preserves_concurrent_replacement(self):
+        first = self.fail_second_link(replace_first=True)
+        self.assertEqual(first.read_bytes(), b"other")
+        self.assertEqual(list(first.parent.iterdir()), [first])
+        self.assertEqual(list(first.parent.parent.iterdir()), [first.parent])
+
+    def test_merge_second_failure_allows_clean_retry(self):
+        self.put_zip("bin-a", "first")
+        second = self.put_zip("bin-b", "second")
+        self.env.update(ARTIFACT_NAME="", ARTIFACT_PATTERN="bin-*", ARTIFACT_MERGE="true")
+        download = self.store.download_file
+
+        def fail_second(bucket, key, path):
+            if key != second:
+                return download(bucket, key, path)
+            Path(path).write_bytes(b"partial")
+            if error is TimeoutError:
+                raise TimeoutError("interrupted")
+
+        for error, message in ((TimeoutError, "interrupted"), (ValueError, "checksum")):
+            with self.subTest(message=message):
+                self.dest = self.folder / message
+                self.dest.mkdir()
+                with patch.object(self.store, "download_file", fail_second), self.assertRaisesRegex(error, message):
+                    self.receive()
+                self.assertEqual(list(self.dest.iterdir()), [])
+                self.receive()
+                for name in ("first", "second"):
+                    self.assertEqual((self.dest / name).read_text(), name)
 
     def test_extract_never_overwrites_files_or_hard_links(self):
         (self.source / "file").write_bytes(b"new")

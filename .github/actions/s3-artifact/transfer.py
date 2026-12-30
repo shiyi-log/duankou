@@ -1,5 +1,6 @@
 """Run-scoped private artifact transport. Credentials exist only in this step."""
 from contextlib import ExitStack
+import errno
 import fnmatch
 import glob
 import hashlib
@@ -141,31 +142,65 @@ def select(objects, prefix, attempt, name, pattern, exact):
     return {label: pair[1] for label, pair in sorted(chosen.items())}
 
 
-def extract(archive, root, written):
+def stage_archive(archive, root, staging, staged):
     if root.is_symlink():
         raise ValueError("Refusing symlink extraction root")
     root = root.resolve()
-    staged = {}
-    with ExitStack() as cleanup, zipfile.ZipFile(archive) as z:
+    with zipfile.ZipFile(archive) as z:
         for entry in z.infolist():
             # Producers write regular file entries only.
             if entry.is_dir() or (entry.external_attr >> 16) & 0o170000 == 0o120000:
                 raise ValueError("Unexpected archive entry type")
             parts = member_parts(entry.filename)
             target = root.joinpath(*parts)
-            if target.resolve() != target or target in written or target in staged:
+            if target.resolve() != target or target in staged or target.is_relative_to(staging):
                 raise ValueError("Linked or duplicate output path")
             if target.exists():
                 raise FileExistsError("Artifact output already exists")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            staging = cleanup.enter_context(tempfile.TemporaryDirectory(dir=target.parent))
-            staged[target] = Path(staging) / "partial"
-            with z.open(entry) as src, staged[target].open("xb") as dst:
+            pending = staging / str(len(staged))
+            with z.open(entry) as src, pending.open("xb") as dst:
                 shutil.copyfileobj(src, dst)
-        # Finish all reads and CRC checks first. link() also refuses late collisions.
+            staged[target] = pending
+
+
+def undo_output(path, identity, directory=False):
+    # Never unlink a replacement or follow a redirected parent during rollback.
+    try:
+        if path.resolve() == path and os.path.samestat(path.lstat(), identity):
+            if directory:
+                try:
+                    path.rmdir()
+                except OSError as error:
+                    if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                        raise
+            else:
+                path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def commit_download(dest, staged):
+    # Validate the entire namespace before creating any output, including merged ZIPs.
+    if any(parent in staged for target in staged for parent in target.parents):
+        raise ValueError("File and directory output conflict")
+    with ExitStack() as rollback:
         for target, pending in staged.items():
+            parent = dest
+            for part in target.parent.relative_to(dest).parts:
+                parent /= part
+                try:
+                    parent.mkdir()
+                except FileExistsError:
+                    if parent.is_symlink() or not parent.is_dir():
+                        raise
+                else:
+                    rollback.callback(undo_output, parent, parent.lstat(), directory=True)
+            if target.resolve() != target:
+                raise ValueError("Redirected output path")
+            identity = pending.stat()
             os.link(pending, target)
-            written.add(target)
+            rollback.callback(undo_output, target, identity)
+        rollback.pop_all()
 
 
 def download(s3, bucket, prefix, tmp):
@@ -182,18 +217,26 @@ def download(s3, bucket, prefix, tmp):
     if dest.is_symlink():
         raise ValueError("Refusing symlink destination")
     flat = bool(name or exact or env["ARTIFACT_MERGE"].lower() == "true")
-    written = set()
-    for label, key in objects.items():
-        archive = tmp / "artifact.zip"
-        info = s3.head_object(Bucket=bucket, Key=key).get("Metadata") or {}
-        if not re.fullmatch(r"[a-f0-9]{64}", info.get("sha256", "")):
-            raise ValueError("Missing or invalid SHA-256 metadata")
-        if info.get("revision") != env["GITHUB_SHA"]:
-            raise ValueError("Artifact revision mismatch")
-        s3.download_file(bucket, key, str(archive))
-        if digest(archive) != info.get("sha256"):
-            raise ValueError("Artifact checksum mismatch")
-        extract(archive, dest if flat else dest / label, written)
+    dest = dest.resolve()
+    staged = {}
+    with ExitStack() as cleanup:
+        staging = None
+        for label, key in objects.items():
+            archive = tmp / "artifact.zip"
+            info = s3.head_object(Bucket=bucket, Key=key).get("Metadata") or {}
+            if not re.fullmatch(r"[a-f0-9]{64}", info.get("sha256", "")):
+                raise ValueError("Missing or invalid SHA-256 metadata")
+            if info.get("revision") != env["GITHUB_SHA"]:
+                raise ValueError("Artifact revision mismatch")
+            s3.download_file(bucket, key, str(archive))
+            if digest(archive) != info.get("sha256"):
+                raise ValueError("Artifact checksum mismatch")
+            if staging is None:
+                dest.mkdir(parents=True, exist_ok=True)
+                staging = Path(cleanup.enter_context(tempfile.TemporaryDirectory(dir=dest)))
+            stage_archive(archive, dest if flat else dest / label, staging, staged)
+        commit_download(dest, staged)
+    for key in objects.values():
         print("Verified " + key)
 
 
