@@ -931,7 +931,9 @@ def retire_previous(pr, outer):
         if urgent is not None:
             (known if urgent else unknown).append(head)
     # 优先保证已知成功及本轮核验有额度，缩小新批次与回查批次。
-    if len(known) + len(clues) + 10 * pages_cost > remaining - 80:
+    # 成功线索逐一读取时也可能跨页，限制本轮复查量。
+    dense = len(known) + len(clues) > min(16, remaining - 80 - 10 * pages_cost)
+    if dense:
         heads.update(clues)
         known, unknown = [], known + unknown
     else:
@@ -940,8 +942,8 @@ def retire_previous(pr, outer):
     width = 64 if available >= 160 else 32 if available >= 128 else min(16, max(1, available - 54))
     # 每多一页，核验、写入前复查及保留的撤销额度合计多十次请求。
     budget = available - 60 - 10 * pages_cost
-    width = min(width, max(1, budget))
-    refresh = min(width, 32, max(1, budget - width))
+    width = min(width, 24 if dense else 64, max(1, budget))
+    refresh = min(width, 8 if dense else 32, max(1, budget - width))
     while len(unknown) > width:
         group = unknown[:width]
         mark = stamp("states", [heads[h] if priority(heads[h], n) else h for h in group])
