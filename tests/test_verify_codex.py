@@ -877,6 +877,50 @@ class VerifyCodexTests(unittest.TestCase):
             self.assertEqual(self.writes[-1], C.status("success"))
             self.assertGreater(review.remaining, 0)
 
+    def test_many_foreign_bindings_do_not_starve_current_review(self):
+        nodes = []
+        for i in range(250):
+            oid = f"{i:040x}"
+            status = dict(context=review.CONTEXT, state="SUCCESS", targetUrl=OTHER_PR.status("success")["target_url"])
+            nodes.append(dict(commit=dict(oid=oid, status=dict(contexts=[status]))))
+            self.data[status_path(oid)] = [saved(candidate=OTHER_PR)]
+
+        def counted(route, payload=None):
+            review.remaining -= 1
+            if route == "graphql" and "beforeCommit" in payload["query"]:
+                start = int(payload["variables"].get("commits") or 0)
+                info = dict(hasNextPage=start+100 < len(nodes), endCursor=str(start+100))
+                self.past["commits"] = dict(nodes=nodes[start:start+100], pageInfo=info)
+            return self.github(route, payload)
+
+        with mock_calls(counted):
+            self.assertScan(0)
+        self.assertOnlyStatus("success")
+
+    def test_exhausted_comments_still_revoke_both_heads(self):
+        self.seed()
+        other = self.pr_at(MOVED.head, number=8, draft=True, merge_commit_sha=MOVED.merge)
+        self.data[PULLS].append(other)
+        self.data["/pulls/8"] = other
+        calls = []
+
+        def crowded(route, payload=None):
+            if review.remaining <= 0:
+                raise ValueError("exhausted")
+            review.remaining -= 1
+            calls.append(route)
+            if "/issues/7/comments" in route:
+                return [dict(user=OWNER, id=len(calls))] * 100
+            return dispatch(route, payload)
+
+        with self.track_heads({MOVED.head: [saved(candidate=OTHER_MOVED)]}) as posts:
+            dispatch = review.call
+            with mock_calls(crowded):
+                self.assertScan(1)
+        self.assertLessEqual(len(calls), review.REQUESTS)
+        self.assertEqual(posts[MOVED.head], [review.shared_pending(MOVED.head)])
+        self.assertEqual(self.writes[-1]["state"], "pending")
+
     def test_repeated_history_moves_retire_every_transient_source(self):
         first, other = "9" * 40, "8" * 40
         self.seed()

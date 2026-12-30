@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from time import monotonic
@@ -30,7 +31,7 @@ PRIOR = """query($number:Int!, $commits:String, $pushes:String){
  }
 }
 fragment previous on Commit {
- oid status{contexts{context state}}
+ oid status{contexts{context state targetUrl}}
 }"""
 PR_FIELDS = """
   repository(owner:"shiyi-work", name:"duankou") {
@@ -702,13 +703,18 @@ def withdraw_current(views, pr, observed, *, hint=None, switched=False, shared=F
     write_status(key, status, last)
 
 
-def priority(commit):
-    # 只跳过同名且明确非成功的状态。
+def priority(commit, number=None):
+    # 只排除明确非成功，或明确指向其它 PR 的唯一状态。缺失和歧义继续查 REST。
     items = (commit.get("status") or {}).get("contexts") or []
-    states = [s.get("state") for s in items if (s.get("context") or "").lower() == CONTEXT.lower()]
-    if len(states) == 1 and states[0] in ("PENDING", "FAILURE", "ERROR", "EXPECTED"):
-        return None
-    return bool(states)
+    rows = [s for s in items if (s.get("context") or "").lower() == CONTEXT.lower()]
+    if len(rows) == 1:
+        if rows[0].get("state") in ("PENDING", "FAILURE", "ERROR", "EXPECTED"):
+            return None
+        link = rows[0].get("targetUrl")
+        match = re.fullmatch(rf"https://github[.]com/{ORG}/pull/([1-9][0-9]*)/files", link or "")
+        if number and match and match[1] != str(number):
+            return None
+    return bool(rows)
 
 
 def reserve():
@@ -843,7 +849,7 @@ def retire_previous(pr):
     # 成功线索始终回查绑定。
     known, unknown, cached = [], [], []
     for head, item in heads.items():
-        urgent = priority(item)
+        urgent = priority(item, n)
         if urgent is not None:
             (known if urgent else unknown).append(head)
     # 优先保证已知成功及本轮核验有额度，缩小新批次与回查批次。
@@ -863,7 +869,7 @@ def retire_previous(pr):
         extra = [h for h in group if "node" in heads[h]]
         if extra:
             try:
-                query = "query($ids:[ID!]!){nodes(ids:$ids){... on Commit{oid status{contexts{context state}}}}}"
+                query = "query($ids:[ID!]!){nodes(ids:$ids){... on Commit{oid status{contexts{context state targetUrl}}}}}"
                 reserve()
                 ids = [heads[h]["node"] for h in extra]
                 data = call("graphql", dict(query=query, variables=dict(ids=ids)))
@@ -874,13 +880,15 @@ def retire_previous(pr):
                         items = row["status"]["contexts"]
                         require(type(items) is list and all(isinstance(s["context"], str) and s["context"]
                                 and isinstance(s["state"], str) and s["state"] for s in items), "状态缺失")
-                known.extend([r["oid"] for r in rows if priority(r)])
+                known.extend([r["oid"] for r in rows if priority(r, n)])
             except Exception:
                 known.extend(extra)
                 incomplete = True
         cached.extend(group)
         unknown = unknown[width:]
-    for head in dict.fromkeys(known + unknown + rotate(cached, refresh)):
+    # 若成功线索过多，逐轮改变检查起点，仍须在全部验证后才能放行。
+    first = 32 * offset((len(known) + 31) // 32)
+    for head in dict.fromkeys(known[first:] + known[:first] + unknown + rotate(cached, refresh)):
         if remaining < 20 or monotonic() + 45 >= deadline:
             incomplete = True
             break
@@ -963,6 +971,79 @@ def withdraw_after_list_error():
             print(f"无法撤销旧记录 ({type(error).__name__})", file=sys.stderr)
 
 
+@contextmanager
+def hold_back(requests, seconds):
+    global remaining, deadline
+    saved = min(remaining, requests)
+    remaining -= saved
+    deadline -= seconds
+    try:
+        yield
+    finally:
+        remaining += saved
+        deadline += seconds
+
+
+def review_pull(pr, pulls):
+    failed = False
+    n = pr["number"]
+    try:
+        # 外部 PR 仅核对当前源。
+        with hold_back(14, 25):
+            prior, uncertain = retire_previous(pr) if actor(pr["user"], OWNER, "shiyi-log", "User") else (None, None)
+    except Exception as error:
+        failed = True
+        print(f"PR #{n} 无法确认旧提交 ({type(error).__name__})", file=sys.stderr)
+        try:
+            progress = error.candidate if isinstance(error, HistoryPending) else None
+            withdraw(pr, progress, shared=progress is None, rechecked=getattr(error, "observed", None),
+                     transient=getattr(error, "detail", None), intermediate=getattr(error, "intermediate", ()))
+        except Exception:
+            print(f"PR #{n} 请人工复核现有状态", file=sys.stderr)
+        return failed
+    if not eligible(pr):
+        try:
+            hint = Candidate(n, pr["base"]["sha"], pr["head"]["sha"], "") if uncertain else None
+            retire(pr, prior or hint)
+        except Exception as error:
+            failed = True
+            print(f"PR #{n} 无法核对旧绑定 ({type(error).__name__})", file=sys.stderr)
+        return failed
+    listed = listed_candidate(pr)
+    observed = prior
+    try:
+        require_unique(sum(p["head"]["sha"] == pr["head"]["sha"] for p in pulls) == 1)
+        if uncertain is not None:
+            raise UnconfirmedCandidate(uncertain)
+        observed = candidate(n)
+        if prior and prior != observed:
+            raise CandidateChanged("历史清理后候选已变", prior)
+        if listed is not None and listed != observed:
+            raise UnconfirmedCandidate(pr)
+        with hold_back(14, 25):
+            outcome = reconcile(n, pr["head"]["sha"], observed=observed)
+        print(f"PR #{n} {outcome}")
+    except Exception as error:
+        failed = True
+        try:
+            seen = observed or listed
+            switched = isinstance(error, CandidateChanged)
+            unconfirmed = False
+            if isinstance(error, UnconfirmedCandidate):
+                switched = error.head != pr["head"]["sha"] or error.base != pr["base"]["sha"]
+                unconfirmed = not switched
+                if error.observed:
+                    switched = switched or (seen is not None and seen != error.observed)
+                    seen = seen or error.observed
+            withdraw(pr, observed, hint=seen, switched=switched, shared=isinstance(error, UnclearBinding),
+                     unconfirmed=unconfirmed, transient=getattr(error, "detail", None),
+                     rechecked=error.observed if isinstance(error, CandidateChanged) else None)
+        except Exception:
+            print(f"PR #{n} 请人工复核现有状态", file=sys.stderr)
+        print(f"PR #{n} 无法核验 ({type(error).__name__})", file=sys.stderr)
+    return failed
+
+
 def main():
     global remaining, deadline
     remaining, deadline = REQUESTS, monotonic() + 310
@@ -983,61 +1064,17 @@ def main():
         print(f"无法列出 PR ({type(error).__name__})", file=sys.stderr)
         withdraw_after_list_error()
         return 1
-    i = offset(len(pulls))
-    for pr in sorted(pulls[i:] + pulls[:i], key=lambda p: not eligible(p)):
-        n = pr["number"]
-        try:
-            # 外部 PR 仅核对当前源。
-            prior, uncertain = retire_previous(pr) if actor(pr["user"], OWNER, "shiyi-log", "User") else (None, None)
-        except Exception as error:
-            failed = True
-            print(f"PR #{n} 无法确认旧提交 ({type(error).__name__})", file=sys.stderr)
-            try:
-                progress = error.candidate if isinstance(error, HistoryPending) else None
-                withdraw(pr, progress, shared=progress is None, rechecked=getattr(error, "observed", None),
-                         transient=getattr(error, "detail", None), intermediate=getattr(error, "intermediate", ()))
-            except Exception:
-                print(f"PR #{n} 请人工复核现有状态", file=sys.stderr)
-            continue
-        if not eligible(pr):
-            try:
-                hint = Candidate(n, pr["base"]["sha"], pr["head"]["sha"], "") if uncertain else None
-                retire(pr, prior or hint)
-            except Exception as error:
-                failed = True
-                print(f"PR #{n} 无法核对旧绑定 ({type(error).__name__})", file=sys.stderr)
-            continue
-        listed = listed_candidate(pr)
-        observed = prior
-        try:
-            require_unique(sum(p["head"]["sha"] == pr["head"]["sha"] for p in pulls) == 1)
-            if uncertain is not None:
-                raise UnconfirmedCandidate(uncertain)
-            observed = candidate(n)
-            if prior and prior != observed:
-                raise CandidateChanged("历史清理后候选已变", prior)
-            if listed is not None and listed != observed:
-                raise UnconfirmedCandidate(pr)
-            outcome = reconcile(n, pr["head"]["sha"], observed=observed)
-            print(f"PR #{n} {outcome}")
-        except Exception as error:
-            failed = True
-            try:
-                seen = observed or listed
-                switched = isinstance(error, CandidateChanged)
-                unconfirmed = False
-                if isinstance(error, UnconfirmedCandidate):
-                    switched = error.head != pr["head"]["sha"] or error.base != pr["base"]["sha"]
-                    unconfirmed = not switched
-                    if error.observed:
-                        switched = switched or (seen is not None and seen != error.observed)
-                        seen = seen or error.observed
-                withdraw(pr, observed, hint=seen, switched=switched, shared=isinstance(error, UnclearBinding),
-                         unconfirmed=unconfirmed, transient=getattr(error, "detail", None),
-                         rechecked=error.observed if isinstance(error, CandidateChanged) else None)
-            except Exception:
-                print(f"PR #{n} 请人工复核现有状态", file=sys.stderr)
-            print(f"PR #{n} 无法核验 ({type(error).__name__})", file=sys.stderr)
+    # 分开轮转，避免外部 PR 的位置决定同组中谁优先。
+    queue = []
+    for ready in (True, False):
+        group = [p for p in pulls if bool(eligible(p)) == ready]
+        i = offset(len(group))
+        queue.extend(group[i:] + group[:i])
+    for index, pr in enumerate(queue):
+        # 保留本轮后续 PR 处理当前源的机会，超限时仍保留部分额度给首个 PR。
+        later = min(4, len(queue) - index - 1)
+        with hold_back(16 * later, 14 * later):
+            failed |= review_pull(pr, pulls)
     return int(failed)
 
 
