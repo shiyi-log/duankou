@@ -864,7 +864,13 @@ class VerifyCodexTests(unittest.TestCase):
                 self.assertEqual(self.writes[-1], C.status("success"))
 
     def test_repeated_foreign_successes_leave_budget_for_batches(self):
+        for size in (16, 101):
+            self.reset_history()
+            self.foreign_history(size)
+
+    def foreign_history(self, size):
         nodes = self.long_history()
+        del nodes[size:]
         for i in range(160):
             head = f"{i+1000:040x}"
             status = dict(contexts=[dict(context=review.CONTEXT, state="SUCCESS")])
@@ -876,7 +882,7 @@ class VerifyCodexTests(unittest.TestCase):
             return self.github(route, payload)
 
         with mock_calls(counted):
-            for _ in range(10):
+            for _ in range(30):
                 if review.main() == 0:
                     break
                 self.assertEqual(self.statuses[0]["state"], "pending")

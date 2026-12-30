@@ -836,7 +836,7 @@ def retire_previous(pr):
     checkpoint, verified = None, set()
     tips = list(dict.fromkeys(tip for _, tip in events))
     try:
-        markers = list(history(key)) if tips or len(heads) > 16 else []
+        markers = list(history(key)) if tips or len(heads) > 16 or remaining < 100 else []
         for row in markers:
             suffix = batch_suffix(row)
             if suffix and actions(row) and row["state"] == "pending":
@@ -902,7 +902,7 @@ def retire_previous(pr):
             (known if urgent else unknown).append(head)
     # 优先保证已知成功及本轮核验有额度，缩小新批次与回查批次。
     available = remaining - len(known)
-    width = 64 if available >= 160 else 32 if available >= 128 else 16
+    width = 64 if available >= 160 else 32 if available >= 128 else min(16, max(1, available - 54))
     refresh = min(width, 32, max(1, available - 80))
     while len(unknown) > width:
         group = unknown[:width]
