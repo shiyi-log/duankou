@@ -1,6 +1,7 @@
 """离线模拟官方 Codex 摘要、合并候选与提交状态。"""
 
 import copy
+from itertools import product
 import json
 import os
 import unittest
@@ -615,11 +616,12 @@ class VerifyCodexTests(unittest.TestCase):
         new = self.switch_candidate()
         read = review.read
 
-        for findings in (False, True):
+        snapshots = [first, dict(first, mergeable=None), dict(first, mergeable=None, merge_commit_sha=None)]
+        for snapshot, findings in product(snapshots, (False, True)):
             self.completed(dict(CLEAN, has_any_findings=findings))
             self.statuses.clear()
             self.writes.clear()
-            details = [first]
+            details = [snapshot]
 
             def sequence(route):
                 if route == "/pulls/7" and details:
@@ -1514,14 +1516,16 @@ class VerifyCodexTests(unittest.TestCase):
                     self.assertEqual(self.writes[-1], C.status("pending", renew=True))
 
     def test_first_replacement_rejects_late_summary_after_candidate_switch(self):
-        for draft, moved in ((False, True), (True, True), (True, False)):
+        cases = [(False, True, {}), (True, True, {}), (True, False, {}),
+                 (True, False, dict(mergeable=None)), (True, False, dict(mergeable=None, merge_commit_sha=None))]
+        for draft, moved, change in cases:
             for findings in (False, True):
-                with self.subTest(draft=draft, moved=moved, findings=findings):
+                with self.subTest(draft=draft, moved=moved, change=change, findings=findings):
                     self.pr["merge_commit_sha"] = C.merge
                     self.statuses.clear()
                     self.writes.clear()
                     listing = patch.dict(self.data, {PULLS: [dict(self.pr, draft=True)]})
-                    with self.stale_listing(draft) if moved else listing:
+                    with patch.dict(self.pr, change), self.stale_listing(draft) if moved else listing:
                         self.assertScan(int(not draft))
                         self.assertScan(int(not draft))
                     new = self.switch_candidate()

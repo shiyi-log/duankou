@@ -537,11 +537,9 @@ def retire(pr, observed=None, *, replacement=None, confirmed=(), moves=0):
         if moves and not replacement:
             retire_replacement(key, current, from_list, last, old, confirmed)
             return
-        # 列表仍为草稿时，详情可能已确认同一源提交的首个待审候选。
-        if not replacement and not from_list:
-            observed = confirmed_candidate(current) or observed
-        first = (last is None and observed is not None and observed.number == n
-                 and observed.base == base and observed.head == head)
+        # 草稿转为待审时，详情即便还没有合并 SHA，也要记录首次观察。
+        seen = observed and observed.number == n and observed.base == base and observed.head == head
+        first = last is None and (seen or (not replacement and eligible(current)))
         if first or (old and (not replacement or old.number == n)):
             revoke(key, current, last, shared_pending(head))
     finally:
@@ -629,7 +627,7 @@ def retire_previous(pr):
     require(re.fullmatch("[0-9a-f]{40}", source), "无效提交")
     cursors = {"commits": None, "pushes": None}
     checked = set()
-    observed = None
+    observed = unconfirmed = None
     for _ in range(1000):
         data = call("graphql", {"query": PRIOR, "variables": dict(cursors, number=n)})
         require(not data.get("errors"), "无法查询旧提交")
@@ -660,6 +658,8 @@ def retire_previous(pr):
                     if seen:
                         require(observed in (None, seen), "清理历史期间候选已变")
                         observed = seen
+                    elif observed is None and eligible(current):
+                        unconfirmed = current
             info = page["pageInfo"]
             if info["hasNextPage"]:
                 require(info["endCursor"] and info["endCursor"] != cursor, "旧提交分页异常")
@@ -667,7 +667,7 @@ def retire_previous(pr):
             else:
                 del cursors[field]
         if not cursors:
-            return observed
+            return observed, unconfirmed
     raise ValueError("旧提交过多")
 
 
@@ -711,7 +711,7 @@ def main():
     for pr in pulls:
         n = pr["number"]
         try:
-            prior = retire_previous(pr)
+            prior, uncertain = retire_previous(pr)
         except Exception as error:
             failed = True
             print(f"PR #{n} 无法确认旧提交 ({type(error).__name__})", file=sys.stderr)
@@ -722,7 +722,8 @@ def main():
             continue
         if not eligible(pr):
             try:
-                retire(pr, prior)
+                hint = Candidate(n, pr["base"]["sha"], pr["head"]["sha"], "") if uncertain else None
+                retire(pr, prior or hint)
             except Exception as error:
                 failed = True
                 print(f"PR #{n} 无法核对旧绑定 ({type(error).__name__})", file=sys.stderr)
@@ -731,6 +732,8 @@ def main():
         observed = prior
         try:
             require_unique(sum(p["head"]["sha"] == pr["head"]["sha"] for p in pulls) == 1)
+            if uncertain is not None:
+                raise UnconfirmedCandidate(uncertain)
             observed = candidate(n)
             if prior and prior != observed:
                 raise CandidateChanged("历史清理后候选已变", prior)
