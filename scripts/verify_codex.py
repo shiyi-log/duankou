@@ -600,7 +600,7 @@ def withdraw(pr, observed=None, *, hint=None, switched=False, shared=False, unco
     elif current.get("mergeable") is True and re.fullmatch("[0-9a-f]{40}", merge or ""):
         c = Candidate(n, base, head, merge)
         # 首次扫描比较两次观测。已有记录时也不能忽略异常期间发生的切换。
-        same = observed == c if not last else matches(c, last) and seen in (None, c)
+        same = (not unconfirmed and observed == c) if not last else matches(c, last) and seen in (None, c)
         same = (same and not switched) or (keep_marker and old == c)
         if last and last["state"] == "pending" and same:
             return

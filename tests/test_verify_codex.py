@@ -606,22 +606,25 @@ class VerifyCodexTests(unittest.TestCase):
                     self.assertEqual(writes, [review.shared_pending(former)] if number == 7 and state == "success" else [])
 
     def test_candidate_seen_while_retiring_an_earlier_commit(self):
-        former = review.Candidate(7, C.base, "e" * 40, "d" * 40)
-        commit = dict(oid=former.head, status=dict(contexts=[dict(context=review.CONTEXT, state="SUCCESS")]))
-        self.past["commits"] = dict(nodes=[dict(commit=commit)], pageInfo=dict(hasNextPage=False))
+        commits = []
+        for k, writer in (("e", WRITER), ("9", OWNER)):
+            former = review.Candidate(7, C.base, k * 40, "d" * 40)
+            commit = dict(oid=former.head, status=dict(contexts=[dict(context=review.CONTEXT, state="SUCCESS")]))
+            commits.append(dict(commit=commit))
+            path = f"/commits/{former.head}/statuses?per_page=100"
+            self.data[path] = [dict(former.status("success"), creator=writer)]
         self.data[PULLS] = [dict(self.pr, merge_commit_sha=None)]
-        path = f"/commits/{former.head}/statuses?per_page=100"
-        self.data[path] = [dict(former.status("success"), creator=WRITER)]
         first = dict(self.pr)
         new = self.switch_candidate()
         read = review.read
 
         snapshots = [first, dict(first, mergeable=None), dict(first, mergeable=None, merge_commit_sha=None)]
-        for snapshot, findings in product(snapshots, (False, True)):
+        for snapshot, findings, count in product(snapshots, (False, True), (1, 2)):
+            self.past["commits"] = dict(nodes=commits[:count], pageInfo=dict(hasNextPage=False))
             self.completed(dict(CLEAN, has_any_findings=findings))
             self.statuses.clear()
             self.writes.clear()
-            details = [snapshot]
+            details = [snapshot] * (count if snapshot is first else 1)
 
             def sequence(route):
                 if route == "/pulls/7" and details:
@@ -630,8 +633,9 @@ class VerifyCodexTests(unittest.TestCase):
 
             with patch.object(review, "read", side_effect=sequence), patch.object(review, "revoke") as revoke:
                 self.assertScan(1)
-                revoke.assert_called_once()
+                self.assertEqual(revoke.call_count, count)
             self.assertEqual(self.writes, [new.status("pending", renew=True)])
+            self.check_replayed_summaries()
 
     def test_shared_head_does_not_overwrite_failure(self):
         self.share_head()
