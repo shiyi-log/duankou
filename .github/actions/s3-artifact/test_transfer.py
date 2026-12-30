@@ -117,7 +117,7 @@ class Transfer(Workflow):
                     self.send()
                 path.unlink()
         # Synthetic marker across a read boundary, no key data.
-        self.source_file(b"." * (1024 * 1024 - 5) + b"-----BEGIN " + b"TEST PRIVATE " + b"KEY-----")
+        self.source_file(b"." * (1024 * 1024 - 5) + b"-----BEGIN CERTIFICATE-----")
         with self.assertRaises(ValueError):
             self.send()
         self.assertFalse(self.objects or self.outputs.exists())

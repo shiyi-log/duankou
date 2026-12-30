@@ -98,8 +98,8 @@ def add_input(archive, path, relative):
         with archive.open(relative, "w", force_zip64=before.st_size >= zipfile.ZIP64_LIMIT) as target:
             for chunk in iter(lambda: source.read(1024 * 1024), b""):
                 window = tail + chunk
-                if re.search(rb"-----BEGIN [A-Z0-9 -]{0,64}PRIVATE KEY-----", window):
-                    raise ValueError("Unexpected key material")
+                if b"-----BEGIN " in window:
+                    raise ValueError("Unexpected armored input")
                 tail = window[-128:]
                 target.write(chunk)
         after = os.fstat(fd)
