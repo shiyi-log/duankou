@@ -19,10 +19,10 @@ def records(path, field):
         if total is None:
             total = result["total_count"]
         items = result[field]
-        require(type(total) is int and total >= 0 and result["total_count"] == total
+        require(type(result["total_count"]) is int and result["total_count"] == total and total >= 0
                 and type(items) is list and len(items) == min(100, total - len(seen)), "运行记录不完整")
         for item in items:
-            require(type(item["id"]) is int and item["id"] not in seen, "运行记录重复")
+            require(type(item["id"]) is int and item["id"] > 0 and item["id"] not in seen, "运行记录重复")
             seen.add(item["id"])
             yield item
         if len(seen) == total:
@@ -35,12 +35,15 @@ def verify_skipped(run, attempt):
     builds = [j for j in jobs if j["name"] == "build"]
     require(len(builds) == 1, "无法确认原构建作业")
     job = builds[0]
-    require(job["run_id"] == run and job["run_attempt"] == attempt and job["status"] == "completed",
+    require(type(job["run_id"]) is int and job["run_id"] == run
+            and type(job["run_attempt"]) is int and job["run_attempt"] == attempt
+            and job["status"] == "completed" and type(job.get("steps")) is list
+            and job["conclusion"] in ("skipped", "failure", "cancelled", "timed_out"),
             "原构建作业来源或完成状态不符")
-    if job["conclusion"] == "skipped" and not job.get("steps"):
+    if job["conclusion"] == "skipped" and not job["steps"]:
         return
     steps = [s["conclusion"] for s in job["steps"] if s["name"] == BUILD_STEP]
-    require(steps == ["skipped"] and job["conclusion"] != "success",
+    require(steps == ["skipped"],
             f"运行 {run} 第 {attempt} 次尝试已进入正式构建或证据不完整，禁止重复构建")
 
 
@@ -53,11 +56,17 @@ def check(env):
             and env["GITHUB_SHA"] == revision and min(current, attempt, number) > 0, "正式构建来源不符")
     runs = list(records("/actions/workflows/release.yml/runs", "workflow_runs"))
     # The workflow's run_number is monotonic across dispatches, unchanged by retries.
-    require(sorted(r["run_number"] for r in runs) == list(range(1, len(runs) + 1)), "缺少发布运行历史")
+    require(all(type(r["run_number"]) is int and type(r["run_attempt"]) is int and r["run_attempt"] > 0
+                for r in runs) and sorted(r["run_number"] for r in runs) == list(range(1, len(runs) + 1)),
+            "缺少发布运行历史")
     found = False
     for run in runs:
         require(run["repository"]["id"] == IDS[SOURCE], "运行仓库不符")
-        if run["event"] != "workflow_dispatch" or run["head_branch"] != "main":
+        # Missing dispatch metadata cannot establish that a prior build was out of scope.
+        branch = run.get("head_branch")
+        require(run.get("event") == "workflow_dispatch" and isinstance(branch, str)
+                and re.fullmatch(r"\S+", branch), "无法确认发布运行来源")
+        if branch != "main":
             continue
         require(run["head_repository"]["id"] == IDS[SOURCE], "运行来源仓库不符")
         title = run["display_title"]
@@ -70,7 +79,7 @@ def check(env):
         elif (title.startswith(f"publish {tag} @ ")
               or not re.fullmatch(rf"(?:mirror|publish) v{VERSION_PATTERN} @ [a-f0-9]{{40}}", title)):
             # An unrecognized historical title cannot establish a different tag.
-            require(run["status"] == "completed" and type(run["run_attempt"]) is int and run["run_attempt"] > 0,
+            require(run["status"] == "completed",
                     "同版本发布仍在进行或缺少尝试记录")
             previous = run["run_attempt"]
         else:

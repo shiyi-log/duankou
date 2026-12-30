@@ -95,6 +95,25 @@ class BuildHistoryTests(unittest.TestCase):
             with self.subTest(changes=changes), patch.dict(obj, changes), self.assertRaises(RuntimeError):
                 guard.check(self.env)
 
+    def test_partial_run_identity_cannot_hide_same_version_build(self):
+        self.pages[route(41, 1)] = jobs(41, 1, "success")
+        with patch.dict(self.prior, head_branch="dev"):
+            guard.check(self.env)
+        for field in ("event", "head_branch"):
+            for value in (None, "", " ", False, []):
+                with self.subTest(field=field, value=value), patch.dict(self.prior, {field: value}):
+                    with self.assertRaises(RuntimeError):
+                        guard.check(self.env)
+
+    def test_malformed_attempt_and_skip_records_are_not_proof(self):
+        job = self.pages[route(41, 1)]["jobs"][0]
+        for obj, changes in ((self.prior, dict(run_number=True)), (self.current, dict(run_attempt=True)),
+                             (job, dict(run_attempt=True)), (job, dict(conclusion=None)),
+                             (job, dict(conclusion="skipped", steps=None)),
+                             (job, dict(conclusion="skipped", steps={}))):
+            with self.subTest(changes=changes), patch.dict(obj, changes), self.assertRaises(RuntimeError):
+                guard.check(self.env)
+
     def test_find_prior_build_on_second_page(self):
         filler = [dict(PRIOR, id=i+100, run_number=i, display_title=f"mirror {TAG} @ {SHA}")
                   for i in range(3, 102)]
