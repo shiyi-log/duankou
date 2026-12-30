@@ -1337,28 +1337,35 @@ class VerifyCodexTests(unittest.TestCase):
             self.assertScan(1)
         self.assertEqual(self.writes, [C.status("pending")])
 
-    def test_issue_fallback_keeps_first_observation_if_source_moves(self):
+    def test_unavailable_merge_before_source_move(self):
         read = review.read
         moved = dict(self.pr, head=dict(self.pr["head"], sha="e" * 40))
-        details = 0
+        for issues, missing in product((False, True), (True, False)):
+            with self.subTest(issues=issues, missing=missing):
+                self.writes.clear()
+                self.statuses.clear()
+                first = dict(self.pr, merge_commit_sha=C.merge)
+                if missing:
+                    first.update(mergeable=None, merge_commit_sha=None)
+                details = [first]
 
-        def timeout(path):
-            nonlocal details
-            if path == PULLS:
-                raise TimeoutError
-            if path == "/issues?state=open&per_page=100":
-                return [dict(number=7, pull_request=dict(url="unused"))]
-            if path == DETAIL:
-                details += 1
-                return self.pr if details == 1 else moved
-            return read(path)
+                def move(path):
+                    if path == PULLS:
+                        if issues:
+                            raise TimeoutError
+                        return [first]
+                    if path == "/issues?state=open&per_page=100":
+                        return [dict(number=7, pull_request=True)]
+                    if path == DETAIL:
+                        return details.pop() if details else moved
+                    return read(path)
 
-        with mock_reads(timeout):
-            self.assertScan(1)
-        self.assertWithdrawn()
-        self.switch_candidate()
-        self.assertOutcome("pending")
-        self.assertRenewal(review.candidate(7))
+                with mock_reads(move):
+                    self.assertScan(1)
+                self.assertWithdrawn()
+                new = self.switch_candidate()
+                self.assertOutcome("pending")
+                self.assertRenewal(new)
 
     def check_move(self, path, prior, binding, state, expected, *, missing=False, unavailable=False):
         new = review.Candidate(7, C.base, "e" * 40, "f" * 40)

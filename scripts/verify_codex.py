@@ -546,7 +546,7 @@ def retire(pr, observed=None, *, replacement=None, confirmed=(), moves=0, views=
             return
         # 草稿转为待审时，详情即便还没有合并 SHA，也要记录首次观察。
         seen = observed and observed.number == n and observed.base == base and observed.head == head
-        first = last is None and (seen or (not replacement and eligible(current)))
+        first = last is None and (seen or eligible(pr) or (not replacement and eligible(current)))
         if first or (old and (not replacement or old.number == n)):
             revoke(key, current, last, shared_pending(head))
     finally:
