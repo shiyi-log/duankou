@@ -102,7 +102,7 @@ class Transfer(ArtifactTest):
         self.env.update(ARTIFACT_OP=op, **options)
         transfer.run(self.store)
 
-    def fresh_destination(self, name):
+    def new_dest(self, name):
         self.dest = self.folder / name
         self.dest.mkdir()
 
@@ -131,6 +131,18 @@ class Transfer(ArtifactTest):
             self.receive()
         self.assertReceipt(APP)
         self.assertEqual(log.getvalue().splitlines(), ["Upload verified", "Downloaded and verified: 1"])
+
+    def test_missing_upload_redacts_exception_chain(self):
+        client = self.upload_client()
+        client.upload_fileobj.side_effect = TimeoutError("f" * 64)
+        client.get_object.side_effect = FileNotFoundError(APP)
+        log = StringIO()
+        with offline_sdk(self.env, client, "upload"), patch.multiple("sys", stdout=log, stderr=log):
+            self.assertEqual(transfer.cli(), 1)
+        self.assertEqual(log.getvalue(), "Artifact transfer failed\n")
+        client.upload_fileobj.assert_called_once()
+        self.assertEqual(client.get_object.call_count, 3)
+        self.assertNoReceipt()
 
     def test_download_honors_supplied_digest(self):
         self.source_file()
@@ -307,6 +319,9 @@ class Transfer(ArtifactTest):
         self.reject_check("run 123", attempt="2")
 
     def fail_after_write(self, error, **changes):
+        return self.writer(self.disconnect(error, **changes))
+
+    def disconnect(self, error, **changes):
         put = self.store.upload_fileobj
 
         def disconnect(*args, **kwargs):
@@ -314,7 +329,7 @@ class Transfer(ArtifactTest):
             self.env.update(changes)
             raise error
 
-        return self.writer(disconnect)
+        return disconnect
 
     def test_receipt_uses_only_the_prepared_identity(self):
         self.source_file()
@@ -461,14 +476,9 @@ class Transfer(ArtifactTest):
 
         self.source_file()
         interrupted = ResponseStreamingError, IncompleteReadError
-        original = self.store.upload_fileobj
         for failure in (*interrupted, PermissionError, FileExistsError):
-            def put(*args, **kwargs):
-                if failure in interrupted:
-                    original(*args, **kwargs)
-                raise failure
-
-            with self.subTest(error=failure), self.writer(put) as send, self.reader() as read:
+            fault = self.fail_after_write(failure) if failure in interrupted else self.writer(failure)
+            with self.subTest(error=failure), fault as send, self.reader() as read:
                 if failure in interrupted:
                     self.upload(self.store, uncertain=interrupted)
                     read.assert_called_once_with(Bucket=BUCKET, Key=APP)
@@ -500,7 +510,7 @@ class Transfer(ArtifactTest):
             path.write_bytes(b"unapproved")
             write(*args, **kwargs)
 
-        with patch.object(self.store, "upload_fileobj", swap):
+        with self.writer(swap):
             self.send()
         self.assertReceipt(APP)
         with ZipFile(BytesIO(self.objects[APP][0])) as z:
@@ -516,10 +526,6 @@ class Transfer(ArtifactTest):
         client = self.upload_client(NoSuchKey)
         streams = []
 
-        def disconnect(*args, **kwargs):
-            self.store.upload_fileobj(*args, **kwargs)
-            raise ConnectTimeoutError
-
         def read(**request):
             if client.get_object.call_count == 1:
                 raise NoSuchKey
@@ -530,7 +536,7 @@ class Transfer(ArtifactTest):
                 body.read = Mock(side_effect=[body.read(1), IncompleteReadError])
             return response
 
-        client.upload_fileobj.side_effect = disconnect
+        client.upload_fileobj.side_effect = self.disconnect(ConnectTimeoutError)
         client.get_object.side_effect = read
         with offline_sdk(self.env, client, "upload", connect=ConnectTimeoutError, stream=ConnectionError) as config:
             transfer.main()
@@ -559,11 +565,14 @@ class Transfer(ArtifactTest):
         with self.partial_download(key):
             self.assertNoDownload(TimeoutError)
         self.assertFalse(list(self.folder.rglob("artifact.zip")))
+        self.objects[KEY] = None  # Even a HEAD of the release must fail this test.
+        self.assertNoDownload(FileNotFoundError, ARTIFACT_NAME=NAME)
+        self.assertNoDownload(FileNotFoundError, ARTIFACT_NAME="", ARTIFACT_ID=KEY)
         with self.writer(AssertionError("unexpected upload")):
-            self.execute("download", attempt="2")
+            self.execute("download", attempt="2", ARTIFACT_ID="", ARTIFACT_PATTERN="*", ARTIFACT_MERGE="true")
         self.assertOutput("manifest.json", b"original")
-        self.assertEqual(list(self.objects), [key])
-        self.assertEqual(self.store.listed, [self.prefix, self.prefix])
+        self.assertEqual(list(self.objects), [key, KEY])
+        self.assertEqual(self.store.listed, [self.prefix] * 4)
 
     def test_reject_other_run_or_future_attempt(self):
         self.objects.update(dict.fromkeys([OTHER_RUN, self.prefix + "3/app.zip"]))
@@ -601,8 +610,7 @@ class Transfer(ArtifactTest):
         self.assertEqual(sorted(f.name for f in self.dest.iterdir()), ["amd64", "arm64"])
 
     def test_missing_and_mismatch(self):
-        with self.assertRaises(FileNotFoundError):
-            self.send()
+        self.reject_upload(FileNotFoundError)
         self.source_file(b"fixture", "test")
         self.send()
         meta = self.objects[APP][1]["Metadata"]
@@ -618,13 +626,17 @@ class Transfer(ArtifactTest):
         for name in ("../x", "/x", "x/../y", "x\\y", "c:bad"):
             self.put_zip(name)
             self.assertNoDownload(ValueError, empty=True)
+        self.put_zip("a!b", nul=True)
+        self.assertNoDownload(ValueError, empty=True)
 
-    def put_zip(self, *names, label="app"):
+    def put_zip(self, *names, label="app", nul=False):
         stream = BytesIO()
         with ZipFile(stream, "w") as archive:
             for name in names:
-                archive.writestr(name, name)
+                archive.writestr(name, "data" if nul else name)
         data = stream.getvalue()
+        if nul:
+            data = data.replace(b"a!b", b"a\0b")
         key = self.prefix + f"1/{label}.zip"
         metadata = dict(sha256=sha(data), revision=self.env["GITHUB_SHA"], version=transfer.scope.project_version(),
                         run="123", attempt="1", repository="1503368162", upload="c" * 32)
@@ -645,8 +657,8 @@ class Transfer(ArtifactTest):
         path = self.dest / "a"
         path.write_text("keep")
         self.put_zip("first", "a/b")
-        with patch.object(transfer, "commit_download", side_effect=AssertionError), self.assertRaises(NotADirectoryError):
-            self.receive()
+        with patch("transfer.commit_download", side_effect=AssertionError):
+            self.reject_download(NotADirectoryError)
         self.assertEqual(path.read_text(), "keep")
         self.assertPaths(path)
 
@@ -661,9 +673,9 @@ class Transfer(ArtifactTest):
     def test_conflicting_archive_paths_leave_no_output(self):
         for names in (("a", "a/b"), ("a/b", "a")):
             with self.subTest(names=names):
-                self.fresh_destination("parent-first" if names[0] == "a" else "child-first")
+                self.new_dest("parent-first" if names[0] == "a" else "child-first")
                 self.put_zip("first", *names)
-                with patch.object(transfer, "commit_download", side_effect=AssertionError):
+                with patch("transfer.commit_download", side_effect=AssertionError):
                     self.assertNoDownload((ValueError, FileExistsError), empty=True)
                     self.put_zip(names[0], label="bin-a")
                     self.put_zip(names[1], label="bin-b")
@@ -715,17 +727,17 @@ class Transfer(ArtifactTest):
             self.assertFalse((self.source / "file").exists())
 
         for name in ("file", "sub/file"):
-            self.fresh_destination("root" if name == "file" else "nested")
+            self.new_dest("root" if name == "file" else "nested")
             self.put_zip(name)
             parent = (self.dest / name).parent
             moved = parent.with_suffix(".moved")
-            with self.subTest(name=name), patch("os.link", swap), self.assertRaises(ValueError):
-                self.receive()
+            with self.subTest(name=name), patch("os.link", swap):
+                self.reject_download()
             self.assertEqual(list(moved.iterdir()), [])
 
     def test_failed_link_rolls_back_files_and_directories(self):
         for mode in ("link interrupted", "full", "lost"):
-            self.fresh_destination(mode)
+            self.new_dest(mode)
             keep = self.dest / "keep"
             keep.write_bytes(b"original")
             self.fail_second_link(mode=mode)
@@ -762,9 +774,12 @@ class Transfer(ArtifactTest):
         self.assertEqual(list(first.parent.iterdir()), [first])
         self.assertEqual(list(first.parent.parent.iterdir()), [first.parent])
 
-    def keep_edit(self, path, data):
-        with self.assertRaises(FileExistsError):
+    def reject_download(self, error=ValueError):
+        with self.assertRaises(error):
             self.receive()
+
+    def keep_edit(self, path, data):
+        self.reject_download(FileExistsError)
         self.assertEqual(path.read_bytes(), data)
         path.rename(self.folder / (self.dest.name + ".saved"))
 
@@ -773,7 +788,7 @@ class Transfer(ArtifactTest):
         move, remove = transfer.scope.rename_exclusive, os.rmdir
         for case in ("link", "directory", "replace", "edit", "extra", "final-lost", "final-edit", "final-replace",
                      "rollback-edit"):
-            self.fresh_destination(case)
+            self.new_dest(case)
             final, _, mode = case.rpartition("-")
             first, second = self.dest / "one", self.dest / "two"
             triggered = False
@@ -813,8 +828,7 @@ class Transfer(ArtifactTest):
                     error = TimeoutError
                 with patch("transfer.scope.rename_exclusive", interrupt), patch("os.rmdir", finish), \
                         patch("builtins.print") as log:
-                    with self.assertRaises(error):
-                        self.receive()
+                    self.reject_download(error)
                     log.assert_not_called()
                 self.assertTrue(triggered)
                 self.assertFalse(second.exists())
@@ -841,7 +855,7 @@ class Transfer(ArtifactTest):
             return info
 
         for victim in ("first", "0"):  # Output and temporary file.
-            self.fresh_destination(victim)
+            self.new_dest(victim)
             with self.subTest(victim=victim), patch("os.stat", replace):
                 first = self.fail_second_link()
                 paths = [first] if victim == "first" else self.dest.rglob(victim)
@@ -851,7 +865,7 @@ class Transfer(ArtifactTest):
         self.put_zip("one", "two")
         link, commit = os.link, transfer.commit_download
         for count, when in enumerate(("before", "after", "second")):
-            self.fresh_destination(when)
+            self.new_dest(when)
 
             def start(*args):
                 if when == "before":
@@ -865,10 +879,9 @@ class Transfer(ArtifactTest):
                 if when == "after":
                     (self.dest / dst).write_bytes(b"bad")
 
-            with self.subTest(when=when), patch.object(transfer, "commit_download", start), \
+            with self.subTest(when=when), patch("transfer.commit_download", start), \
                     patch("os.link", side_effect=change) as calls:
-                with self.assertRaises(ValueError):
-                    self.receive()
+                self.reject_download()
                 self.assertEqual(calls.call_count, count)
                 if when == "after":
                     self.keep_edit(self.dest / "one", b"bad")
@@ -882,7 +895,7 @@ class Transfer(ArtifactTest):
         link = os.link
         self.put_zip("one", "two")
         for symlink, replace, lost in product((False, True), repeat=3):
-            self.fresh_destination(f"out-{symlink}-{replace}-{lost}")
+            self.new_dest(f"out-{symlink}-{replace}-{lost}")
             original = self.source_file(b"keep")
 
             def swap(pending, name, **options):
@@ -900,8 +913,8 @@ class Transfer(ArtifactTest):
                     raise TimeoutError("link receipt")
 
             with self.subTest(symlink=symlink, replace=replace, lost=lost):
-                with patch("os.link", swap), self.assertRaises(TimeoutError if lost else ValueError):
-                    self.receive()
+                with patch("os.link", swap):
+                    self.reject_download(TimeoutError if lost else ValueError)
                 self.assertFalse((self.dest / "one").exists())
                 self.assertEqual(original.read_bytes(), b"keep")
                 output = self.dest / "two"
@@ -921,8 +934,8 @@ class Transfer(ArtifactTest):
                 os.rename(name, self.folder / "moved", src_dir_fd=dst)
                 os.mkdir(name, dir_fd=dst)
 
-        with patch("transfer.scope.rename_exclusive", swap), self.assertRaises(ValueError):
-            self.receive()
+        with patch("transfer.scope.rename_exclusive", swap):
+            self.reject_download()
         self.assertPaths(self.dest / "sub")
         self.assertFalse(list((self.dest / "sub").iterdir()))
 
@@ -958,7 +971,7 @@ class Transfer(ArtifactTest):
         self.put_zip(*NESTED)
         link = os.link
         for replace in (True, False):
-            self.fresh_destination(str(replace))
+            self.new_dest(str(replace))
             first, second = (self.dest / name for name in NESTED)
 
             def interfere(pending, name, **options):
@@ -970,8 +983,8 @@ class Transfer(ArtifactTest):
                         first.write_bytes(b"x" * len(NESTED[0]))
 
             with self.subTest(replace=replace):
-                with patch("os.link", interfere), self.assertRaises(ValueError):
-                    self.receive()
+                with patch("os.link", interfere):
+                    self.reject_download()
                 self.assertFalse(second.exists())
                 if replace:
                     self.assertEqual(first.read_bytes(), b"other")
@@ -986,7 +999,7 @@ class Transfer(ArtifactTest):
         self.env.update(MERGE_BINS)
         for error, message in ((TimeoutError, "interrupted"), (ValueError, "checksum")):
             with self.subTest(message=message):
-                self.fresh_destination(message)
+                self.new_dest(message)
                 with self.partial_download(second, error):
                     self.assertNoDownload(error, message, empty=True)
                 self.retry_files("first", "second")
@@ -998,14 +1011,13 @@ class Transfer(ArtifactTest):
         original.write_bytes(b"keep")
         for linked in (False, True):
             with self.subTest(linked=linked):
-                self.fresh_destination("hardlink" if linked else "existing")
+                self.new_dest("hardlink" if linked else "existing")
                 target = self.dest / "file"
                 if linked:
                     os.link(original, target)
                 else:
                     target.write_bytes(b"keep")
-                with self.assertRaises(FileExistsError):
-                    self.receive()
+                self.reject_download(FileExistsError)
                 self.assertEqual(target.read_bytes(), b"keep")
                 self.assertEqual(original.read_bytes(), b"keep")
                 self.assertEqual(target.samefile(original), linked)
@@ -1022,7 +1034,7 @@ class Transfer(ArtifactTest):
                 raise OSError("write interrupted")
             dst.write(src.read())
 
-        with patch.object(transfer.shutil, "copyfileobj", interrupt):
+        with patch("shutil.copyfileobj", interrupt):
             self.assertNoDownload(OSError, "interrupted", empty=True)
         self.receive()
         self.assertOutput("a", b"first")
@@ -1052,8 +1064,7 @@ class Transfer(ArtifactTest):
 
         with patch.object(Path, "iterdir", scan):
             for path in (self.source, sub / "*"):
-                with self.assertRaises(PermissionError):
-                    self.send(ARTIFACT_PATH=str(path), ARTIFACT_MISSING="ignore")
+                self.reject_upload(PermissionError, ARTIFACT_PATH=str(path), ARTIFACT_MISSING="ignore")
         self.assertNoUpload()
 
     def test_regular_files_only(self):
@@ -1065,13 +1076,12 @@ class Transfer(ArtifactTest):
             link = self.folder / "link"
             link.symlink_to(self.source, target_is_directory=True)
             for path in (link, link / "*", link / "file", link / "sub" / "*", link / ".." / "build"):
-                with self.subTest(path=path), self.assertRaises(ValueError):
-                    self.send(ARTIFACT_PATH=str(path))
+                with self.subTest(path=path):
+                    self.reject_upload(ARTIFACT_PATH=str(path))
             self.dest = link / "out"
             self.assertNoDownload(ValueError)
             (self.source / "link").symlink_to(link, target_is_directory=True)
-            with self.assertRaises(ValueError):
-                self.send(ARTIFACT_PATH=str(self.source))
+            self.reject_upload(ARTIFACT_PATH=str(self.source))
             self.assertFalse(self.objects)
 
     def test_both_writes_are_conditional(self):
@@ -1100,8 +1110,7 @@ class Transfer(ArtifactTest):
             self.skipTest("Windows rejects these filenames")
         for name in ("report:latest", "report\\data"):
             path = self.source_file(b"test", name)
-            with self.assertRaises(ValueError):
-                self.send()
+            self.reject_upload()
             self.assertFalse(self.objects)
             path.unlink()
 

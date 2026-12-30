@@ -116,9 +116,9 @@ class ReleaseTest(ArtifactTest):
 
     def setUp(self):
         super().setUp()
-        fixture = self.folder / "fixture-version"
-        fixture.write_text(TAG[1:])
-        self.install(scope, VERSION_FILE=fixture)
+        self.version = self.folder / "fixture-version"
+        self.version.write_text(TAG[1:])
+        self.install(scope, VERSION_FILE=self.version)
         self.install(handoff, sleep=self.sleep)
         for name, data in assets().items():
             (self.source / name).write_bytes(data)
@@ -154,9 +154,9 @@ class ReleaseTest(ArtifactTest):
 
     def upload(self):
         self.execute("upload")
-        output = self.pin(self.outputs)
-        self.assertEqual(output, {"artifact-id": KEY, "artifact-sha256": self.store.digest})
-        self.env.update(ARTIFACT_PATH=str(self.dest))
+        self.assertEqual(self.pin(self.outputs), {"artifact-id": KEY, "artifact-sha256": self.store.digest})
+        self.env["ARTIFACT_PATH"] = str(self.dest)
+        return self.store.objects[KEY]
 
     def rejected(self, op, reason=None, *, error=RuntimeError, **values):
         with self.expect_error(error, reason):
@@ -250,18 +250,17 @@ class Recovery(ReleaseTest):
         self.assertOnePut(reads=1)
 
     def test_ambiguous_put_rejects_partial_listing(self):
+        def lost(**request):
+            store.puts.append(request)
+            if case == "conflict":
+                store.objects[KEY.replace("/123/", "/124/")] = None
+            if case == "partial":
+                store.paginate = Mock(return_value=[dict(listing(), IsTruncated=True)])
+            raise TimeoutError
+
         for case in ("missing", "conflict", "partial"):
             store = self.store = Store()
             self.sleep.reset_mock()
-
-            def lost(**request):
-                store.puts.append(request)
-                if case == "conflict":
-                    store.objects[KEY.replace("/123/", "/124/")] = None
-                if case == "partial":
-                    store.paginate = Mock(return_value=[dict(listing(), IsTruncated=True)])
-                raise TimeoutError
-
             with self.subTest(case=case), self.intercept("put_object", lost):
                 self.rejected("upload")
                 self.assertEqual(self.sleep.call_count, 3 if case == "missing" else 0)
@@ -331,19 +330,18 @@ class Recovery(ReleaseTest):
         self.assertNoReceipt()
 
     def test_read_retries_do_not_repeat_put(self):
+        def get(**kw):
+            for i in range(5):
+                tries.append(i)
+                if i >= failures:
+                    return writer.get_object(**kw)
+            raise OSError("503 SlowDown")
+
         self.env["ARTIFACT_OP"] = "release-upload"
         for failures in (1, 5):
             self.prepare()
             writer = self.store = Store()
             tries = []
-
-            def get(**kw):
-                for i in range(5):
-                    tries.append(i)
-                    if i >= failures:
-                        return writer.get_object(**kw)
-                raise OSError("503 SlowDown")
-
             reader = Mock(get_object=get, get_paginator=writer.get_paginator, exceptions=Store.exceptions)
             store = transfer.storage({1: writer, 5: reader}.__getitem__)
             if failures == 1:
@@ -377,7 +375,7 @@ class Recovery(ReleaseTest):
         self.failed_get(ClientError(403, "AccessDenied", "GetObject"), 1, ClientError)
 
     def test_readback_retries_do_not_repeat_write(self):
-        for method, fail_at in (("get_object", 1), ("paginate", 2), ("paginate", 3)):
+        for method, fail_at in variants({"get_object": [1], "paginate": [2, 3]}):
             api = self.read_apis[method]
             get = method == "get_object"
             errors = [ConnectionResetError(), ClientError(503, "SlowDown", api)]
@@ -412,10 +410,7 @@ class Recovery(ReleaseTest):
             yield listing(PREFIX, KEY, more="next")
             raise ConnectionResetError
 
-        def interrupted(**request):
-            return partial() if self.store.reads else DEFAULT
-
-        with self.intercept("paginate", interrupted) as pages:
+        with self.intercept("paginate", lambda **kw: partial() if self.store.reads else DEFAULT) as pages:
             self.rejected("upload", error=ConnectionResetError)
         self.assertEqual(pages.call_count, 5)
         self.assertEqual(self.sleep.call_count, 2)
@@ -431,13 +426,10 @@ class Recovery(ReleaseTest):
 
     def test_formal_operations_require_checked_out_version(self):
         self.upload()
-        version = self.folder / "VERSION"
-        version.write_text("1.3.2")
-        with patch.object(scope, "VERSION_FILE", version):
-            for op in ("check", "upload", "download"):
-                path = self.dest if op == "download" else self.source
-                with self.subTest(op=op), self.rejected_before_request(RuntimeError, "版本"):
-                    self.execute(op, ARTIFACT_PATH=str(path))
+        self.version.write_text("1.3.2")
+        for op, path in (("check", self.source), ("upload", self.source), ("download", self.dest)):
+            with self.subTest(op=op), self.rejected_before_request(RuntimeError, "版本"):
+                self.execute(op, ARTIFACT_PATH=str(path))
 
     def test_check_outputs_before_listing(self):
         self.upload()
@@ -508,33 +500,31 @@ class Recovery(ReleaseTest):
             if race == "lost" and b == dest.name:
                 raise KeyboardInterrupt("moved")
 
-        for race in ("read", "move", "swap", "extra", "gone", "edit", "lost", None):
+        errors = {(OSError, "read"): reads, (RuntimeError, "已变"): ("swap", "extra", "edit"),
+                  (KeyboardInterrupt, "moved"): ("lost",)}
+        for (error, reason), race in variants(errors):
             staged = []
             dest = self.dest = self.folder / str(race)
             self.env["ARTIFACT_PATH"] = str(dest)
-            error, reason = (OSError, "read") if race in reads else (RuntimeError, "已变")
-            if race == "lost":
-                error, reason = KeyboardInterrupt, "moved"
             with patch("os.open", wraps=os.open, side_effect=fail), patch.object(scope, "rename_exclusive", rename):
                 self.rejected("download", reason, error=error)
             if race in ("read", "move", "swap"):
                 self.assertEqual((dest / "keep").read_bytes(), b"new")
                 old.rename(self.folder / ("old-" + race))
-            else:
-                self.assertNoDownload()
-                private = gone if race == "gone" else staged[0]
-                self.assertTrue(private.is_dir())
-                if race == "lost":
-                    self.assertAssets(private)
-                if race == "extra":
-                    self.assertTrue((private / "extra").exists())
-                self.execute("download")
-                self.assertAssets()
+                continue
+            self.assertNoDownload()
+            private = gone if race == "gone" else staged[0]
+            self.assertTrue(private.is_dir())
+            if race == "lost":
+                self.assertAssets(private)
+            if race == "extra":
+                self.assertTrue((private / "extra").exists())
+            self.execute("download")
+            self.assertAssets()
         self.assertOnePut()
 
     def test_all_source_metadata_must_match(self):
-        self.upload()
-        data, meta = self.store.objects[KEY]
+        data, meta = self.upload()
         self.assertEqual(set(meta), {"repository", "run", "attempt", "tag", "revision", "sha256"})
         for k, missing in product(meta, (True, False)):
             changed = meta | {k: "mismatch"}
@@ -570,15 +560,14 @@ class Recovery(ReleaseTest):
 
     def test_partial_listing_does_not_mean_absence(self):
         page, end = listing(more="same"), listing()
-        first = PREFIX + "122/1/other.zip"
-        bad = ["0/1/other.zip"] + ["456/" + suffix for suffix in BAD_SUFFIXES]
-        cases = [[], [page], [page, dict(page, ContinuationToken="same")],
-                 [dict(end, KeyCount=1)], [dict(end, KeyCount=False)], *missing_scope(),
-                 [page, end], [dict(end, StartAfter=KEY)], [page, dict(end, ContinuationToken="other")],
-                 [dict(end, NextContinuationToken="x")], [dict(end, Prefix="other/")], [dict(end, Name="other")],
-                 [dict(end, CommonPrefixes=[{}])], [dict(page, NextContinuationToken=1), end],
-                 [listing(PREFIX, KEY, KEY)]]
-        cases.extend(two_pages(first, PREFIX + key) for key in bad)
+        bad = dict(KeyCount=[1, False], StartAfter=[KEY], NextContinuationToken=["x"],
+                   Prefix=["other/"], Name=["other"], CommonPrefixes=[[{}]])
+        cases = [[], [page], [page, dict(page, ContinuationToken="same")], *missing_scope(),
+                 [page, end], [page, dict(end, ContinuationToken="other")],
+                 [dict(page, NextContinuationToken=1), end], [listing(PREFIX, KEY, KEY)]]
+        cases.extend([end | {k: v}] for k, v in variants(bad))
+        keys = ["0/1/other.zip"] + ["456/" + suffix for suffix in BAD_SUFFIXES]
+        cases.extend(two_pages(PREFIX + "122/1/other.zip", PREFIX + key) for key in keys)
         for pages, op in product(cases, ("check", "upload")):
             self.store = Store()
             with self.subTest(op=op, pages=pages), self.mock_pages(pages):
@@ -594,8 +583,7 @@ class Recovery(ReleaseTest):
         self.assertNoDownload()
 
     def test_reject_digest_or_path_conflict(self):
-        self.upload()
-        data, meta = self.store.objects[KEY]
+        data, meta = self.upload()
         self.store.objects[KEY] = data + b"changed", meta
         self.rejected("download", "摘要")
         self.store.objects[KEY] = data, meta
@@ -609,8 +597,7 @@ class Recovery(ReleaseTest):
         self.assertOnePut()
 
     def test_verify_inner_files_too(self):
-        self.upload()
-        _, meta = self.store.objects[KEY]
+        _, meta = self.upload()
         files = assets()
         for name in (*files, "unexpected"):
             bundle = io.BytesIO()

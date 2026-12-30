@@ -150,8 +150,9 @@ def read_zip(store, bucket, bundle, expected, interrupted):
 
 def unpack(data, bundle):
     with ZipFile(BytesIO(data)) as archive:
-        require(sorted(archive.namelist()) == sorted(filenames(bundle.tag)), "ZIP 附件缺失、重复或未知")
-        files = {name: archive.read(name) for name in archive.namelist()}
+        names = [scope.member_name(e) for e in archive.infolist()]
+        require(sorted(names) == sorted(filenames(bundle.tag)), "ZIP 附件缺失、重复或未知")
+        files = {name: archive.read(name) for name in names}
     verify(files, bundle.tag, bundle.revision)
     return files
 

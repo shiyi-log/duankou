@@ -80,6 +80,13 @@ def new_file(parent, name):
     return os.fdopen(fd, "wb")
 
 
+def member_name(entry):
+    if (entry.filename != entry.orig_filename or entry.is_dir()
+            or stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG)):
+        raise ValueError("Unexpected ZIP entry")
+    return entry.filename
+
+
 def check_name(name, error=ValueError):
     if not name or name in (".", "..") or re.search(r'[\\/:*?"<>|\x00-\x1f]', name):
         raise error("Invalid artifact name")

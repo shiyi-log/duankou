@@ -242,7 +242,7 @@ def select(objects, prefix, attempt, name, pattern, exact):
     chosen = {}
     for key in objects:
         match = key.startswith(prefix) and scope.KEY.fullmatch(key)
-        if not match or int(match[1]) > attempt:
+        if not match or int(match[1]) > attempt or scope.RELEASE.fullmatch(match[2] + ".zip"):
             continue
         label = scope.check_name(match[2])
         if exact and key != exact or name and label != name:
@@ -261,9 +261,7 @@ def stage_archive(archive, root, private, source, staged, folders, cleanup):
         if not entries:
             raise ValueError("Empty artifact archive")
         for entry in entries:
-            if entry.is_dir() or (entry.external_attr >> 16) & 0o170000 == 0o120000:
-                raise ValueError("Unexpected archive entry type")
-            parts = member_parts(entry.filename)
+            parts = member_parts(scope.member_name(entry))
             target = scope.local_path(root.joinpath(*parts))
             if (target in staged or target in folders or any(target.is_relative_to(p) for p in private)
                     or any(parent in staged for parent in target.parents)):
@@ -561,7 +559,8 @@ def main():
     sys.path.insert(0, env["ARTIFACT_LIB"])
     import boto3
     from botocore.config import Config
-    from botocore.exceptions import ConnectionClosedError, IncompleteReadError, ReadTimeoutError, ResponseStreamingError
+    from botocore.exceptions import (ConnectionClosedError, ConnectTimeoutError, EndpointConnectionError,
+                                     IncompleteReadError, ReadTimeoutError, ResponseStreamingError)
     if not all(env.get(k) for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")):
         raise ValueError("Missing temporary AWS credentials")
 
@@ -571,17 +570,14 @@ def main():
         s3.meta.events.register_first("needs-retry.s3", reject_redirect)
         return s3
 
-    uncertain = (ConnectionClosedError, ReadTimeoutError, TimeoutError, ConnectionError)
     wrapped = ()
     if env["ARTIFACT_OP"] == "upload":
         from boto3.exceptions import S3UploadFailedError
         wrapped = S3UploadFailedError
-    from botocore.exceptions import ConnectTimeoutError, EndpointConnectionError
-    uncertain += (ConnectTimeoutError, EndpointConnectionError)
-    # A truncated PUT response can follow a committed write. Bound recovery to
-    # these SDK errors independently of any read-only exceptions.
-    stream = ResponseStreamingError, IncompleteReadError
-    run(storage(client, wrapped), uncertain + stream, uncertain + stream)
+    # A truncated PUT response can follow a committed write.
+    errors = TRANSPORT_ERRORS + (ConnectionClosedError, ReadTimeoutError, ConnectTimeoutError,
+                                 EndpointConnectionError, ResponseStreamingError, IncompleteReadError)
+    run(storage(client, wrapped), errors, errors)
 
 
 def service_code(error):
@@ -596,8 +592,12 @@ def transient(error):
     }
 
 
+RELEASE_IO = ("release-upload", "release-stage", "release-recover", "release-download")
+
+
 def storage(client, wrapped=()):
-    if env["ARTIFACT_OP"] == "upload":
+    op = env["ARTIFACT_OP"]
+    if op == "upload":
         # No SDK retries for writes. confirm_upload bounds all GET attempts.
         store = client(1)
         protect_writes(store)
@@ -605,8 +605,8 @@ def storage(client, wrapped=()):
         def get_object(**request):
             try:
                 return store.get_object(**request)
-            except store.exceptions.NoSuchKey as missing:
-                raise FileNotFoundError(request["Key"]) from missing
+            except store.exceptions.NoSuchKey:
+                raise FileNotFoundError("GetObject") from None
             except store.exceptions.ClientError as error:
                 if error.operation_name == "GetObject" and transient(error):
                     raise ConnectionError("Retry read") from error
@@ -627,7 +627,7 @@ def storage(client, wrapped=()):
 
         return SimpleNamespace(upload_fileobj=upload_fileobj, get_object=get_object)
     reader = client(5)
-    if env["ARTIFACT_OP"] in ("release-upload", "release-stage", "release-recover", "release-download"):
+    if op in RELEASE_IO:
         from contextlib import contextmanager
 
         @contextmanager
@@ -656,7 +656,7 @@ def storage(client, wrapped=()):
                     yield from reader.get_paginator(name).paginate(**request)
             return SimpleNamespace(paginate=paginate)
 
-        if env["ARTIFACT_OP"] in ("release-recover", "release-download"):
+        if op in ("release-recover", "release-download"):
             return SimpleNamespace(get_paginator=paginator, get_object=get_object)
         writer = client(1)
         return SimpleNamespace(get_paginator=paginator, get_object=get_object, put_object=put_object)
@@ -666,11 +666,10 @@ def storage(client, wrapped=()):
 
 def run(s3, uncertain=TRANSPORT_ERRORS, interrupted=TRANSPORT_ERRORS):
     prefix = scope.run_prefix(env)
-    if env["ARTIFACT_OP"] in ("release-check", "release-prepare", "release-stage", "release-recover",
-                              "release-upload", "release-download"):
+    op = env["ARTIFACT_OP"]
+    if op in RELEASE_IO + ("release-check", "release-prepare"):
         return release_handoff.run(s3, env, uncertain, interrupted)
     bucket = scope.BUCKET
-    op = env["ARTIFACT_OP"]
     if op not in ("upload", "download", "check-new"):
         raise ValueError("Invalid artifact operation")
     if op == "check-new":
@@ -686,5 +685,13 @@ def run(s3, uncertain=TRANSPORT_ERRORS, interrupted=TRANSPORT_ERRORS):
         download(s3, bucket, prefix, Path(folder))
 
 
+def cli():
+    try:
+        main()
+    except Exception:
+        print("Artifact transfer failed", file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
-    main()
+    sys.exit(cli())
