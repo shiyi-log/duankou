@@ -463,11 +463,20 @@ def main():
     wrapped = ()
     if env["ARTIFACT_OP"] == "upload":
         from boto3.exceptions import S3UploadFailedError
-        from botocore.exceptions import ConnectTimeoutError, EndpointConnectionError
         wrapped = S3UploadFailedError
-        uncertain += (ConnectTimeoutError, EndpointConnectionError)
+    from botocore.exceptions import ConnectTimeoutError, EndpointConnectionError
+    uncertain += (ConnectTimeoutError, EndpointConnectionError)
     # StreamingBody also reports early EOF.
     run(storage(client, wrapped), uncertain, uncertain + (ResponseStreamingError, IncompleteReadError))
+
+
+def transient(error):
+    reply = error.response
+    status = reply.get("ResponseMetadata", {}).get("HTTPStatusCode")
+    code = reply.get("Error", {}).get("Code")
+    return (status, code) in {(400, "RequestTimeout"), (408, "RequestTimeout"), (500, "InternalError"),
+                              (502, "BadGateway"), (503, "SlowDown"), (503, "ServiceUnavailable"),
+                              (504, "GatewayTimeout")}
 
 
 def storage(client, wrapped=()):
@@ -481,6 +490,10 @@ def storage(client, wrapped=()):
                 return store.get_object(**request)
             except store.exceptions.NoSuchKey as missing:
                 raise FileNotFoundError(request["Key"]) from missing
+            except store.exceptions.ClientError as error:
+                if error.operation_name == "GetObject" and transient(error):
+                    raise ConnectionError("Retry read") from error
+                raise
 
         def upload_file(*args, **kwargs):
             try:
@@ -490,8 +503,7 @@ def storage(client, wrapped=()):
                 error = failure.__cause__ or failure.__context__
                 if (isinstance(error, store.exceptions.ClientError)
                         and error.operation_name in ("PutObject", "CompleteMultipartUpload")
-                        and error.response.get("Error", {}).get("Code") == "InternalError"
-                        and error.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 500):
+                        and transient(error)):
                     raise ConnectionError("Uncertain upload") from failure
                 raise
 
@@ -504,9 +516,7 @@ def storage(client, wrapped=()):
             try:
                 return writer.put_object(**request)
             except writer.exceptions.ClientError as exc:
-                reply = exc.response
-                if (exc.operation_name == "PutObject" and reply.get("Error", {}).get("Code") == "InternalError"
-                        and reply.get("ResponseMetadata", {}).get("HTTPStatusCode") == 500):
+                if exc.operation_name == "PutObject" and transient(exc):
                     raise ConnectionError("Uncertain PUT") from exc
                 raise
 

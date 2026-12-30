@@ -384,12 +384,13 @@ class Transfer(Workflow):
         client.upload_file.side_effect = disconnect
         client.get_object.side_effect = self.store.get_object
         for op, status, code in (("PutObject", 500, "InternalError"), ("CompleteMultipartUpload", 500, "InternalError"),
+                                 ("PutObject", 400, "RequestTimeout"), ("CompleteMultipartUpload", 503, "SlowDown"),
                                  ("UploadPart", 500, "InternalError"), ("PutObject", 412, "PreconditionFailed"),
                                  ("PutObject", 403, "AccessDenied")):
             client.reset_mock()
             with self.subTest(op=op, status=status):
                 store = transfer.storage(lambda _: client, Wrapped)
-                if status == 500 and op != "UploadPart":
+                if status in (400, 500, 503) and op != "UploadPart":
                     transfer.upload(store, BUCKET, self.prefix, self.folder)
                     self.assertReceipt(APP)
                     self.outputs.unlink()
@@ -399,6 +400,25 @@ class Transfer(Workflow):
                         transfer.upload(store, BUCKET, self.prefix, self.folder)
                     client.get_object.assert_not_called()
                 client.upload_file.assert_called_once()
+
+    def test_retry_transient_get_without_repeating_generic_upload(self):
+        self.source_file()
+        self.env["ARTIFACT_OP"] = "upload"
+        client = Mock(exceptions=SimpleNamespace(ClientError=ClientError, NoSuchKey=FileNotFoundError))
+        client.upload_file.side_effect = self.store.upload_file
+
+        def read(**kw):
+            if client.get_object.call_count == 1:
+                error = ClientError(503, "SlowDown")
+                error.operation_name = "GetObject"
+                raise error
+            return self.store.get_object(**kw)
+
+        client.get_object.side_effect = read
+        transfer.run(transfer.storage(lambda _: client))
+        self.assertReceipt(APP)
+        client.upload_file.assert_called_once()
+        self.assertEqual(client.get_object.call_count, 2)
 
     def test_upload_response_interrupted_after_write(self):
         class ResponseStreamingError(Exception):

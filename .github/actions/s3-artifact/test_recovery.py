@@ -248,7 +248,8 @@ class Recovery(Workflow):
         class IncompleteReadError(Exception):
             pass
 
-        errors = SimpleNamespace(ConnectionClosedError=ConnectionError, ReadTimeoutError=TimeoutError,
+        errors = SimpleNamespace(ConnectTimeoutError=TimeoutError, EndpointConnectionError=ConnectionError,
+                                 ConnectionClosedError=ConnectionError, ReadTimeoutError=TimeoutError,
                                  ResponseStreamingError=OSError, IncompleteReadError=IncompleteReadError)
         sdk = {"boto3": Mock(), "botocore.config": Mock(), "botocore.exceptions": errors}
         sdk["boto3"].client.return_value = self.store
@@ -548,6 +549,11 @@ class Recovery(Workflow):
         self.store.objects.clear()
         self.rejected("download", "缺失")
         self.assertFalse(self.dest.exists())
+        self.assertOnePut()
+
+    def test_request_timeout_reconciles_once(self):
+        self.store.put_error = ClientError(400, "RequestTimeout")
+        self.upload()
         self.assertOnePut()
 
     def test_extra_links_rejected_before_packaging(self):
