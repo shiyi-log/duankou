@@ -115,10 +115,10 @@ def actor(obj, uid, name, kind="Bot"):
     return (obj.get("id"), obj.get("login"), obj.get("type")) == (uid, name, kind)
 
 
-def eligible(pr):
+def eligible(pr, *, allow_draft=False):
     head, base = pr["head"], pr["base"]
     fork = head.get("repo") or {}
-    return (pr["state"] == "open" and pr["draft"] is False
+    return (pr["state"] == "open" and (pr["draft"] is False or (allow_draft and pr["draft"] is True))
             and actor(pr["user"], OWNER, "shiyi-log", "User")
             and base["ref"] == "main" and base["repo"]["id"] == SOURCE
             and base["repo"]["full_name"] == ORG and base["repo"]["private"] is False
@@ -800,8 +800,10 @@ def retire_previous(pr):
                 data = call("graphql", dict(query=query, variables=dict(ids=ids)))
                 rows = data["data"]["nodes"]
                 require(not data.get("errors") and [r["oid"] for r in rows] == extra, "祖先状态缺失")
-                known.extend(r["oid"] for r in rows if priority(r))
+                require(all(r["status"] is None or type(r["status"]["contexts"]) is list for r in rows), "状态缺失")
+                known.extend([r["oid"] for r in rows if priority(r)])
             except Exception:
+                known.extend(extra)
                 incomplete = True
         unknown = unknown[64:]
     for head in known + unknown:
@@ -846,7 +848,7 @@ def retire_previous(pr):
             change = CandidateChanged("核验期间换源", confirmed_candidate(current))
             change.detail = detail_key(current)
             raise change
-        require(eligible(current), "PR 已变")
+        require(eligible(current, allow_draft=True), "PR 已变")
         key = confirmed_candidate(current) or key
         if last and last["state"] == "failure":
             require(actions(last) and key.merge and not blocker(key, markers), "保留旧阻断")

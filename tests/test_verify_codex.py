@@ -677,11 +677,23 @@ class VerifyCodexTests(unittest.TestCase):
         for items in ([item], [], [dict(item, state="SUCCESS")], [item, item], [{}]):
             self.assertEqual(review.priority(dict(status=dict(contexts=items))) is None, items == [item])
 
-    def test_unbounded_fallback_stops_without_approval(self):
+    def long_history(self):
         nodes = [dict(commit=dict(oid=f"{i:040x}")) for i in range(101)]
         self.past["commits"] = dict(nodes=nodes, pageInfo=dict(hasNextPage=False))
         for row in nodes:
             self.data[status_path(row["commit"]["oid"])] = []
+        return nodes
+
+    def test_draft_scans_later_history(self):
+        head = self.long_history()[-1]["commit"]["oid"]
+        with patch.dict(self.pr, draft=True), self.track_heads({head: [saved()]}) as posts:
+            self.assertScan(1)
+            self.assertScan(0)
+            self.assertEqual(posts[head], [review.shared_pending(head)])
+        self.assertTrue(all(s["state"] == "pending" for s in self.writes))
+
+    def test_unbounded_fallback_stops_without_approval(self):
+        nodes = self.long_history()
         self.seed("failure", candidate=ALTERNATE)
         self.assertScan(1)
         self.assertTrue(all(s["state"] == "pending" for s in self.writes))
@@ -692,10 +704,10 @@ class VerifyCodexTests(unittest.TestCase):
         status = dict(contexts=[dict(context=review.CONTEXT, state="SUCCESS")])
         other = nodes[-1]["commit"]
         other["status"] = status
-        self.ancestor = None
-        with self.track_heads({other["oid"]: [saved()]}) as posts:
-            self.assertScan(1)  # 祖先批量查询不可用
-            self.assertTrue(posts[other["oid"]])
+        for self.ancestor in (None, lost):
+            with self.track_heads({h["oid"]: [saved()] for h in (other, lost)}) as posts:
+                self.assertScan(1)
+                self.assertTrue(all(posts.values()))
         self.ancestor = dict(lost, status=dict(contexts=[dict(context="CI", state="SUCCESS")]))
         with scripted_reads({status_path(lost["oid"]): repeat(TimeoutError)}):
             self.assertScan(0)
