@@ -33,14 +33,22 @@ def assets():
             "manifest.json": json.dumps(manifest).encode()}
 
 
+class ClientError(Exception):
+    operation_name = "PutObject"
+
+    def __init__(self, status, code):
+        self.response = dict(Error=dict(Code=code), ResponseMetadata=dict(HTTPStatusCode=status))
+
+
 class Store(Inventory):
     prefixes = (PREFIX,)
+    exceptions = SimpleNamespace(ClientError=ClientError)
 
     def __init__(self):
         super().__init__()
         self.puts = []
         self.reads = []
-        self.lose_receipt = False
+        self.put_error = None
 
     def put_object(self, **request):
         self.puts.append(request)
@@ -50,8 +58,8 @@ class Store(Inventory):
         if key in self.objects:
             raise FileExistsError(key)
         self.objects[key] = request["Body"], request["Metadata"]
-        if self.lose_receipt:
-            raise TimeoutError("lost acknowledgement")
+        if self.put_error:
+            raise self.put_error
 
     def get_object(self, Bucket, Key):
         assert (Bucket, Key) == (BUCKET, KEY)
@@ -74,7 +82,7 @@ class Recovery(Workflow):
 
     def execute(self, op, **values):
         with patch.dict(self.env, ARTIFACT_OP="release-" + op, **values):
-            transfer.run(self.store)
+            transfer.run(transfer.storage(lambda _: self.store) if op == "upload" else self.store)
 
     def upload(self):
         self.execute("upload")
@@ -87,7 +95,7 @@ class Recovery(Workflow):
         # Existing objects from unrelated releases occupy the first two pages.
         self.store.objects.update({PREFIX + "121/1/other.zip": None, PREFIX + "122/1/other.zip": None})
         self.execute("check")
-        self.store.lose_receipt = True
+        self.store.put_error = TimeoutError()
         self.upload()
         self.source.rename(self.folder / "gone")
         self.execute("download", GITHUB_RUN_ATTEMPT="2")
@@ -98,14 +106,14 @@ class Recovery(Workflow):
             self.execute("check", GITHUB_RUN_ATTEMPT="2")
 
     def test_missing_object_or_definite_failure_cannot_issue_receipt(self):
-        for error in (TimeoutError(), ConnectionError(), FileExistsError(), PermissionError()):
+        for error in (TimeoutError(), ConnectionError(), FileExistsError(), PermissionError(),
+                      ClientError(403, "AccessDenied"), ClientError(412, "PreconditionFailed")):
             with self.subTest(error=error), patch.object(self.store, "put_object", side_effect=error) as put:
                 expected = RuntimeError if isinstance(error, (TimeoutError, ConnectionError)) else type(error)
                 with self.assertRaises(expected):
                     self.execute("upload")
                 put.assert_called_once()
-                self.assertFalse(self.outputs.exists())
-                self.assertFalse(self.store.reads)
+                self.assertFalse(self.outputs.exists() or self.store.reads)
 
     def test_server_metadata_alone_is_not_proof_of_upload(self):
         def replace_and_disconnect(**request):
@@ -121,17 +129,14 @@ class Recovery(Workflow):
 
     def test_ambiguous_put_waits_only_for_a_complete_empty_listing(self):
         paginate = self.store.paginate
-        self.store.lose_receipt = True
-        calls = []
+        self.store.put_error = ClientError(500, "InternalError")
 
         def delayed(**kw):
-            if self.store.puts:
-                calls.append(kw)
-                if len(calls) <= 2:
-                    return [dict(IsTruncated=False, KeyCount=0)]
+            if self.store.puts and listing.call_count <= 3:
+                return [dict(IsTruncated=False, KeyCount=0)]
             return paginate(**kw)
 
-        with patch.object(self.store, "paginate", side_effect=delayed):
+        with patch.object(self.store, "paginate", side_effect=delayed) as listing:
             self.upload()
         self.assertEqual([c.args[0] for c in self.sleep.call_args_list], [1, 2])
         self.assertEqual(len(self.store.puts), 1)
@@ -201,12 +206,27 @@ class Recovery(Workflow):
                                  ResponseStreamingError=OSError, IncompleteReadError=IncompleteReadError)
         sdk = {"boto3": Mock(), "botocore.config": Mock(), "botocore.exceptions": errors}
         sdk["boto3"].client.return_value = self.store
+        self.store.meta = Mock()
         self.env.update(ARTIFACT_LIB="offline", ARTIFACT_OP="release-upload",
                         AWS_ACCESS_KEY_ID="mock", AWS_SECRET_ACCESS_KEY="mock", AWS_SESSION_TOKEN="mock")
         with patch.dict(sys.modules, sdk), patch.object(sys, "path", sys.path[:]):
             self.check_interrupted_stream(IncompleteReadError, transfer.main)
         configs = sdk["botocore.config"].Config.call_args_list
         self.assertEqual([c.kwargs["retries"]["total_max_attempts"] for c in configs], [5, 1, 5, 1])
+        hooks = self.store.meta.events.register_first
+        self.assertEqual(hooks.call_count, 4)
+        hooks.assert_called_with("needs-retry.s3", transfer.reject_redirect)
+
+    def test_no_sdk_redirect(self):
+        def check(status, code="", region="ap-southeast-1"):
+            http = Mock(status_code=status, headers={"x-amz-bucket-region": region})
+            transfer.reject_redirect((http, dict(Error=dict(Code=code))))
+
+        for args in [(301,), (307,), (400, "PermanentRedirect"), (400, "AuthorizationHeaderMalformed"),
+                     (503, "", "us-east-1")]:
+            with self.assertRaises(ValueError):
+                check(*args)
+        check(503)
 
     def test_validation_error_never_retries_or_emits_a_receipt(self):
         get = self.store.get_object
@@ -228,24 +248,20 @@ class Recovery(Workflow):
         for failures in (1, 5):
             self.store = Store()
 
-            def read(**kw):
-                if read_attempt.call_count <= failures:
-                    raise OSError("503 SlowDown")
-                return self.store.get_object(**kw)
-
-            read_attempt = Mock(side_effect=read)
+            read_attempt = Mock(side_effect=[OSError("503 SlowDown")] * failures + [None])
 
             def get(**kw):
-                # Model the SDK's finite retry budget, not a second application retry loop.
+                # Simulate SDK retries.
                 for attempt in range(5):
                     try:
-                        return read_attempt(**kw)
+                        read_attempt()
                     except OSError:
                         if attempt == 4:
                             raise
+                    else:
+                        return self.store.get_object(**kw)
 
-            clients = {1: Mock(put_object=self.store.put_object),
-                       5: Mock(get_paginator=self.store.get_paginator, get_object=get)}
+            clients = {1: self.store, 5: Mock(get_paginator=self.store.get_paginator, get_object=get)}
             store = transfer.storage(clients.__getitem__)
             if failures == 1:
                 transfer.run(store)
@@ -260,7 +276,7 @@ class Recovery(Workflow):
             self.assertEqual(len(self.store.puts), 1)
 
     def test_failed_readback_never_completes_upload_or_rebuilds(self):
-        self.store.lose_receipt = True
+        self.store.put_error = TimeoutError()
         with patch.object(self.store, "get_object", side_effect=TimeoutError), self.assertRaises(TimeoutError):
             self.execute("upload")
         self.assertFalse(self.outputs.exists())
@@ -331,7 +347,11 @@ class Recovery(Workflow):
 
     def test_partial_listing_does_not_mean_absence(self):
         page = dict(IsTruncated=True, KeyCount=0, NextContinuationToken="same")
-        for pages in ([], [page], [page, page], [dict(IsTruncated=False, KeyCount=1)]):
+        end = dict(IsTruncated=False, KeyCount=0)
+        for pages in ([], [page], [page, page], [dict(end, KeyCount=1)], [dict(end, KeyCount=False)],
+                      [dict(end, NextContinuationToken="x")], [dict(end, Prefix="other/")],
+                      [dict(end, CommonPrefixes=[{}])], [dict(page, NextContinuationToken=1), end],
+                      [dict(end, KeyCount=2, Contents=[dict(Key=KEY)] * 2)]):
             with patch.object(self.store, "paginate", return_value=pages), self.assertRaises(RuntimeError):
                 self.execute("upload")
         self.assertFalse(self.store.puts)

@@ -100,6 +100,14 @@ class BuildHistoryTests(unittest.TestCase):
             self.prior.update(display_title=title)
             guard.check(self.env)
 
+    def test_legacy_push_must_identify_a_different_release(self):
+        self.prior.update(event="push", head_branch="v1.3.0")
+        guard.check(self.env)
+        for ref in (TAG, "main", None):
+            self.prior.update(head_branch=ref)
+            with self.assertRaises(RuntimeError):
+                guard.check(self.env)
+
     def test_missing_or_ambiguous_evidence_stops(self):
         page = self.pages[route(41, 1)]
         for obj, changes in ((self.current, dict(head_sha="c" * 40)),

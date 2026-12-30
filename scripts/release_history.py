@@ -68,6 +68,11 @@ def check(env):
         require(run["repository"]["id"] == IDS[SOURCE], "运行仓库不符")
         # Missing dispatch metadata cannot establish that a prior build was out of scope.
         branch = run.get("head_branch")
+        if run.get("event") == "push":
+            require(run["status"] == "completed" and run["head_repository"]["id"] == IDS[SOURCE]
+                    and isinstance(branch, str) and re.fullmatch("v" + VERSION_PATTERN, branch)
+                    and branch != tag, "旧版标签发布无法排除同版构建")
+            continue
         require(run.get("event") == "workflow_dispatch" and isinstance(branch, str)
                 and re.fullmatch(r"\S+", branch), "无法确认发布运行来源")
         if branch != "main":

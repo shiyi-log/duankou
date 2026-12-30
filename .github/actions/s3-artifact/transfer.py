@@ -240,6 +240,20 @@ def download(s3, bucket, prefix, tmp):
         print("Verified " + key)
 
 
+def reject_redirect(response, **kwargs):
+    # Botocore's S3 redirector can retry even with total_max_attempts=1.
+    if response is None:
+        return
+    http, parsed = response
+    error = parsed.get("Error", {})
+    if (300 <= http.status_code < 400
+            or http.headers.get("x-amz-bucket-region", scope.REGION) != scope.REGION
+            or error.get("Region", scope.REGION) != scope.REGION
+            or error.get("Code") in ("301", "400", "PermanentRedirect", "AuthorizationHeaderMalformed",
+                                     "IllegalLocationConstraintException")):
+        raise ValueError("Unexpected S3 redirect or region")
+
+
 def main():
     scope.run_prefix(env)
     sys.path.insert(0, env["ARTIFACT_LIB"])
@@ -251,7 +265,9 @@ def main():
 
     def client(attempts):
         retries = {"mode": "standard", "total_max_attempts": attempts}
-        return boto3.client("s3", region_name=env["ARTIFACT_REGION"], config=Config(retries=retries))
+        s3 = boto3.client("s3", region_name=scope.REGION, config=Config(retries=retries))
+        s3.meta.events.register_first("needs-retry.s3", reject_redirect)
+        return s3
 
     uncertain = (ConnectionClosedError, ReadTimeoutError, TimeoutError, ConnectionError)
     # StreamingBody reports early EOF separately from a protocol interruption.
@@ -261,9 +277,20 @@ def main():
 def storage(client):
     reader = client(5)
     if env["ARTIFACT_OP"] == "release-upload":
-        # Only the conditional PUT is single-shot. LIST and GET keep SDK retries.
+        writer = client(1)
+
+        def put_object(**request):
+            try:
+                return writer.put_object(**request)
+            except writer.exceptions.ClientError as exc:
+                reply = exc.response
+                if (exc.operation_name == "PutObject" and reply.get("Error", {}).get("Code") == "InternalError"
+                        and reply.get("ResponseMetadata", {}).get("HTTPStatusCode") == 500):
+                    raise ConnectionError("Uncertain PUT") from exc
+                raise
+
         return SimpleNamespace(get_paginator=reader.get_paginator, get_object=reader.get_object,
-                               put_object=client(1).put_object)
+                               put_object=put_object)
     protect_writes(reader)
     return reader
 
