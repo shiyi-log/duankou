@@ -495,10 +495,8 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), undo=F
                 break
     try:
         after = snapshot()
-        require(after and written(after[0], desired) and
-                (saved is None or written(saved, desired) and after[0]["id"] == saved["id"]),
-                "无法确认回写结果")
-        if saved is not None and after[1:] == before:
+        require(written(after[0], desired) and (not saved or after[0]["id"] == saved["id"]), "回写未确认")
+        if saved and after[1:] == before and written(saved, desired):
             return after[0]
         if desired["state"] != "success":
             blocked = blocker(c, after)

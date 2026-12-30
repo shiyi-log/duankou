@@ -1433,8 +1433,8 @@ class VerifyCodexTests(unittest.TestCase):
             if self.writes and (advance == "post" and first or advance == route):
                 self.data[MAIN]["object"]["sha"] = self.pr["base"]["sha"] = "d" * 40
             if first and lost:
-                if lost == "partial":
-                    return {}
+                if isinstance(lost, str):
+                    return {"id": result["id"]} if lost == "partial" else {}
                 raise TimeoutError
             return result
 
@@ -1450,7 +1450,7 @@ class VerifyCodexTests(unittest.TestCase):
     def reset_base(self):
         self.data[MAIN]["object"]["sha"] = self.pr["base"]["sha"] = C.base
 
-    @cases(initial=None, advance=("post", "graphql"), lost=(False, True, "partial"),
+    @cases(initial=None, advance=("post", "graphql"), lost=(False, True, "partial", "empty"),
            turn=(4, 5, 6, 99), bad=(TimeoutError, [], None, [{}], [dict(context=gate.CONTEXT, id=7)], "old", "partial"))
     def test_withdraw_after_main_moves(self, advance, lost, turn, bad):
         self.reset_base()
@@ -1476,8 +1476,9 @@ class VerifyCodexTests(unittest.TestCase):
         self.states("success", "failure")
         self.one_of("local", "blocked")
 
-    def test_lost_pending_cannot_hide_failure(self):
-        race = self.race_post(saved("failure", id=44), lost=True, state="pending")
+    @cases(initial=None, lost=(True, "partial", "empty"))
+    def test_lost_pending_cannot_hide_failure(self, lost):
+        race = self.race_post(saved("failure", id=44), lost=lost, state="pending")
         self.scan(1, race, self.routes({COMMENTS: []}), timeout_at("withdraw"))
         self.states("pending", "failure")
 
