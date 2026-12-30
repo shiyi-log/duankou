@@ -942,40 +942,45 @@ def retire_previous(pr, outer):
     # 分页成本不固定。完整验证连续前缀才记进度，已有阻断时轮换起点。
     heads.update(clues)
     urgent = list(dict.fromkeys(known + list(clues)))
-    sparse = len(urgent) <= 8 and not blocked
-    queue = unknown if sparse else list(dict.fromkeys(urgent + unknown))
     budget = remaining - 60 - 10 * pages_cost
     width = min(64 if remaining >= 160 else 32 if remaining >= 128 else 16, max(1, budget))
+
+    def progress(group, success):
+        rows = [heads[h] for h in group] if success else group
+        return stamp("states", rows) + f"-{len(group)}"
+
+    sizes = sorted({int(v.split("-")[2]) for v in verified if v.count("-") == 2}, reverse=True)
+
+    def resume(queue, success):
+        while sizes and not blocked and queue:
+            size = next((i for i in sizes if i <= len(queue) and progress(queue[:i], success) in verified), 0)
+            if not size:
+                break
+            cached.extend(queue[:size])
+            queue = queue[size:]
+        return queue
+
+    urgent = resume(urgent, True)
+    unknown = resume(unknown, False)
+    queue = list(dict.fromkeys(urgent + unknown))
     if blocked and queue:
         groups = (len(queue) + width - 1) // width
         start = (offset(groups, span) * width + offset(width, span * groups)) % len(queue)
         queue = queue[start:] + queue[:start]
-
-    def progress(group):
-        rows = group if sparse else [heads[h] if priority(heads[h], n) else h for h in group]
-        return stamp("states", rows) + f"-{len(group)}"
-
-    sizes = sorted({int(v.split("-")[2]) for v in verified if v.count("-") == 2}, reverse=True)
-    while sizes and not blocked and queue:
-        size = next((i for i in sizes if i <= len(queue) and progress(queue[:i]) in verified), 0)
-        if not size:
-            break
-        cached.extend(queue[:size])
-        queue = queue[size:]
-    refresh = min(4, width, max(1, budget - width))
     group = queue[:width]
+    refresh = min(4, width, max(1, budget - width))
+    lookups = list(dict.fromkeys(group + rotate(cached, refresh, span)))
+
+    # 成功线索与普通提交分别记录，避免新线索挤掉普通提交的进度。
+    def checked(done):
+        return progress(done[:len(urgent)], True) if urgent else progress(done, False)
+
     if len(group) < len(queue):
-        checkpoint = progress(group)
-    # 先查少量明确成功，再按实际消耗记下已完成的连续前缀。
-    first = urgent if sparse else []
-    lookups = list(dict.fromkeys(first + group + rotate(cached, refresh, span)))
+        checkpoint = checked(group)
     for i, head in enumerate(lookups):
         if i and (remaining < 65 + 10 * pages_cost or monotonic() + 70 >= deadline):
-            done = [h for h in group if h in lookups[:i]]
-            if len(done) < len(group) or (group and not checkpoint):
-                checkpoint = progress(done) if done else None
-                incomplete |= not checkpoint
-            incomplete |= i < len(first)
+            if i < len(group) or (group and not checkpoint):
+                checkpoint = checked(group[:i])
             break
         if remaining < 20 or monotonic() + 45 >= deadline:
             incomplete = True
@@ -1018,6 +1023,7 @@ def retire_previous(pr, outer):
         raise change
     require(not incomplete, "旧状态不完整")
     if checkpoint:
+        require(not blocked, "保留旧阻断")
         key = Candidate(n, base, source, "")
         last = latest(key)
         current = read(f"/pulls/{n}")

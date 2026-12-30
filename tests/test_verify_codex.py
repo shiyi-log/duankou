@@ -990,7 +990,7 @@ class VerifyCodexTests(unittest.TestCase):
         cases = [(64, 5, 4, True, 1), (64, 5, 8, True, 2), (32, 500, 448, True, 1),
                  (32, 500, 300, False, 1), (1, 1186, 45, False, 1),
                  (1, 2601, 180, False, 1), (1, 4401, 145, False, 1), (1, 267, 12, False, 1),
-                 (1, 14001, 280, False, 1), (1, 26, 32, True, 1), (1, 26, 8, False, 1)]
+                 (1, 14001, 280, False, 1), (1, 26, 32, True, 1), (1, 26, 8, False, 1), (1, 10, 8, False, 1)]
         for total, count, rounds, blocked, peers in cases:
             tips = [f"{i:040x}" for i in range(total)]
             status = dict(contexts=[dict(context=review.CONTEXT, state="PENDING")])
@@ -1018,9 +1018,9 @@ class VerifyCodexTests(unittest.TestCase):
                             for i, r in enumerate(reversed(self.writes)) if start <= i < start+100]
                 if "/statuses?" in route:
                     h = route.split("/")[-2]
-                    if count == 26 and h in clues:
+                    if count in (10, 26) and h in clues:
                         path, _, page = route.partition("&page=")
-                        if page != "9":
+                        if page != ("20" if count == 10 else "9"):
                             return [dict(context=page or "other")] * 100
                         route = path
                     seen.add(h)
@@ -1030,8 +1030,8 @@ class VerifyCodexTests(unittest.TestCase):
                 ids[tip] = [f"{1000+i*count+j:040x}" for j in range(count-1)] + [tip]
                 for head in ids[tip]:
                     self.data[status_path(head)] = []
-            if count in (267, 26):
-                for h in ids[tips[0]][:165 if count == 267 else 24]:
+            if count in (267, 26, 10):
+                for h in ids[tips[0]][:165 if count == 267 else count-2]:
                     clues[h] = dict(contexts=[dict(context=review.CONTEXT, state="SUCCESS", targetUrl=None)])
                     self.data[status_path(h)] = [saved(candidate=OTHER_PR)]
             lost = ids[tips[-1]][-2]
