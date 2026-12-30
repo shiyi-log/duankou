@@ -321,7 +321,7 @@ class VerifyCodexTests(unittest.TestCase):
             self.reset(initial)
             yield
 
-    def cases(*, initial=OMITTED, **axes):
+    def cases(*, initial=None, **axes):
         from functools import wraps
 
         def decorate(test):
@@ -330,8 +330,7 @@ class VerifyCodexTests(unittest.TestCase):
                 for values in product(*axes.values()):
                     params = dict(zip(axes, values))
                     with self.case(**params):
-                        if initial is not OMITTED:
-                            self.reset(initial)
+                        self.reset(initial)
                         test(self, **params)
             return run
         return decorate
@@ -1306,7 +1305,7 @@ class VerifyCodexTests(unittest.TestCase):
         for security in (DISABLED, CLEAN):
             self.equal(gate.verdict(summary(dirty, security), C.head), FAIL)
 
-    @cases(initial=None, key=("has_any_findings", "has_unresolved_findings"),
+    @cases(key=("has_any_findings", "has_unresolved_findings"),
            value=(0, 1, "false", "true", None, OMITTED, False, True))
     def test_security_flags_must_be_boolean(self, key, value):
         self.check_security_status(with_field(CLEAN, key, value), OK if value is False else WAIT)
@@ -1366,7 +1365,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.suspended(7)
         self.renew()
 
-    @cases(initial=None, change=BOOL)
+    @cases(change=BOOL)
     def test_evidence_changed_after_write(self, change):
         valid = gate.receipt(C)
         fault = (stub("candidate", [C, C, ALT]) if change else
@@ -1473,7 +1472,7 @@ class VerifyCodexTests(unittest.TestCase):
 
         return mock_calls(post)
 
-    @cases(initial=None, prior=(C, ALT, OTHER_PR), lost=(True, False))
+    @cases(prior=(C, ALT, OTHER_PR), lost=(True, False))
     def test_racing_renewal_invalidates_stale_failure(self, prior, lost):
         self.early(True)
         self.scan(1, self.race_post(renewal(id=44, candidate=prior), lost=lost, state=FAIL))
@@ -1483,7 +1482,7 @@ class VerifyCodexTests(unittest.TestCase):
     def reset_base(self):
         self.data[MAIN]["object"]["sha"] = self.pr["base"]["sha"] = C.base
 
-    @cases(initial=None, advance=("post", "graphql"), lost=(False, True, "partial", "empty"),
+    @cases(advance=("post", "graphql"), lost=(False, True, "partial", "empty"),
            turn=(4, 5, 6, 99), bad=(TimeoutError, [], None, [{}], [dict(context=gate.CONTEXT, id=7)], "old", "partial"))
     def test_withdraw_after_main_moves(self, advance, lost, turn, bad):
         self.reset_base()
@@ -1496,20 +1495,20 @@ class VerifyCodexTests(unittest.TestCase):
         self.scan(1, race, read_once(STATUSES, turn, bad))
         self.renewed()
 
-    @cases(initial=None, lost=BOOL)
+    @cases(lost=BOOL)
     def test_empty_reads_after_post(self, lost):
         self.reset_base()
         reads = chain(repeat(DEFAULT, 3), [[], []], repeat(DEFAULT))
         self.scan(1, self.race_post(lost=lost, advance="post"), replies({STATUSES: reads}))
         self.renewed()
 
-    @cases(initial=None, writer=(OWNER, WRITER), lost=BOOL)
+    @cases(writer=(OWNER, WRITER), lost=BOOL)
     def test_concurrent_failure_wins(self, writer, lost):
         self.scan(1, self.race_post(saved(FAIL, writer, id=44), lost=lost))
         self.states(OK, FAIL)
         self.one_of("local", "blocked")
 
-    @cases(initial=None, lost=(True, "partial", "empty"))
+    @cases(lost=(True, "partial", "empty"))
     def test_lost_pending_cannot_hide_failure(self, lost):
         race = self.race_post(saved(FAIL, id=44), lost=lost, state=WAIT)
         self.scan(1, race, self.routes({COMMENTS: []}), timeout_at("withdraw"))
@@ -1527,7 +1526,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.switch()
         self.renew(gate.candidate(7))
 
-    @cases(initial=None, merge=(None, C.merge))
+    @cases(merge=(None, C.merge))
     def test_withdrawal_recovers_candidate(self, merge):
         unknown = dict(self.pr, mergeable=None, merge_commit_sha=merge)
         self.scan(1, self.detail_reads(unknown))
@@ -1581,7 +1580,7 @@ class VerifyCodexTests(unittest.TestCase):
                 self.fresh(when=at("14:15:00"))
                 self.equal(len(self.writes), 2)
 
-    @cases(initial=None, lost=(False, True, "partial"), block=BOOL, gap=((), (DEFAULT,)))
+    @cases(lost=(False, True, "partial"), block=BOOL, gap=((), (DEFAULT,)))
     def test_delayed_success(self, lost, block, gap):
         self.reset_base()
         self.seed(WAIT, id=22)
@@ -1592,7 +1591,7 @@ class VerifyCodexTests(unittest.TestCase):
             self.scan(1, race, replies({STATUSES: reads}))
         self.states(OK, FAIL if block else WAIT)
 
-    @cases(initial=None, writer=(OWNER, WRITER), lost=(True, False))
+    @cases(writer=(OWNER, WRITER), lost=(True, False))
     def test_other_run_keeps_its_success(self, writer, lost):
         with mock_gate("RUN", "#run-" + "f" * 32):
             peer = saved(writer=writer, id=9)
@@ -1609,6 +1608,28 @@ class VerifyCodexTests(unittest.TestCase):
         self.single(OK)
         self.equal(self.rows[0], peer)
 
+    @cases(timeout=(0, 1, 2))
+    def test_protect_undo(self, timeout):
+        now = reads = bases = 0
+
+        def api(route, payload):
+            nonlocal now, reads, bases
+            if self.writes:
+                reads += route.endswith(STATUSES)
+                bases += MAIN in route
+                if not timeout and reads == 1 and STATUSES in route:
+                    return [dict(context=route)] * 100
+                if timeout and reads < 2:
+                    now = min(now + 30, gate.deadline)
+                if now >= gate.deadline or timeout and bases >= timeout and MAIN in route:
+                    raise TimeoutError
+            return self.github(route, payload)
+
+        with mock_gate("monotonic", side_effect=lambda: now), mock_gate("deadline", 175 if timeout == 2 else 70), \
+                mock_gate("remaining", 90), self.budgeted(api), self.raises((ValueError, TimeoutError)):
+            self.expect()
+        self.states(OK, WAIT)
+
     def test_undo_request_timeout(self):
         with self.race_post(advance="post") as post:
             faults = iter([True, False])
@@ -1619,7 +1640,7 @@ class VerifyCodexTests(unittest.TestCase):
             self.scan(1, stub("call", drop))
         self.pending()
 
-    @cases(initial=None, batch=BOOL)
+    @cases(batch=BOOL)
     def test_force_then_interrupted_first_scan(self, batch):
         self.force_push(dict(oid=MOVED.head))
         if batch:
@@ -1705,7 +1726,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.one_renewal()
         self.still(LATE)
 
-    @cases(initial=None, conflict_at=(1, 2, 3))
+    @cases(conflict_at=(1, 2, 3))
     def test_list_glitch_keeps_review_time(self, conflict_at):
         self.after_renewal()
         self.scan(1, read_once(PULLS, conflict_at, [self.alternate]))
@@ -1735,7 +1756,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.rescan(stub("unique_head", delete))
         self.single(WAIT)
 
-    @cases(initial=None, issues=BOOL, missing=(True, False))
+    @cases(issues=BOOL, missing=(True, False))
     def test_unavailable_merge_before_source_move(self, issues, missing):
         moved = self.pr_at(MOVED.head)
         first = dict(self.pr, **(MISSING_MERGE if missing else {}))
@@ -1791,7 +1812,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.check_move(path, [], binding=MOVED, state=WAIT, missing=True)
         self.check_move(path, [MOVED.status(WAIT)], binding=MOVED, missing=True)
 
-    @cases(initial=None, prior=(None, FAIL, "timeout"), state=(OK, FAIL), draft=BOOL)
+    @cases(prior=(None, FAIL, "timeout"), state=(OK, FAIL), draft=BOOL)
     def test_follow_moves_past_status_errors(self, prior, state, draft):
         middle, final = MOVED.head, "f" * 40
         other = Candidate(8, C.base, final, C.merge)
@@ -1826,7 +1847,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.true(3 <= calls < 12)
         self.idle()
 
-    @cases(initial=None, turn=(2, 3), state=(OK, WAIT, FAIL))
+    @cases(turn=(2, 3), state=(OK, WAIT, FAIL))
     def test_confirmation_tracks_replacement(self, turn, state):
         head = MOVED.head
         moved = self.pr_at(head, merge_commit_sha=MOVED.merge)

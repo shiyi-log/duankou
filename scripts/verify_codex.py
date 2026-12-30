@@ -1,4 +1,4 @@
-"""从组织 main 核验 Codex 官方审查摘要，不读取或运行 PR 代码。"""
+"""仅从组织 main 核验审查。"""
 
 import hashlib
 import json
@@ -88,7 +88,7 @@ remaining, deadline = REQUESTS, float("inf")
 def call(route, payload=None):
     global remaining
     seconds = deadline - monotonic()
-    require(remaining > 0 and seconds > 0, "本轮请求已达上限")
+    require(remaining > 0 and seconds > 0, "请求超限")
     remaining -= 1
     args = ["gh", "api", "--hostname", "github.com", route]
     if payload is not None:
@@ -152,7 +152,6 @@ def refs(pr):
 
 
 def listed_candidate(pr):
-    # 列表不能证明可合并。
     merge = pr.get("merge_commit_sha")
     if isinstance(merge, str) and SHA.fullmatch(merge):
         return Candidate(*refs(pr), merge)
@@ -160,8 +159,6 @@ def listed_candidate(pr):
 
 
 class UnconfirmedCandidate(ValueError):
-    """候选未确认。"""
-
     def __init__(self, pr, *, detail=False):
         super().__init__("合并候选未确认")
         self.observed = listed_candidate(pr)
@@ -169,9 +166,17 @@ class UnconfirmedCandidate(ValueError):
         self.head, self.base = pr["head"]["sha"], pr["base"]["sha"]
 
 
+def pulls_main():
+    return pages("/pulls?state=open&base=main")
+
+
+def detail(n):
+    return read(f"/pulls/{n}")
+
+
 def candidate(n):
     require(type(n) is int and n > 0, "PR 编号无效")
-    pr = read(f"/pulls/{n}")
+    pr = detail(n)
     c = listed_candidate(pr)
     if pr["number"] != n or not eligible(pr):
         raise CandidateChanged("PR 归属已变")
@@ -183,7 +188,7 @@ def candidate(n):
 
 def verify_base(c):
     require(read("/git/ref/heads/main")["object"]["sha"] == c.base == os.environ["GITHUB_SHA"],
-            "请在最新组织 main 上重新核验")
+            "主线已变")
 
 
 def verify_tree(c):
@@ -192,7 +197,7 @@ def verify_tree(c):
     require(delta["status"] == "ahead" and delta["merge_base_commit"]["sha"] == c.base
             and merge["sha"] == c.merge and head["sha"] == c.head
             and [p["sha"] for p in merge["parents"]] == [c.base, c.head]
-            and merge["tree"]["sha"] == head["tree"]["sha"], "请更新分支并复核合并候选")
+            and merge["tree"]["sha"] == head["tree"]["sha"], "候选不符")
 
 
 def unique(pairs):
@@ -215,7 +220,6 @@ def verdict(body, head):
             item = data[section]
             if not isinstance(item, dict) or set(item) != fields:
                 return WAIT
-            # 仅安全审查可用四个 null 表示停用。
             if section == "security_review" and all(value is None for value in item.values()):
                 continue
             if (item["commit_sha"] != head or item["status"] != "completed"
@@ -243,7 +247,6 @@ def receipt(c):
                and (item.get("body") or "").startswith(HEADER)]
     report = reports[0] if len(reports) == 1 else None
     app = (report or {}).get("performed_via_github_app") or {}
-    # 没有摘要也须记录返回时间。
     variables = {"number": c.number}
     if app.get("id") == APP and app.get("slug") == CONNECTOR:
         variables["id"] = report["node_id"]
@@ -255,8 +258,7 @@ def receipt(c):
     pr = result["data"]["repository"]["pullRequest"]
     check_source(pr, c.number, c.base, c.head, True)
     if pr["isDraft"] is not False or pr["state"] != "OPEN":
-        raise UnclearBinding("摘要对应的 PR 已变")
-    # 查时间线识别中途换源。
+        raise UnclearBinding("PR 已变")
     events = pr["timelineItems"]["nodes"]
     forces = pr["lastForce"]["nodes"]
     require(all(type(items) is list and len(items) <= 1 for items in (events, forces)), "PR 时间线不完整")
@@ -266,7 +268,7 @@ def receipt(c):
         # 重算合并性期间仅保留已确认源的时间线。
         return pending
     if merge["oid"] != c.merge:
-        raise UnclearBinding("摘要与 PR 详情中的候选不一致")
+        raise UnclearBinding("候选不一致")
     node = result["data"].get("node")
     if not report or not node or node["isMinimized"] is not False or node["body"] != report["body"]:
         return pending
@@ -327,7 +329,7 @@ def needs_new_review(c, status):
 
 
 def fresh_code_review(c, evidence, threshold):
-    # 安全审查也会更新评论，只认代码审查完成时间。
+    # 只认代码审查时间。
     rows = [line for line in evidence.body.splitlines() if line.startswith("| 📝 **Code Review** |")]
     if len(rows) != 1:
         return False
@@ -368,10 +370,10 @@ def return_cutoff(c, evidence, marker, records):
 
 def unique_head(c, prior=None, *, check_merge=True):
     found = False
-    for pr in pages("/pulls?state=open&base=main"):
+    for pr in pulls_main():
         if pr["head"]["sha"] != c.head:
             if pr["number"] == c.number:
-                change = UnclearBinding("PR 列表中的源提交已变")
+                change = UnclearBinding("列表换源")
                 change.detail = detail_key(pr)
                 change.view = pr
                 raise change
@@ -380,17 +382,17 @@ def unique_head(c, prior=None, *, check_merge=True):
             return False
         found = True
         listed = listed_candidate(pr)
-        # 详情缺失时仍用可信记录比对补查列表。
+        # 详情缺失时比对旧记录。
         same = listed is None or (listed == c if c.merge else matches(listed, prior))
         if pr["base"]["sha"] != c.base:
-            raise CandidateChanged("PR 列表中的基线已变")
+            raise CandidateChanged("列表换基线")
         if check_merge and not same:
             raise UnconfirmedCandidate(pr)
     return found
 
 
 class UnclearBinding(ValueError):
-    """来源不明。"""
+    pass
 
 
 def check_source(view, n, base, head, track):
@@ -406,7 +408,7 @@ def check_source(view, n, base, head, track):
 
 def require_unique(ok):
     if not ok:
-        raise UnclearBinding("多个 PR 共用源 SHA")
+        raise UnclearBinding("源不唯一")
 
 
 def shared_pending(head):
@@ -425,7 +427,7 @@ class CandidateChanged(ValueError):
 def confirm_candidate(c):
     checked = candidate(c.number)
     if checked != c:
-        raise CandidateChanged("复核时合并候选已变", checked)
+        raise CandidateChanged("候选已变", checked)
     verify_base(c)
 
 
@@ -460,9 +462,9 @@ class Superseded(ValueError):
     pass
 
 
-def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), undo=False):
+def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), guard=(0, 0), undo=False):
     def snapshot(first=False, *, pre=False):
-        # 撤销只轮询首页，命中后用同一次读取补齐其余页。
+        # 撤销命中后续读同一快照。
         retry = pre and undo
         for delay in ((0, 0, .25, .5, 1, 2, 4, 8, 8) if retry else (0, 0)):
             if delay:
@@ -493,26 +495,26 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), undo=F
     route = f"repos/{ORG}/statuses/{c.head}"
     failure = c.status(FAIL) if c.merge else dict(
         shared_pending(c.head), state=FAIL, description="Independent review blocked this commit")
-    # 保留历史阻断。
     if blocker(c, before):
         desired = failure
     if desired["state"] == OK:
-        # 预留提交、撤销和分页增长的余量。
+        # 回写与复核不能占用撤销额度。
         requests, seconds = recheck_cost
-        require(remaining >= 34 + 2 * requests and monotonic() + 60 + 2 * seconds < deadline,
+        require(remaining >= 16 + guard[0] + 2 * requests and monotonic() + 60 + 2 * seconds < deadline,
                 "无复核及撤销余量")
     saved = None
-    for attempt in range(2):
-        try:
-            reply = call(route, desired)
-            if isinstance(reply, dict) and reply.get("id"):
-                saved = reply
-            break
-        except Exception:
-            if attempt or not undo or snapshot() != before:
-                break
     try:
-        after = snapshot()
+        with hold_back(*guard):
+            for attempt in range(2):
+                try:
+                    reply = call(route, desired)
+                    if isinstance(reply, dict) and reply.get("id"):
+                        saved = reply
+                    break
+                except Exception:
+                    if attempt or not undo or snapshot() != before:
+                        break
+            after = snapshot()
         require(written(after[0], desired) and (not saved or after[0]["id"] == saved["id"]), "回写未确认")
         if saved and after[1:] == before and written(saved, desired):
             return after[0]
@@ -522,10 +524,10 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), undo=F
                 if not blocked:
                     verify_base(c)
                 restore = failure if blocked else c.status(WAIT, renew=True)
-                require(snapshot(True) == after[0], "恢复阻断前状态已变")
+                require(snapshot(True) == after[0], "状态已变")
                 restored = call(route, restore)
-                require(written(restored, restore) and snapshot(True)["id"] == restored["id"], "无法恢复并发阻断")
-        raise CandidateChanged("回写期间审查历史已变")
+                require(written(restored, restore) and snapshot(True)["id"] == restored["id"], "恢复阻断失败")
+        raise CandidateChanged("历史已变")
     except Exception:
         if desired["state"] == OK:
             write_status(c, c.status(WAIT, renew=True), saved, before, undo="lost")
@@ -538,11 +540,13 @@ def reconcile(n, expected_head, *, observed=None):
     verify_base(c)
     start = remaining
     records = list(history(c))
-    with hold_back(5 * max(0, start - remaining - 1), 0):
-        return decide(c, records)
+    pages = max(0, start - remaining - 1)
+    # 外层预留异常撤销，内层保护回写后的回滚。
+    with hold_back(5 * pages, 0):
+        return decide(c, records, (18 + 3 * pages, 55))
 
 
-def decide(c, records):
+def decide(c, records, guard):
     prior = records[0] if records else None
     blocked = blocker(c, records)
     if blocked and prior["state"] == FAIL:
@@ -567,7 +571,7 @@ def decide(c, records):
     def confirm(rows):
         require_unique(unique_head(c))
         confirm_candidate(c)
-        require(list(history(c)) == rows and receipt(c) == result, "复核时状态已变")
+        require(list(history(c)) == rows and receipt(c) == result, "状态已变")
 
     before, started = remaining, monotonic()
     if not unchanged or state == OK:
@@ -576,24 +580,24 @@ def decide(c, records):
         return "unchanged"
     try:
         cost = before - remaining, monotonic() - started
-        saved = write_status(c, desired, prior, records, recheck_cost=cost)
+        saved = write_status(c, desired, prior, records, recheck_cost=cost, guard=guard if state == OK else (0, 0))
     except Superseded as race:
         confirm(race.args[0])
         return "unchanged"
     try:
-        with hold_back(18, 55):
+        with hold_back(*guard):
             confirm_candidate(c)
             if state == OK:
                 require_unique(unique_head(c))
-                require(receipt(c) == result, "回写后审查摘要已变")
-        if state == OK:
-            verify_base(c)
+                require(receipt(c) == result, "摘要已变")
+                verify_base(c)
     except Exception as error:
         if state == OK:
             renew = isinstance(error, (UnclearBinding, CandidateChanged)) or (
                 isinstance(error, UnconfirmedCandidate) and (error.head != c.head or error.base != c.base))
             try:
-                verify_base(c)
+                with hold_back(*guard):
+                    verify_base(c)
             except Exception:
                 renew = True
             undo = write_status(c, c.status(WAIT, renew=renew), saved, records, undo=True)
@@ -628,9 +632,9 @@ def suspended(n, head, base, last):
 def revocation_view(pr):
     n, base, head = refs(pr)
     try:
-        return read(f"/pulls/{n}"), False
+        return detail(n), False
     except Exception:
-        current = next(p for p in pages("/pulls?state=open&base=main") if p["number"] == n)
+        current = next(p for p in pulls_main() if p["number"] == n)
         require(current["base"]["sha"] == base, "补查基线已变")
         if current["head"]["sha"] != head:
             # 列表只用于撤销本 PR 旧成功，不能确认新候选。
@@ -678,7 +682,6 @@ def retire_replacement(key, current, from_list, last, old, observations):
 
 
 def retire(pr, observed=None, *, replacement=None, confirmed=(), moves=0, views=None):
-    # 无可信记录也要核对各 PR 的新源。
     n, base, head = refs(pr)
     require(type(n) is int and n > 0 and SHA.fullmatch(head), "无效提交")
     key = Candidate(n, base, head, "")
@@ -704,7 +707,7 @@ def retire(pr, observed=None, *, replacement=None, confirmed=(), moves=0, views=
     finally:
         # 旧源状态缺失也须跟进最新源。
         if replacement:
-            require(moves < 4, "源提交持续变化，请重新核验")
+            require(moves < 4, "频繁换源")
             seen = confirmed_candidate(replacement)
             retire(replacement, detail_key(replacement), confirmed=(*confirmed, previous, seen),
                    moves=moves + 1, views=views)
@@ -732,7 +735,7 @@ def withdraw(pr, observed=None, *, rechecked=None, transient=None, intermediate=
                         revoke(c, current, last, shared_pending(c.head))
                 except Exception:
                     failed = True
-            require(not failed, "部分中间提交未能撤销")
+            require(not failed, "撤销不全")
 
 
 def withdraw_current(views, pr, observed, *, undo=None, hint=None, switched=False, shared=False, unconfirmed=False, rechecked=None,
@@ -765,9 +768,8 @@ def withdraw_current(views, pr, observed, *, undo=None, hint=None, switched=Fals
             shared = not unique_head(key, last, check_merge=not keep_marker)
         except UnclearBinding as change:
             views.insert(-1, change.view)
-            # 换源无法确认也须撤销原成功。
             try:
-                fresh = read(f"/pulls/{n}")
+                fresh = detail(n)
                 moved = fresh["number"] == n and fresh["head"]["sha"] != head
             except Exception:
                 moved = False
@@ -784,7 +786,7 @@ def withdraw_current(views, pr, observed, *, undo=None, hint=None, switched=Fals
             return
     elif current.get("mergeable") is True and SHA.fullmatch(merge or ""):
         c = Candidate(n, base, head, merge)
-        # 首次比较两次观测，异常切换也要记录。
+        # 首次比较两次观测。
         same = (not unconfirmed and observed == c) if not last else matches(c, last) and seen in (None, c)
         same = (same and not switched) or (keep_marker and old == c)
         if last and last["state"] == WAIT and (same or last == undo and needs_new_review(c, last)):
@@ -796,7 +798,6 @@ def withdraw_current(views, pr, observed, *, undo=None, hint=None, switched=Fals
             return
         status = old.status(WAIT)
     else:
-        # 切回旧候选也须重审。
         changed = switched or any(c and c.merge and not matches(c, last) for c in (seen, key))
         status = suspended(n, head, base, {} if changed or not last else last)
         if last and written(last, status):
@@ -843,10 +844,8 @@ def batch_suffix(status):
 
 
 class HistoryPending(ValueError):
-    """已确认候选，等待历史核验。"""
-
     def __init__(self, candidate):
-        super().__init__("等待下批历史核验")
+        super().__init__("历史待查")
         self.candidate = candidate
 
 
@@ -1007,7 +1006,6 @@ def retire_previous(pr, outer):
             break
     if not checkpoint and (final_batch or len(scanned) < len(tips)):
         checkpoint = stamp("tips", scanned)
-    # 按节点分页补查状态。
     known, unknown, cached = [], [], []
     clues = {}
     nodes = [h for h in heads if heads[h].get("node")]
@@ -1032,7 +1030,6 @@ def retire_previous(pr, outer):
         except Exception:
             known.extend(extra)
             incomplete = True
-    # 优先查已知成功。
     for head, item in heads.items():
         urgent = priority(item, n)
         if urgent is not None:
@@ -1099,7 +1096,7 @@ def retire_previous(pr, outer):
                 continue
             if current["head"]["sha"] != source:
                 if not change:
-                    change = CandidateChanged("撤销期间源提交已变", confirmed_candidate(current))
+                    change = CandidateChanged("撤销时换源", confirmed_candidate(current))
                 moved = detail_key(current)
                 if moved:
                     intermediate.append(moved)
@@ -1129,7 +1126,7 @@ def retire_previous(pr, outer):
         require(not blocked, "保留旧阻断")
         key = Candidate(n, base, source, "")
         last = latest(key)
-        current = read(f"/pulls/{n}")
+        current = detail(n)
         if current["head"]["sha"] != source:
             change = CandidateChanged("核验期间换源", confirmed_candidate(current))
             change.detail = detail_key(current)
@@ -1145,19 +1142,18 @@ def retire_previous(pr, outer):
         revoke(key, current, last, status)
         if same:
             raise HistoryPending(key)
-        raise ValueError("等待下批历史核验")
+        raise ValueError("历史待查")
     return observed, unconfirmed, False
 
 
 def withdraw_after_list_error():
-    # 只撤销，不放行。
     for item in pages("/issues?state=open"):
         if not item.get("pull_request"):
             continue
         try:
             n = item["number"]
             require(type(n) is int and n > 0, "无效 PR 编号")
-            pr = read(f"/pulls/{n}")
+            pr = detail(n)
             require(pr["number"] == n, "PR 编号不符")
             if pr["state"] == "open" and pr["base"]["ref"] == "main":
                 if eligible(pr):
@@ -1215,10 +1211,10 @@ def review_pull(pr, pulls, outer):
             raise UnconfirmedCandidate(uncertain)
         observed = candidate(n)
         if prior and prior != observed:
-            raise CandidateChanged("历史清理后候选已变", prior)
+            raise CandidateChanged("候选已变", prior)
         if listed is not None and listed != observed:
             raise UnconfirmedCandidate(pr)
-        # 额度不足仍复核归属并撤销成功，保留重审时间。
+        # 缺额度仍核对归属并撤销。
         require(not defer, "等待历史额度")
         with hold_back(14, 25):
             outcome = reconcile(n, pr["head"]["sha"], observed=observed)
@@ -1260,7 +1256,7 @@ def main():
             "仓库关系已变化")
     failed = False
     try:
-        pulls = list(pages("/pulls?state=open&base=main"))
+        pulls = list(pulls_main())
     except Exception as error:
         print(f"无法列出 PR ({type(error).__name__})", file=sys.stderr)
         withdraw_after_list_error()
