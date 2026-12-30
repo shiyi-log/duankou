@@ -1269,8 +1269,16 @@ def main():
         i = offset(len(group))
         queue.extend((p, len(group)) for p in group[i:] + group[:i])
     for index, (pr, outer) in enumerate(queue):
-        later = min(4, len(queue) - index - 1)
-        with hold_back(16 * later, 14 * later):
+        later = len(queue) - index - 1
+
+        def reserve_for_peers(total, cap):
+            # 轮值首项可推进历史，其余按剩余队列均分。
+            fair = total * later // (later + 1)
+            if not index:
+                fair = max(total * 2 // 5, total - 128)
+            return min(cap * later, fair)
+
+        with hold_back(reserve_for_peers(remaining, 16), reserve_for_peers(max(0, deadline - monotonic()), 14)):
             failed |= review_pull(pr, pulls, outer)
     return int(failed)
 
