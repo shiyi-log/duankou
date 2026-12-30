@@ -1,44 +1,19 @@
 """Offline checks. Run python -m unittest discover -s .github/actions/s3-artifact."""
 import hashlib
+from io import BytesIO
 import os
 from pathlib import Path
-import tempfile
-import unittest
 from unittest.mock import Mock, patch
 import zipfile
 
 import transfer
+from artifact_fixture import BUCKET, PREFIX, RUN_PREFIX, Inventory, Workflow
 
 
-BUCKET = "shiyi-work-repos-apse1"
-PREFIX = "duankou/v1/1503368162/"
-RUN_PREFIX = PREFIX + "123/"
-
-
-class Store:
-    def __init__(self):
-        self.objects = {}
-        self.listed = []
-
+class Store(Inventory):
     def upload_file(self, file, bucket, key, ExtraArgs):
         assert bucket == BUCKET and key.startswith(RUN_PREFIX)
         self.objects[key] = (Path(file).read_bytes(), ExtraArgs)
-
-    def get_paginator(self, operation):
-        assert operation == "list_objects_v2"
-        return self
-
-    def paginate(self, Bucket, Prefix):
-        assert Bucket == BUCKET and Prefix in (PREFIX, RUN_PREFIX)
-        self.listed.append(Prefix)
-        keys = [key for key in self.objects if key.startswith(Prefix)]
-        if not keys:
-            yield dict(IsTruncated=False, KeyCount=0)
-        for i, key in enumerate(keys):
-            page = dict(Contents=[dict(Key=key)], IsTruncated=i + 1 < len(keys), KeyCount=1)
-            if page["IsTruncated"]:
-                page["NextContinuationToken"] = str(i + 1)
-            yield page
 
     def head_object(self, Bucket, Key):
         assert Bucket == BUCKET and Key.startswith(RUN_PREFIX)
@@ -49,28 +24,12 @@ class Store:
         Path(file).write_bytes(self.objects[key][0])
 
 
-class Transfer(unittest.TestCase):
+class Transfer(Workflow):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.folder = Path(directory.name)
-        self.source = self.folder / "build"
-        self.source.mkdir()
-        self.dest = self.folder / "output"
-        self.prefix = RUN_PREFIX
+        super().setUp()
         self.store = Store()
-        self.env = dict(
-            GITHUB_OUTPUT=str(self.folder / "outputs"), GITHUB_SHA="a" * 40,
-            GITHUB_REPOSITORY="shiyi-work/duankou", GITHUB_REPOSITORY_ID="1503368162",
-            GITHUB_REF="refs/heads/main", GITHUB_EVENT_NAME="push", GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1",
-            RUNNER_TEMP=str(self.folder), ARTIFACT_BUCKET=BUCKET, ARTIFACT_REGION="ap-southeast-1", ARTIFACT_DAYS="7",
-            ARTIFACT_LEVEL="0", ARTIFACT_MISSING="error", ARTIFACT_NAME="app",
-            ARTIFACT_MERGE="false", ARTIFACT_PATTERN="", ARTIFACT_ID="",
-            ARTIFACT_PATH=str(self.source),
-        )
-        context = patch.object(transfer, "env", self.env)
-        context.start()
-        self.addCleanup(context.stop)
+        self.env.update(ARTIFACT_LEVEL="0", ARTIFACT_MISSING="error", ARTIFACT_NAME="app",
+                        ARTIFACT_MERGE="false", ARTIFACT_PATTERN="", ARTIFACT_ID="")
 
     def send(self):
         transfer.upload(self.store, BUCKET, self.prefix, self.folder)
@@ -83,6 +42,13 @@ class Transfer(unittest.TestCase):
         self.env.update(ARTIFACT_OP=op, **kwargs)
         transfer.run(self.store)
 
+    def test_temp_zip_inside_source_is_excluded(self):
+        (self.source / "file").write_bytes(b"ok")
+        for level in ("0", "6"):
+            self.run_operation("upload", ARTIFACT_LEVEL=level, RUNNER_TEMP=str(self.source))
+            with zipfile.ZipFile(BytesIO(self.store.objects[RUN_PREFIX + "1/app.zip"][0])) as z:
+                self.assertEqual(z.namelist(), ["file"])
+
     def test_digest_includes_last_partial_block(self):
         path = self.source / "large"
         data = b"x" * (2 * 1024 * 1024) + b"tail"
@@ -91,18 +57,7 @@ class Transfer(unittest.TestCase):
 
     def test_wrong_scope_rejected_before_any_request(self):
         (self.source / "file").write_bytes(b"original")
-        changes = dict(ARTIFACT_BUCKET="legacy-bucket", ARTIFACT_REGION="us-east-1",
-                       GITHUB_REPOSITORY="shiyi-log/duankou", GITHUB_REPOSITORY_ID="1447253309",
-                       GITHUB_REF="refs/heads/other", GITHUB_EVENT_NAME="pull_request",
-                       GITHUB_RUN_ID="../456", GITHUB_RUN_ATTEMPT="0", GITHUB_SHA="a" * 39)
-        for op in ("check-new", "upload", "download"):
-            for k, value in changes.items():
-                with self.subTest(op=op, field=k), patch.dict(self.env, {k: value, "ARTIFACT_OP": op}):
-                    store = Mock(spec=Store)
-                    with self.assertRaises(ValueError):
-                        transfer.run(store)
-                    self.assertEqual(store.mock_calls, [])
-        self.assertFalse(Path(self.env["GITHUB_OUTPUT"]).exists())
+        self.check_scope("check-new", "upload", "download")
 
     def test_direct_transfers_cannot_override_destination(self):
         (self.source / "file").write_bytes(b"original")
@@ -166,7 +121,7 @@ class Transfer(unittest.TestCase):
         (self.source / "file").write_bytes(b"original")
         with patch.object(self.store, "upload_file", side_effect=TimeoutError), self.assertRaises(TimeoutError):
             self.run_operation("upload")
-        self.assertFalse(Path(self.env["GITHUB_OUTPUT"]).exists())
+        self.assertFalse(self.outputs.exists())
         self.assertFalse(self.store.objects)
         with self.assertRaises(FileNotFoundError):
             self.run_operation("download", ARTIFACT_PATH=str(self.dest))
@@ -182,7 +137,7 @@ class Transfer(unittest.TestCase):
 
         with patch.object(self.store, "upload_file", lost_reply), self.assertRaises(TimeoutError):
             self.run_operation("upload")
-        self.assertFalse(Path(self.env["GITHUB_OUTPUT"]).exists())
+        self.assertFalse(self.outputs.exists())
         self.assertEqual(list(self.store.objects), [self.prefix + "1/app.zip"])
         with self.assertRaisesRegex(RuntimeError, "run 123"):
             self.run_operation("check-new", GITHUB_RUN_ATTEMPT="2")
@@ -230,7 +185,7 @@ class Transfer(unittest.TestCase):
         (self.source / ".hidden").write_bytes(b"ignore")
         self.run_operation("upload")
         key = self.prefix + "1/app.zip"
-        self.assertEqual(Path(self.env["GITHUB_OUTPUT"]).read_text(), f"artifact-id={key}\n")
+        self.assertEqual(self.outputs.read_text(), f"artifact-id={key}\n")
         self.assertEqual(self.store.objects[key][1]["Tagging"], "retention=7")
         self.run_operation("download", GITHUB_RUN_ATTEMPT="2", ARTIFACT_NAME="",
                            ARTIFACT_ID=key, ARTIFACT_PATH=str(self.dest))

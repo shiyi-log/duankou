@@ -8,6 +8,7 @@ import re
 import shutil
 import sys
 import tempfile
+from types import SimpleNamespace
 import zipfile
 
 # python -I excludes the checkout. Import only the project's trusted release modules.
@@ -101,7 +102,8 @@ def upload(s3, bucket, prefix, tmp):
     method = zipfile.ZIP_DEFLATED if level else zipfile.ZIP_STORED
     with zipfile.ZipFile(archive, "w", method, compresslevel=level) as z:
         for f, relative in files(env["ARTIFACT_PATH"]):
-            z.write(f, relative)
+            if not f.samefile(archive):
+                z.write(f, relative)
         if not z.namelist():
             policy = env["ARTIFACT_MISSING"]
             if policy == "error":
@@ -194,10 +196,22 @@ def main():
     from botocore.exceptions import ConnectionClosedError, ReadTimeoutError
     if not all(env.get(k) for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")):
         raise ValueError("Missing temporary AWS credentials")
-    retries = {"mode": "standard", "total_max_attempts": 1 if env["ARTIFACT_OP"] == "release-upload" else 5}
-    s3 = boto3.client("s3", region_name=env["ARTIFACT_REGION"], config=Config(retries=retries))
-    protect_writes(s3)
-    run(s3, (ConnectionClosedError, ReadTimeoutError, TimeoutError, ConnectionError))
+
+    def client(attempts):
+        retries = {"mode": "standard", "total_max_attempts": attempts}
+        return boto3.client("s3", region_name=env["ARTIFACT_REGION"], config=Config(retries=retries))
+
+    run(storage(client), (ConnectionClosedError, ReadTimeoutError, TimeoutError, ConnectionError))
+
+
+def storage(client):
+    reader = client(5)
+    if env["ARTIFACT_OP"] == "release-upload":
+        # Only the conditional PUT is single-shot. LIST and GET keep SDK retries.
+        return SimpleNamespace(get_paginator=reader.get_paginator, get_object=reader.get_object,
+                               put_object=client(1).put_object)
+    protect_writes(reader)
+    return reader
 
 
 def run(s3, uncertain=(TimeoutError, ConnectionError)):

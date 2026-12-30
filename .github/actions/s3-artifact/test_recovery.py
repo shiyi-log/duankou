@@ -3,20 +3,15 @@
 import hashlib
 import io
 import json
-from pathlib import Path
-import tempfile
-import unittest
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 import transfer
+from artifact_fixture import BUCKET, PREFIX, SHA, Inventory, Workflow
 
 
 TAG = "v1.3.1"
-SHA = "a" * 40
 NAME = "duankou-" + TAG + "-" + SHA
-BUCKET = "shiyi-work-repos-apse1"
-PREFIX = "duankou/v1/1503368162/"
 KEY = PREFIX + "123/1/" + NAME + ".zip"
 
 
@@ -36,27 +31,14 @@ def assets():
             "manifest.json": json.dumps(manifest).encode()}
 
 
-class Store:
+class Store(Inventory):
+    prefixes = (PREFIX,)
+
     def __init__(self):
-        self.objects = {}
+        super().__init__()
         self.puts = []
         self.reads = []
         self.lose_receipt = False
-
-    def get_paginator(self, name):
-        assert name == "list_objects_v2"
-        return self
-
-    def paginate(self, Bucket, Prefix):
-        assert (Bucket, Prefix) == (BUCKET, PREFIX)
-        keys = [key for key in self.objects if key.startswith(Prefix)]
-        if not keys:
-            yield dict(IsTruncated=False, KeyCount=0)
-        for i, key in enumerate(keys):
-            page = dict(Contents=[dict(Key=key)], IsTruncated=i + 1 < len(keys), KeyCount=1)
-            if page["IsTruncated"]:
-                page["NextContinuationToken"] = str(i + 1)
-            yield page
 
     def put_object(self, **request):
         self.puts.append(request)
@@ -76,28 +58,17 @@ class Store:
         return dict(Body=io.BytesIO(data), Metadata=meta, ContentLength=len(data))
 
 
-class Recovery(unittest.TestCase):
+class Recovery(Workflow):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
-        self.source = self.root / "build"
-        self.source.mkdir()
+        super().setUp()
         for name, data in assets().items():
             (self.source / name).write_bytes(data)
-        self.dest = self.root / "publish"
-        self.outputs = self.root / "outputs"
         self.store = Store()
-        self.env = dict(GITHUB_REPOSITORY="shiyi-work/duankou", GITHUB_REPOSITORY_ID="1503368162",
-                        GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1", GITHUB_REF="refs/heads/main",
-                        GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_SHA=SHA, RELEASE_TAG=TAG, REVISION=SHA,
-                        ARTIFACT_NAME=NAME, ARTIFACT_BUCKET=BUCKET, ARTIFACT_REGION="ap-southeast-1",
-                        ARTIFACT_DAYS="30", ARTIFACT_PATH=str(self.source), GITHUB_OUTPUT=str(self.outputs))
+        self.env.update(GITHUB_EVENT_NAME="workflow_dispatch", RELEASE_TAG=TAG, REVISION=SHA,
+                        ARTIFACT_NAME=NAME, ARTIFACT_DAYS="30")
 
     def execute(self, op, **values):
-        env = dict(self.env, ARTIFACT_OP="release-" + op)
-        env.update(values)
-        with patch.object(transfer, "env", env):
+        with patch.dict(self.env, ARTIFACT_OP="release-" + op, **values):
             transfer.run(self.store)
 
     def upload(self):
@@ -113,7 +84,7 @@ class Recovery(unittest.TestCase):
         self.execute("check")
         self.store.lose_receipt = True
         self.upload()
-        self.source.rename(self.root / "gone")
+        self.source.rename(self.folder / "gone")
         self.execute("download", GITHUB_RUN_ATTEMPT="2")
         self.assertEqual({p.name: p.read_bytes() for p in self.dest.iterdir()}, assets())
         self.assertEqual(self.store.reads, [KEY, KEY])
@@ -143,6 +114,42 @@ class Recovery(unittest.TestCase):
             put.assert_called_once()
         self.assertFalse(self.outputs.exists())
 
+    def test_read_retries_do_not_repeat_put(self):
+        self.env["ARTIFACT_OP"] = "release-upload"
+        for failures in (1, 5):
+            self.store = Store()
+
+            def read(**kw):
+                if read_attempt.call_count <= failures:
+                    raise OSError("503 SlowDown")
+                return self.store.get_object(**kw)
+
+            read_attempt = Mock(side_effect=read)
+
+            def get(**kw):
+                # Model the SDK's finite retry budget, not a second application retry loop.
+                for attempt in range(5):
+                    try:
+                        return read_attempt(**kw)
+                    except OSError:
+                        if attempt == 4:
+                            raise
+
+            clients = {1: Mock(put_object=self.store.put_object),
+                       5: Mock(get_paginator=self.store.get_paginator, get_object=get)}
+            store = transfer.storage(clients.__getitem__)
+            if failures == 1:
+                transfer.run(store)
+                data = self.store.objects[KEY][0]
+                self.assertEqual(self.outputs.read_text(), f"artifact-id={KEY}\nartifact-sha256={sha(data)}\n")
+                self.outputs.unlink()
+            else:
+                with self.assertRaisesRegex(OSError, "503"):
+                    transfer.run(store)
+                self.assertFalse(self.outputs.exists())
+            self.assertEqual(read_attempt.call_count, min(5, failures + 1))
+            self.assertEqual(len(self.store.puts), 1)
+
     def test_failed_readback_never_completes_upload_or_rebuilds(self):
         self.store.lose_receipt = True
         with patch.object(self.store, "get_object", side_effect=TimeoutError), self.assertRaises(TimeoutError):
@@ -154,17 +161,8 @@ class Recovery(unittest.TestCase):
         self.assertEqual(len(self.store.puts), 1)
 
     def test_wrong_storage_or_repository_rejected_before_any_request(self):
-        changes = dict(ARTIFACT_BUCKET="legacy-bucket", ARTIFACT_REGION="us-east-1",
-                       GITHUB_REPOSITORY="shiyi-log/duankou", GITHUB_REPOSITORY_ID="1447253309",
-                       GITHUB_REF="refs/heads/other", GITHUB_EVENT_NAME="pull_request", GITHUB_RUN_ATTEMPT="0")
         self.env.update(ARTIFACT_ID=KEY, EXPECTED_SHA256="f" * 64)
-        for op in ("check", "upload", "download"):
-            for k, value in changes.items():
-                with self.subTest(op=op, field=k), patch.object(self, "store", Mock(spec=Store)) as store:
-                    with self.assertRaises(ValueError):
-                        self.execute(op, **{k: value})
-                    self.assertEqual(store.mock_calls, [])
-        self.assertFalse(self.outputs.exists())
+        self.check_scope("release-check", "release-upload", "release-download")
 
     def test_wrong_context_or_missing_job_outputs_rejected_before_listing(self):
         self.upload()
