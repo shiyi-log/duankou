@@ -460,8 +460,8 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), undo=F
             require(result or pre and not undo and last is None, "状态历史暂缺")
             if pre and undo:
                 row = result[0]
-                require(row not in expected and row.get("state") and row.get("creator") and row.get("id"),
-                        "未读到新状态")
+                require(row not in expected and written(row, c.status("success")) and row.get("id")
+                        and (last is None or row["id"] == last["id"]), "撤销前状态已变")
             return result
         try:
             return fetch()
@@ -469,11 +469,7 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), undo=F
             return fetch()
 
     before = snapshot(pre=True)
-    if undo:
-        live = before[0]
-        require(written(live, c.status("success")) and (last is None or live["id"] == last["id"]),
-                "撤销前状态已变")
-    else:
+    if not undo:
         require((before[0] if before else None) == last and (expected is None or before == expected),
                 "回写前历史已变")
     route = f"repos/{ORG}/statuses/{c.head}"
@@ -487,15 +483,16 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), undo=F
         requests, seconds = recheck_cost
         require(remaining >= 25 + 2 * requests and monotonic() + 60 + 2 * seconds < deadline,
                 "无复核及撤销余量")
-    try:
-        saved = call(route, desired)
-    except Exception:
-        if undo and snapshot() == before:
-            saved = call(route, desired)
-        elif desired["state"] == "pending":
-            raise
-        else:
-            saved = None
+    saved = None
+    for attempt in range(2):
+        try:
+            reply = call(route, desired)
+            if isinstance(reply, dict) and reply.get("id"):
+                saved = reply
+            break
+        except Exception:
+            if attempt or not undo or snapshot() != before:
+                break
     try:
         after = snapshot()
         require(after and written(after[0], desired) and
@@ -506,7 +503,8 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), undo=F
         if desired["state"] != "success":
             blocked = blocker(c, after)
             if desired["state"] != ("failure" if blocked else "pending"):
-                verify_base(c)
+                if not blocked:
+                    verify_base(c)
                 restore = failure if blocked else c.status("pending", renew=True)
                 require(snapshot(True) == after[0], "恢复阻断前状态已变")
                 restored = call(route, restore)
@@ -562,25 +560,26 @@ def decide(c, records):
     if unchanged:
         return "unchanged"
     saved = write_status(c, desired, prior, records, recheck_cost=(before - remaining, monotonic() - started))
-    interrupted = False
     try:
         with hold_back(10, 55):
             confirm_candidate(c)
             if state == "success":
                 require_unique(unique_head(c))
                 require(receipt(c) == result, "回写后审查摘要已变")
-    except (TimeoutError, subprocess.SubprocessError):
-        interrupted = True
-        raise
-    finally:
         if state == "success":
+            verify_base(c)
+    except Exception as error:
+        if state == "success":
+            renew = isinstance(error, (UnclearBinding, CandidateChanged)) or (
+                isinstance(error, UnconfirmedCandidate) and (error.head != c.head or error.base != c.base))
             try:
                 verify_base(c)
             except Exception:
-                write_status(c, c.status("pending", renew=True), saved, records, undo=True)
-                raise
-            if interrupted:
-                write_status(c, c.status("pending"), saved, records, undo=True)
+                renew = True
+            undo = write_status(c, c.status("pending", renew=renew), saved, records, undo=True)
+            if isinstance(error, CandidateChanged):
+                error.undo = undo
+        raise
     return state
 
 
@@ -718,7 +717,7 @@ def withdraw(pr, observed=None, *, rechecked=None, transient=None, intermediate=
             require(not failed, "部分中间提交未能撤销")
 
 
-def withdraw_current(views, pr, observed, *, hint=None, switched=False, shared=False, unconfirmed=False, rechecked=None,
+def withdraw_current(views, pr, observed, *, undo=None, hint=None, switched=False, shared=False, unconfirmed=False, rechecked=None,
                      intermediate=()):
     # 异常也记录首次候选，网络故障不算代码缺陷。
     n, head = pr["number"], pr["head"]["sha"]
@@ -774,7 +773,7 @@ def withdraw_current(views, pr, observed, *, hint=None, switched=False, shared=F
         # 首次比较两次观测，异常切换也要记录。
         same = (not unconfirmed and observed == c) if not last else matches(c, last) and seen in (None, c)
         same = (same and not switched) or (keep_marker and old == c)
-        if last and last["state"] == "pending" and same:
+        if last and last["state"] == "pending" and (same or last == undo and needs_new_review(c, last)):
             return
         status = c.status("pending", renew=not same)
     elif keep_marker:
@@ -1208,6 +1207,7 @@ def review_pull(pr, pulls, outer):
                     switched = switched or (seen is not None and seen != error.observed)
                     seen = seen or error.observed
             withdraw(pr, observed, hint=seen, switched=switched, shared=isinstance(error, UnclearBinding),
+                     undo=getattr(error, "undo", None),
                      unconfirmed=unconfirmed, transient=getattr(error, "detail", None),
                      rechecked=error.observed if isinstance(error, CandidateChanged) else None)
         except Exception:
