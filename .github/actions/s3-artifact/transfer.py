@@ -18,11 +18,9 @@ import zipfile
 
 # Restore checkout under python -I.
 PROJECT = Path(__file__).resolve().parents[3]
-VERSION_FILE = PROJECT / "VERSION"
 sys.path.insert(0, str(PROJECT))
 try:
     from scripts import artifact_scope as scope, release_handoff
-    from scripts.package_release import VERSION_PATTERN
 finally:
     sys.path.pop(0)
 
@@ -125,18 +123,9 @@ def verify_destination(bucket, prefix):
         raise ValueError("Unexpected artifact destination")
 
 
-def project_version():
-    if not stat.S_ISREG(VERSION_FILE.lstat().st_mode):
-        raise ValueError("Expected regular VERSION file")
-    version = VERSION_FILE.read_text(encoding="ascii").strip()
-    if not re.fullmatch(VERSION_PATTERN, version):
-        raise ValueError("Invalid VERSION")
-    return version
-
-
 def provenance(attempt):
     return dict(repository=env["GITHUB_REPOSITORY_ID"], run=env["GITHUB_RUN_ID"],
-                attempt=attempt, version=project_version(), revision=env["GITHUB_SHA"])
+                attempt=attempt, version=scope.project_version(), revision=env["GITHUB_SHA"])
 
 
 def verify_upload(response, expected, size):
@@ -212,7 +201,7 @@ def upload(s3, bucket, prefix, tmp, uncertain=TRANSPORT_ERRORS, interrupted=TRAN
             "Metadata": metadata.copy(), "Tagging": f"retention={days}",
             "ServerSideEncryption": "AES256", "ChecksumAlgorithm": "SHA256",
         })
-    except uncertain as error:
+    except uncertain + interrupted as error:
         lost = error
     confirm_upload(s3, bucket, key, metadata, size, lost, interrupted)
     with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
@@ -285,28 +274,82 @@ def commit_download(dest, root, source, staged):
     # Preflight every ZIP before writing.
     if any(parent in staged for target in staged for parent in target.parents):
         raise ValueError("File and directory output conflict")
-    with ExitStack() as handles, ExitStack() as rollback:
-        folders = {dest: root}
+    folders = {}
+
+    def open_parent(path, create=False):
+        # Keep identities, not a descriptor per directory. Recheck every hop.
+        fd = os.dup(root)
+        folder = Path()
+        try:
+            for part in path.parent.parts:
+                folder /= part
+                if create and folder not in folders:
+                    try:
+                        os.lstat(part, dir_fd=fd)
+                    except FileNotFoundError:
+                        # Capture ownership before exposing a new directory.
+                        tmp = secrets.token_hex(16)
+                        os.mkdir(tmp, dir_fd=source)
+                        info = os.lstat(tmp, dir_fd=source)
+                        try:
+                            scope.rename_exclusive(source, tmp, fd, part)
+                        except BaseException:
+                            undo_output(source, tmp, info, True)
+                            raise
+                        folders[folder] = info
+                        rollback.callback(undo, folder, info, True)
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                os.close(fd)
+                fd = child
+                info = os.fstat(fd)
+                if not os.path.samestat(folders.setdefault(folder, info), info):
+                    raise ValueError("Changed output directory")
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def undo(path, identity, directory=False):
+        try:
+            fd = open_parent(path)
+        except ValueError:
+            return  # A replacement no longer belongs to this batch.
+        except OSError as error:
+            if error.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+                return
+            raise
+        try:
+            undo_output(fd, path.name, identity, directory, quarantine=source)
+        finally:
+            os.close(fd)
+
+    with ExitStack() as rollback:
         for target, (pending, identity) in staged.items():
-            parent = dest
-            for part in target.parent.relative_to(dest).parts:
-                fd = folders[parent]
-                parent /= part
-                if parent in folders:
-                    continue
+            relative = target.relative_to(dest)
+            with ExitStack() as handles:
+                fd = open_parent(relative, create=True)
+                handles.callback(os.close, fd)
+                # Pin the expected inode through link and immediate rollback.
+                guard = os.open(pending, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=source)
+                handles.callback(os.close, guard)
+                if not os.path.samestat(os.fstat(guard), identity):
+                    raise ValueError("Changed staged file")
+                os.link(pending, target.name, src_dir_fd=source, dst_dir_fd=fd, follow_symlinks=False)
+                linked = identity
                 try:
-                    os.mkdir(part, dir_fd=fd)
-                except FileExistsError:
-                    pass
-                else:
-                    info = os.stat(part, dir_fd=fd, follow_symlinks=False)
-                    rollback.callback(undo_output, fd, part, info, directory=True, quarantine=source)
-                folders[parent] = scope.directory_fd(handles, Path(part), fd)
-            fd = folders[parent]
-            os.link(pending, target.name, src_dir_fd=source, dst_dir_fd=fd, follow_symlinks=False)
-            rollback.callback(undo_output, fd, target.name, identity, quarantine=source)
-            if not os.path.samestat(scope.local_path(target).lstat(), identity):
-                raise ValueError("Redirected output path")
+                    current = os.lstat(pending, dir_fd=source)
+                    if not os.path.samestat(current, identity):
+                        # If link picked up the replacement, require independent
+                        # evidence from both names before undoing that link.
+                        if os.path.samestat(current, os.lstat(target.name, dir_fd=fd)):
+                            linked = current
+                        raise ValueError("Staging changed during link")
+                    if not os.path.samestat(scope.local_path(target).lstat(), identity):
+                        raise ValueError("Redirected output path")
+                except BaseException:
+                    undo_output(fd, target.name, linked, quarantine=source)
+                    raise
+                rollback.callback(undo, relative, identity)
         rollback.pop_all()
 
 

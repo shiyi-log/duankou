@@ -8,14 +8,25 @@ from pathlib import Path
 import re
 import stat
 
+from scripts.package_release import VERSION_PATTERN
 from scripts.sync_main import IDS, SOURCE
 
 
+VERSION_FILE = Path(__file__).resolve().parents[1] / "VERSION"
 BUCKET = "shiyi-work-repos-apse1"
 REGION = "ap-southeast-1"
 PREFIX = f"duankou/v1/{IDS[SOURCE]}/"
 NUMBER = r"[1-9][0-9]*"
 KEY = re.compile(re.escape(PREFIX) + rf"{NUMBER}/({NUMBER})/([^/]+)\.zip")
+
+
+def project_version():
+    if not stat.S_ISREG(VERSION_FILE.lstat().st_mode):
+        raise ValueError("Expected regular VERSION file")
+    version = VERSION_FILE.read_text(encoding="ascii").strip()
+    if not re.fullmatch(VERSION_PATTERN, version):
+        raise ValueError("Invalid VERSION")
+    return version
 
 
 def local_path(name):

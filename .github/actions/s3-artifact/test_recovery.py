@@ -75,6 +75,11 @@ class Store(Inventory):
 class Recovery(Workflow):
     def setUp(self):
         super().setUp()
+        fixture = self.folder / "fixture-version"
+        fixture.write_text(TAG[1:])
+        checkout = patch.object(transfer.scope, "VERSION_FILE", fixture)
+        checkout.start()
+        self.addCleanup(checkout.stop)
         pause = patch.object(transfer.release_handoff, "sleep")
         self.sleep = pause.start()
         self.addCleanup(pause.stop)
@@ -369,6 +374,17 @@ class Recovery(Workflow):
     def test_check_scope_before_requests(self):
         self.env.update(ARTIFACT_ID=KEY, EXPECTED_SHA256="f" * 64)
         self.check_scope("release-check", "release-upload", "release-download")
+
+    def test_formal_operations_require_checked_out_version(self):
+        self.upload()
+        version = self.folder / "VERSION"
+        version.write_text("1.3.2")
+        with patch.object(transfer.scope, "VERSION_FILE", version):
+            for op in ("check", "upload", "download"):
+                path = self.dest if op == "download" else self.source
+                with self.subTest(op=op), patch.object(self, "store", Mock(spec=Store)) as store:
+                    self.rejected(op, "版本", ARTIFACT_PATH=str(path))
+                    self.assertEqual(store.mock_calls, [])
 
     def test_check_outputs_before_listing(self):
         self.upload()

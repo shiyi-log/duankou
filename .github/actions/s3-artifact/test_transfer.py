@@ -274,7 +274,7 @@ class Transfer(Workflow):
     def test_upload_requires_a_valid_checkout_version(self):
         self.source_file()
         version = self.folder / "VERSION"
-        with patch.object(transfer, "VERSION_FILE", version):
+        with patch.object(transfer.scope, "VERSION_FILE", version):
             with self.assertRaises(FileNotFoundError):
                 self.send()
             for value in ("", "v1.0.0", "1.2.3\n4.5.6"):
@@ -355,6 +355,36 @@ class Transfer(Workflow):
                 put.assert_called_once()
                 self.assertEqual(read.call_count, attempts)
                 self.assertFalse(self.outputs.exists())
+
+    def test_upload_response_interrupted_after_write(self):
+        class ResponseStreamingError(Exception):
+            pass
+
+        class IncompleteReadError(Exception):
+            pass
+
+        self.source_file()
+        interrupted = ResponseStreamingError, IncompleteReadError
+        original = self.store.upload_file
+        for failure in (*interrupted, PermissionError, FileExistsError):
+            def put(*args, **kwargs):
+                if failure in interrupted:
+                    original(*args, **kwargs)
+                raise failure
+
+            with self.subTest(error=failure), patch.object(self.store, "upload_file", side_effect=put) as send:
+                with patch.object(self.store, "get_object", wraps=self.store.get_object) as read:
+                    if failure in interrupted:
+                        transfer.upload(self.store, BUCKET, self.prefix, self.folder, interrupted=interrupted)
+                        read.assert_called_once_with(Bucket=BUCKET, Key=APP)
+                        self.assertReceipt(APP)
+                        self.outputs.unlink()
+                    else:
+                        with self.assertRaises(failure):
+                            transfer.upload(self.store, BUCKET, self.prefix, self.folder, interrupted=interrupted)
+                        read.assert_not_called()
+                        self.assertFalse(self.outputs.exists())
+                send.assert_called_once()
 
     def test_sdk_timeout_reopens_only_the_original_object(self):
         class ConnectTimeoutError(Exception):
@@ -483,7 +513,7 @@ class Transfer(Workflow):
                 archive.writestr(name, name)
         data = stream.getvalue()
         key = self.prefix + f"1/{label}.zip"
-        metadata = dict(sha256=sha(data), revision=self.env["GITHUB_SHA"], version=transfer.project_version(),
+        metadata = dict(sha256=sha(data), revision=self.env["GITHUB_SHA"], version=transfer.scope.project_version(),
                         run="123", attempt="1", repository="1503368162", upload="c" * 32)
         self.objects[key] = (data, dict(Metadata=metadata))
         return key
@@ -580,6 +610,73 @@ class Transfer(Workflow):
                 first = self.fail_second_link()
                 paths = [first] if victim == "first" else self.dest.rglob(victim)
                 self.assertEqual([path.read_bytes() for path in paths], [b"other"])
+
+    def test_staging_replaced_inside_link(self):
+        link = os.link
+        self.put_zip("one", "two")
+        for symlink, replace in ((False, False), (True, False), (False, True)):
+            self.fresh_destination(f"out-{symlink}-{replace}")
+            original = self.source_file(b"keep")
+
+            def swap(pending, name, **options):
+                if name == "two":
+                    replacement = self.source / "swap"
+                    if symlink:
+                        replacement.symlink_to(original)
+                    else:
+                        replacement.write_text("wrong")
+                    os.replace(replacement, pending, dst_dir_fd=options["src_dir_fd"])
+                link(pending, name, **options)
+                if name == "two" and replace:
+                    os.replace(self.source_file(b"other", "concurrent"), name, dst_dir_fd=options["dst_dir_fd"])
+
+            with self.subTest(symlink=symlink, replace=replace), patch.object(os, "link", swap):
+                with self.assertRaises(ValueError):
+                    self.receive()
+                self.assertFalse((self.dest / "one").exists())
+                self.assertEqual(original.read_bytes(), b"keep")
+                output = self.dest / "two"
+                if replace:
+                    self.assertEqual(output.read_bytes(), b"other")
+                else:
+                    self.assertFalse(os.path.lexists(output))
+
+    def test_directory_replaced_before_open_survives_rollback(self):
+        self.put_zip("first", "sub/item")
+        publish = transfer.scope.rename_exclusive
+
+        def swap(src, old, dst, name):
+            publish(src, old, dst, name)
+            if name == "sub":
+                os.rename(name, self.folder / "moved", src_dir_fd=dst)
+                os.mkdir(name, dir_fd=dst)
+
+        with patch.object(transfer.scope, "rename_exclusive", swap), self.assertRaises(ValueError):
+            self.receive()
+        self.assertEqual(list(self.dest.iterdir()), [self.dest / "sub"])
+        self.assertFalse(list((self.dest / "sub").iterdir()))
+
+    def test_many_folders_with_low_descriptor_limit(self):
+        import resource
+
+        names = [f"folder{i}/item" for i in range(100)] + ["nested/" * 60 + "last"]
+        self.put_zip(*names)
+        link = os.link
+
+        def interrupt(source, name, **options):
+            if name == "last":
+                raise OSError("last link")
+            link(source, name, **options)
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (min(48, soft) if soft >= 0 else 48, hard))
+            with patch.object(os, "link", interrupt), self.assertRaisesRegex(OSError, "last link"):
+                self.receive()
+            self.assertFalse(list(self.dest.iterdir()))
+            self.retry_files(*names)
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
     def test_merge_second_failure_allows_clean_retry(self):
         self.put_zip("first", label="bin-a")

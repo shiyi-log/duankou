@@ -15,7 +15,7 @@ from time import sleep
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from scripts import artifact_scope as scope
-from scripts.release import VERSION_PATTERN, digest, filenames, require, verify
+from scripts.release import digest, filenames, require, verify
 
 
 @dataclass(frozen=True)
@@ -41,7 +41,7 @@ def identity(env):
     repository = env["GITHUB_REPOSITORY_ID"]
     run, attempt = env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"]
     require(env["GITHUB_EVENT_NAME"] == "workflow_dispatch"
-            and re.fullmatch("v" + VERSION_PATTERN, tag) and revision == env["GITHUB_SHA"]
+            and tag == "v" + scope.project_version() and revision == env["GITHUB_SHA"]
             and env["ARTIFACT_NAME"] == f"duankou-{tag}-{revision}", "发行来源、版本或提交不符")
     if env["ARTIFACT_OP"] == "release-download":
         attempt = scope.original_attempt(env["ARTIFACT_ID"], prefix, attempt)
