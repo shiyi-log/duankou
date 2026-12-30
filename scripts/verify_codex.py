@@ -28,9 +28,7 @@ PRIOR = """query($number:Int!, $commits:String, $pushes:String){
  }
 }
 fragment previous on Commit {
- oid statusCheckRollup {contexts(first:12) {
-  totalCount pageInfo{hasNextPage} nodes {__typename ... on StatusContext {context state}}
- }}
+ oid status{contexts{context state}}
 }"""
 PR_FIELDS = """
   repository(owner:"shiyi-work", name:"duankou") {
@@ -237,8 +235,8 @@ def receipt(c):
     result = call("graphql", {"query": query, "variables": variables})
     require(not result.get("errors"), "无法核对摘要")
     pr = result["data"]["repository"]["pullRequest"]
-    if ((pr["headRefOid"], pr["baseRefOid"]) != (c.head, c.base)
-            or pr["isDraft"] is not False or pr["state"] != "OPEN"):
+    check_source(pr, c.number, c.base, c.head, True)
+    if pr["isDraft"] is not False or pr["state"] != "OPEN":
         raise UnclearBinding("摘要对应的 PR 已变")
     # 源分支退回同一提交时，其状态历史看不到中间提交。用 PR 时间线补足时效证据。
     events = pr["timelineItems"]["nodes"]
@@ -340,7 +338,10 @@ def unique_head(c, prior=None, *, check_merge=True):
     for pr in pages("/pulls?state=open&base=main"):
         if pr["head"]["sha"] != c.head:
             if pr["number"] == c.number:
-                raise UnclearBinding("PR 列表中的源提交已变")
+                change = UnclearBinding("PR 列表中的源提交已变")
+                change.detail = detail_key(pr)
+                change.view = pr
+                raise change
             continue
         if pr["number"] != c.number or found or not eligible(pr):
             return False
@@ -357,6 +358,17 @@ def unique_head(c, prior=None, *, check_merge=True):
 
 class UnclearBinding(ValueError):
     """源提交不能唯一归属于已确认的 PR 和候选。"""
+
+
+def check_source(view, n, base, head, track):
+    if view["baseRefOid"] != base:
+        raise UnclearBinding("PR 基线已变")
+    moved = view.get("headRefOid")
+    if moved != head:
+        change = UnclearBinding("源提交已变")
+        if track and re.fullmatch("[a-f0-9]{40}", moved or ""):
+            change.detail = Candidate(n, base, moved, "")
+        raise change
 
 
 def require_unique(ok):
@@ -626,7 +638,8 @@ def withdraw_current(views, pr, observed, *, hint=None, switched=False, shared=F
     if not shared:
         try:
             shared = not unique_head(key, last, check_merge=not keep_marker)
-        except UnclearBinding:
+        except UnclearBinding as change:
+            views.insert(-1, change.view)
             # 列表仅提示换源。详情无法确认时，仍撤销原提交的放行。
             try:
                 fresh = read(f"/pulls/{n}")
@@ -670,15 +683,10 @@ def withdraw_current(views, pr, observed, *, hint=None, switched=False, shared=F
 
 
 def no_success(commit):
-    # 只对完整、可辨认的检查列表排除成功。缺页、空摘要和不明类型仍须读提交状态。
-    page = (commit.get("statusCheckRollup") or {}).get("contexts") or {}
-    nodes = page.get("nodes")
-    return (type(nodes) is list and type(page.get("totalCount")) is int and len(nodes) == page["totalCount"]
-            and page.get("pageInfo", {}).get("hasNextPage") is False
-            and all(s.get("__typename") == "CheckRun" or
-                    (s.get("__typename") == "StatusContext" and s.get("context")
-                     and (s["context"].lower() != CONTEXT.lower() or s.get("state") in
-                          ("PENDING", "FAILURE", "ERROR", "EXPECTED"))) for s in nodes))
+    # 仅当同名状态明确非成功时跳过 REST。缺失或矛盾的摘要不能证明没有放行。
+    items = (commit.get("status") or {}).get("contexts") or []
+    states = [s.get("state") for s in items if (s.get("context") or "").lower() == CONTEXT.lower()]
+    return len(states) == 1 and states[0] in ("PENDING", "FAILURE", "ERROR", "EXPECTED")
 
 
 def retire_previous(pr):
@@ -693,13 +701,7 @@ def retire_previous(pr):
         data = call("graphql", {"query": PRIOR, "variables": dict(cursors, number=n)})
         require(not data.get("errors"), "无法查询旧提交")
         snapshot = data["data"]["repository"]["pullRequest"]
-        require(snapshot["baseRefOid"] == base, "历史查询期间基线已变")
-        moved = snapshot.get("headRefOid")
-        if moved != source:
-            change = CandidateChanged("历史查询期间源提交已变")
-            if eligible(pr) and re.fullmatch("[0-9a-f]{40}", moved or ""):
-                change.detail = Candidate(n, base, moved, "")
-            raise change
+        check_source(snapshot, n, base, source, eligible(pr))
         for field, cursor in list(cursors.items()):
             page = snapshot[field]
             require(type(page["nodes"]) is list and type(page["pageInfo"]["hasNextPage"]) is bool,
@@ -723,7 +725,11 @@ def retire_previous(pr):
                     continue
                 old = previous_candidate(head, base, last)
                 if old and old.number == n and last["state"] == "success":
-                    current, from_list = revocation_view(pr)
+                    try:
+                        current, from_list = revocation_view(pr)
+                    except Exception:
+                        incomplete = True
+                        continue
                     if current["head"]["sha"] != source:
                         change = CandidateChanged("撤销期间源提交已变", confirmed_candidate(current))
                         change.detail = detail_key(current)
@@ -733,7 +739,10 @@ def retire_previous(pr):
                         except Exception as error:
                             raise change from error
                         raise change
-                    revoke(key, current, last, shared_pending(head))
+                    try:
+                        revoke(key, current, last, shared_pending(head))
+                    except Exception:
+                        incomplete = True
                     seen = None if from_list else confirmed_candidate(current)
                     if seen:
                         require(observed in (None, seen), "清理历史期间候选已变")

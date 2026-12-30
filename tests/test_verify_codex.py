@@ -628,6 +628,15 @@ class VerifyCodexTests(unittest.TestCase):
                 self.assertScan(1)
         self.assertWithdrawnThenRenewed()
 
+    def test_summary_detects_transient_head(self):
+        self.seed()
+        with self.stale_listing():
+            original = self.data[PULLS][0]
+            self.data[status_path(MOVED.head)] = [saved("failure", dict(OWNER, id=0))]
+            with patch.dict(self.data, {DETAIL: original}), patch.object(review, "verify_tree"):
+                self.assertScan(1)
+        self.assertWithdrawn()
+
     def test_one_timeout_does_not_prevent_other_revocations(self):
         self.seed()
         with self.stale_listing():
@@ -645,15 +654,10 @@ class VerifyCodexTests(unittest.TestCase):
                 review.withdraw(pr, lost, rechecked=C, shared=True)
         self.assertWithdrawn()
 
-    def test_only_complete_negative_rollups_skip_status_requests(self):
-        page = dict(totalCount=1, pageInfo=dict(hasNextPage=False), nodes=[{"__typename": "CheckRun"}])
-        commit = dict(statusCheckRollup=dict(contexts=page))
-        self.assertTrue(review.no_success(commit))
-        status = dict(__typename="StatusContext", context=review.CONTEXT.lower(), state="SUCCESS")
-        for change in (dict(totalCount=2), dict(pageInfo=dict(hasNextPage=True)),
-                       dict(nodes=[status]), dict(nodes=[{}])):
-            with patch.dict(page, change):
-                self.assertFalse(review.no_success(commit))
+    def test_only_explicit_negative_status_skips_lookup(self):
+        item = dict(context=review.CONTEXT.lower(), state="PENDING")
+        for items in ([item], [], [dict(item, state="SUCCESS")], [item, item], [{}]):
+            self.assertEqual(review.no_success(dict(status=dict(contexts=items))), items == [item])
 
     def test_unbounded_fallback_stops_without_approval(self):
         nodes = [dict(commit=dict(oid=f"{i:040x}")) for i in range(101)]
@@ -730,6 +734,10 @@ class VerifyCodexTests(unittest.TestCase):
                 self.assertEqual(revoke.call_count, count)
             self.assertEqual(self.writes, [new.status("pending", renew=True)])
             self.check_replayed_summaries()
+
+        with patch.object(review, "revoke", side_effect=[TimeoutError, None]) as revoke:
+            self.assertScan(1)
+            self.assertEqual(revoke.call_count, 2)
 
     def test_shared_head_does_not_overwrite_failure(self):
         self.share_head()
