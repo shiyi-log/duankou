@@ -789,6 +789,12 @@ def retire_previous(pr):
         stamp = hashlib.sha256(json.dumps([n, base, source, events, group]).encode()).hexdigest()
         mark = dict(shared_pending(source), description=f"PR #{n} verified history batch {stamp}")
         if not any(actions(s) and all(s.get(k) == v for k, v in mark.items()) for s in markers):
+            # 已有失败时不能用进度覆盖它。按工作流序号轮查后批，仅做撤销。
+            if markers and markers[0]["state"] == "failure":
+                tail = unknown[64:]
+                run = int(os.environ.get("GITHUB_RUN_NUMBER", "1"))
+                start = (run - 1) % ((len(tail) + 31) // 32) * 32
+                group.extend(tail[start:start + 32])
             checkpoint, unknown = mark, group
             break
         # compare 没有状态，复用旧进度前批量回查这些祖先。
@@ -800,7 +806,11 @@ def retire_previous(pr):
                 data = call("graphql", dict(query=query, variables=dict(ids=ids)))
                 rows = data["data"]["nodes"]
                 require(not data.get("errors") and [r["oid"] for r in rows] == extra, "祖先状态缺失")
-                require(all(r["status"] is None or type(r["status"]["contexts"]) is list for r in rows), "状态缺失")
+                for row in rows:
+                    if row["status"] is not None:
+                        items = row["status"]["contexts"]
+                        require(type(items) is list and all(isinstance(s["context"], str) and s["context"]
+                                and isinstance(s["state"], str) and s["state"] for s in items), "状态缺失")
                 known.extend([r["oid"] for r in rows if priority(r)])
             except Exception:
                 known.extend(extra)
