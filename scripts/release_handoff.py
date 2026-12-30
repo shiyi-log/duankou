@@ -249,8 +249,8 @@ def run(store, env, uncertain, interrupted):
                 check_entries(name)
 
             verify_directory(staging)
-            scope.rename_exclusive(parent, staging, parent, directory.name)
             try:
+                scope.rename_exclusive(parent, staging, parent, directory.name)
                 verify_directory(directory.name)
             except BaseException:
                 # Quarantine our directory only. Restore a replacement caught during rename.

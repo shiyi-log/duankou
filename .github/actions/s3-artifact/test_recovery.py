@@ -31,11 +31,12 @@ def sha(data):
 
 def assets():
     package, archive = "duankou-python-1.3.1.tar.gz", "duankou-v1.3.1-source.zip"
-    sums = f"{sha(b'package')}  {package}\n".encode()
+    digest = sha(b"package")
+    sums = f"{digest}  {package}\n".encode()
     manifest = dict(project="duankou", repository="shiyi-log/duankou", tag=TAG, revision=SHA,
                     version="1.3.1", draft=False, prerelease=False,
-                    assets=dict(python=dict(name=package, size=7, sha256=sha(b"package"))),
-                    checksums=dict(entries={package: sha(b"package")}, sha256=sha(sums)))
+                    assets=dict(python=dict(name=package, size=7, sha256=digest)),
+                    checksums=dict(entries={package: digest}, sha256=sha(sums)))
     return {package: b"package", archive: b"source", "SHA256SUMS": sums,
             archive + ".sha256": f"{sha(b'source')}  {archive}\n".encode(),
             "manifest.json": json.dumps(manifest).encode()}
@@ -76,6 +77,10 @@ class Store(Inventory):
         self.reads = []
         self.put_error = error
 
+    @property
+    def digest(self):
+        return sha(self.objects[KEY][0])
+
     def put_object(self, **request):
         self.puts.append(request)
         key = request["Key"]
@@ -104,8 +109,11 @@ class ArtifactTest(Workflow):
         super().setUp()
         self.sleep = Mock()
 
+    def intercept(self, method, effect):
+        return patch.object(self.store, method, wraps=getattr(self.store, method), side_effect=effect)
+
     def reader(self, effect=None):
-        return patch.object(self.store, "get_object", wraps=self.store.get_object, side_effect=effect)
+        return self.intercept("get_object", effect)
 
     def alter_read(self, change):
         get = self.store.get_object
@@ -134,7 +142,9 @@ class ArtifactTest(Workflow):
         self.assertEqual(store.mock_calls, [])
 
 
-class Recovery(ArtifactTest):
+class ReleaseTest(ArtifactTest):
+    read_apis = {"get_object": "GetObject", "paginate": "ListObjectsV2"}
+
     def setUp(self):
         super().setUp()
         fixture = self.folder / "fixture-version"
@@ -152,8 +162,7 @@ class Recovery(ArtifactTest):
         self.env["RUNNER_TEMP"] = tempfile.mkdtemp(dir=self.folder)
         result = self.folder / "preparation"
         result.unlink(missing_ok=True)
-        with patch.dict(self.env, ARTIFACT_OP="release-prepare", GITHUB_OUTPUT=str(result)):
-            transfer.main()
+        self.execute("prepare", GITHUB_OUTPUT=str(result))
         self.pin(result)
 
     def pin(self, result):
@@ -163,18 +172,25 @@ class Recovery(ArtifactTest):
 
     def execute(self, op, **values):
         with patch.dict(self.env, ARTIFACT_OP="release-" + op, **values):
-            if op == "upload":
+            if op == "prepare":
+                return transfer.main()
+            if self.single_job:
+                if op != "upload":
+                    return transfer.run(self.store)
                 self.prepare()
-            transfer.run(transfer.storage(lambda _: self.store) if op == "upload" else self.store)
+            store = transfer.storage(lambda _: self.store)
+            if op in ("recover", "download"):
+                self.assertFalse(hasattr(store, "put_object"))
+            transfer.run(store)
 
     def upload(self):
         self.execute("upload")
         output = self.pin(self.outputs)
-        self.assertEqual(output, {"artifact-id": KEY, "artifact-sha256": sha(self.store.objects[KEY][0])})
+        self.assertEqual(output, {"artifact-id": KEY, "artifact-sha256": self.store.digest})
         self.env.update(ARTIFACT_PATH=str(self.dest))
 
-    def rejected(self, op, reason=None, **values):
-        with self.expect_error(RuntimeError, reason):
+    def rejected(self, op, reason=None, *, error=RuntimeError, **values):
+        with self.expect_error(error, reason):
             self.execute(op, **values)
 
     def assertAssets(self):
@@ -185,8 +201,17 @@ class Recovery(ArtifactTest):
         if reads is not None:
             self.assertEqual(self.store.reads, [KEY] * reads)
 
+    def consume_receipt(self, digest):
+        self.assertEqual(self.outputs.read_text(), f"artifact-id={KEY}\nartifact-sha256={digest}\n")
+        self.outputs.unlink()
+
+
+class Recovery(ReleaseTest):
+    single_job = True
+
     def test_lost_receipt_same_run_publish(self):
-        self.store.objects.update({PREFIX + "121/1/other.zip": None, PREFIX + "122/1/other.zip": None})
+        for run in (121, 122):
+            self.store.objects[f"{PREFIX}{run}/1/other.zip"] = None
         self.execute("check")
         self.store.put_error = TimeoutError()
         self.upload()
@@ -199,10 +224,9 @@ class Recovery(ArtifactTest):
     def test_no_receipt_on_definite_failure(self):
         for error in (TimeoutError(), ConnectionError(), FileExistsError(), PermissionError(),
                       ClientError(403, "AccessDenied"), ClientError(412, "PreconditionFailed")):
-            with self.subTest(error=error), patch.object(self.store, "put_object", side_effect=error) as put:
+            with self.subTest(error=error), self.intercept("put_object", error) as put:
                 expected = RuntimeError if isinstance(error, (TimeoutError, ConnectionError)) else type(error)
-                with self.assertRaises(expected):
-                    self.execute("upload")
+                self.rejected("upload", error=expected)
                 put.assert_called_once()
                 self.assertFalse(self.outputs.exists() or self.store.reads)
 
@@ -212,7 +236,7 @@ class Recovery(ArtifactTest):
             self.store.objects[KEY] = data, dict(request["Metadata"], sha256=sha(data))
             raise error
 
-        with patch.object(self.store, "put_object", side_effect=disconnect) as put:
+        with self.intercept("put_object", disconnect) as put:
             self.rejected("upload", "元数据")
         put.assert_called_once()
         self.assertNoReceipt()
@@ -243,41 +267,36 @@ class Recovery(ArtifactTest):
         self.assertFalse(self.store.listed or self.outputs.exists())
 
     def test_ambiguous_put_waits_for_empty_page(self):
-        paginate = self.store.paginate
         self.store.put_error = ClientError(500, "InternalError")
 
         def delayed(**kw):
-            if self.store.puts and calls.call_count <= 3:
-                return [listing()]
-            return paginate(**kw)
+            return [listing()] if self.store.puts and calls.call_count <= 3 else DEFAULT
 
-        with patch.object(self.store, "paginate", side_effect=delayed) as calls:
+        with self.intercept("paginate", delayed) as calls:
             self.upload()
         self.assertEqual([c.args[0] for c in self.sleep.call_args_list], [1, 2])
         self.assertOnePut(reads=1)
 
     def test_ambiguous_put_rejects_partial_listing(self):
         for case in ("missing", "conflict", "partial"):
-            self.store = Store()
+            store = self.store = Store()
             self.sleep.reset_mock()
 
             def lost(**request):
-                self.store.puts.append(request)
+                store.puts.append(request)
                 if case == "conflict":
-                    self.store.objects[KEY.replace("/123/", "/124/")] = None
+                    store.objects[KEY.replace("/123/", "/124/")] = None
                 if case == "partial":
-                    self.store.paginate = Mock(return_value=[dict(listing(), IsTruncated=True)])
+                    store.paginate = Mock(return_value=[dict(listing(), IsTruncated=True)])
                 raise TimeoutError
 
-            with self.subTest(case=case), patch.object(self.store, "put_object", lost):
+            with self.subTest(case=case), self.intercept("put_object", lost):
                 self.rejected("upload")
                 self.assertEqual(self.sleep.call_count, 3 if case == "missing" else 0)
                 self.assertOnePut()
-                self.assertFalse(self.store.reads or self.outputs.exists())
+                self.assertFalse(store.reads or self.outputs.exists())
 
     def check_interrupted_stream(self, error, upload):
-        streams = []
-
         def interrupted(response):
             body = response["Body"]
             streams.append(body)
@@ -285,11 +304,12 @@ class Recovery(ArtifactTest):
                 body.read(2)
                 body.read = Mock(side_effect=error)
 
+        store = self.store
         for failures in (3, 1):
-            self.store.objects.clear()
-            self.store.puts.clear()
-            self.store.reads.clear()
-            streams.clear()
+            store.objects.clear()
+            store.puts.clear()
+            store.reads.clear()
+            streams = []
             self.sleep.reset_mock()
             with self.subTest(failures=failures), self.alter_read(interrupted):
                 if failures == 3:
@@ -298,11 +318,10 @@ class Recovery(ArtifactTest):
                     self.assertNoReceipt()
                 else:
                     upload()
-                    self.assertIn("artifact-sha256=" + sha(self.store.objects[KEY][0]), self.outputs.read_text())
-                self.assertEqual(self.store.reads, [KEY] * min(3, failures + 1))
+                    self.assertIn("artifact-sha256=" + store.digest, self.outputs.read_text())
+                self.assertOnePut(reads=min(3, failures + 1))
                 self.assertEqual(self.sleep.call_count, min(2, failures))
                 self.assertTrue(all(body.closed for body in streams))
-                self.assertOnePut()
 
     def test_reopen_exact_stream_and_close_bodies(self):
         self.check_interrupted_stream(ConnectionResetError, self.upload)
@@ -343,24 +362,21 @@ class Recovery(ArtifactTest):
         self.env["ARTIFACT_OP"] = "release-upload"
         for failures in (1, 5):
             self.prepare()
-            self.store = Store()
-            reader = Mock(exceptions=Store.exceptions, get_paginator=self.store.get_paginator)
+            writer = self.store = Store()
             tries = []
 
             def get(**kw):
                 for i in range(5):
                     tries.append(i)
                     if i >= failures:
-                        return self.store.get_object(**kw)
+                        return writer.get_object(**kw)
                 raise OSError("503 SlowDown")
 
-            reader.get_object = get
-            store = transfer.storage({1: self.store, 5: reader}.__getitem__)
+            reader = Mock(get_object=get, get_paginator=writer.get_paginator, exceptions=Store.exceptions)
+            store = transfer.storage({1: writer, 5: reader}.__getitem__)
             if failures == 1:
                 transfer.run(store)
-                data = self.store.objects[KEY][0]
-                self.assertEqual(self.outputs.read_text(), f"artifact-id={KEY}\nartifact-sha256={sha(data)}\n")
-                self.outputs.unlink()
+                self.consume_receipt(writer.digest)
             else:
                 with self.assertRaisesRegex(OSError, "503"):
                     transfer.run(store)
@@ -371,8 +387,8 @@ class Recovery(ArtifactTest):
     def failed_get(self, error, count, expected):
         self.store = Store(TimeoutError())
         self.sleep.reset_mock()
-        with self.reader(error) as get, self.assertRaises(expected):
-            self.execute("upload")
+        with self.reader(error) as get:
+            self.rejected("upload", error=expected)
         self.assertEqual(get.call_count, count)
         self.assertEqual(self.sleep.call_count, count - 1)
         self.assertNoReceipt()
@@ -390,23 +406,22 @@ class Recovery(ArtifactTest):
 
     def test_readback_retries_do_not_repeat_write(self):
         for method, fail_at in (("get_object", 1), ("paginate", 2), ("paginate", 3)):
+            api = self.read_apis[method]
             get = method == "get_object"
-            op = "GetObject" if get else "ListObjectsV2"
-            errors = [ConnectionResetError(), ClientError(503, "SlowDown", op)]
+            errors = [ConnectionResetError(), ClientError(503, "SlowDown", api)]
             if get:
-                errors.append(ClientError(404, "NoSuchKey", op))
+                errors.append(ClientError(404, "NoSuchKey", api))
             for error in errors:
                 self.store = Store(TimeoutError())
                 results = [DEFAULT] * 4
                 results[fail_at - 1] = error
-                fault = patch.object(self.store, method, wraps=getattr(self.store, method), side_effect=results)
-                with self.subTest(at=fail_at, error=error), patch.dict(self.env), fault as calls:
+                case = self.subTest(at=fail_at, error=error)
+                with case, patch.dict(self.env), self.intercept(method, results) as calls:
                     self.upload()
-                    self.assertOnePut()
+                    self.assertOnePut(reads=1)
                     self.assertEqual(calls.call_count, 2 if get else 4)
                     if get:
                         self.assertEqual([c.kwargs for c in calls.call_args_list], [dict(Bucket=BUCKET, Key=KEY)] * 2)
-                    self.assertEqual(self.store.reads, [KEY])
                     self.outputs.unlink()
 
     def test_truncated_put_response_can_only_recover_the_original(self):
@@ -418,20 +433,18 @@ class Recovery(ArtifactTest):
         self.prepare()
         transfer.run(self.store, interrupted=(Interrupted,))
         self.assertOnePut(reads=1)
-        self.assertIn(sha(self.store.objects[KEY][0]), self.outputs.read_text())
+        self.assertIn(self.store.digest, self.outputs.read_text())
 
     def test_repeated_partial_post_read_inventory_cannot_issue_receipt(self):
-        paginate = self.store.paginate
-
-        def interrupted(**request):
-            if not self.store.reads:
-                yield from paginate(**request)
-                return
+        def partial():
             yield listing(PREFIX, KEY, more="next")
             raise ConnectionResetError
 
-        with patch.object(self.store, "paginate", side_effect=interrupted) as pages, self.assertRaises(ConnectionResetError):
-            self.execute("upload")
+        def interrupted(**request):
+            return partial() if self.store.reads else DEFAULT
+
+        with self.intercept("paginate", interrupted) as pages:
+            self.rejected("upload", error=ConnectionResetError)
         self.assertEqual(pages.call_count, 5)
         self.assertEqual(self.sleep.call_count, 2)
         self.assertNoReceipt()
@@ -522,14 +535,17 @@ class Recovery(ArtifactTest):
             if a == self.dest.name and race == "move":
                 replace()
             move(src, a, dst, b)
+            if race == "lost" and b == self.dest.name:
+                raise KeyboardInterrupt("moved")
 
-        for race in ("read", "move", "swap", "extra", "gone", "edit", None):
+        for race in ("read", "move", "swap", "extra", "gone", "edit", "lost", None):
             staged = []
             self.dest = self.folder / str(race)
             self.env["ARTIFACT_PATH"] = str(self.dest)
             error = OSError if race in ("read", "move", "gone", None) else RuntimeError
-            with patch.object(os, "open", fail), patch.object(transfer.scope, "rename_exclusive", rename), \
-                    self.assertRaisesRegex(error, "read" if error is OSError else "已变"):
+            check = (self.assertRaisesRegex(KeyboardInterrupt, "moved") if race == "lost" else
+                     self.assertRaisesRegex(error, "read" if error is OSError else "已变"))
+            with patch.object(os, "open", fail), patch.object(transfer.scope, "rename_exclusive", rename), check:
                 self.execute("download")
             if race in ("read", "move", "swap"):
                 self.assertEqual((self.dest / "keep").read_bytes(), b"new")
@@ -538,6 +554,8 @@ class Recovery(ArtifactTest):
                 self.assertFalse(self.dest.exists())
                 private = self.folder / "gone-private" if race == "gone" else staged[0]
                 self.assertTrue(private.is_dir())
+                if race == "lost":
+                    self.assertEqual({p.name: p.read_bytes() for p in private.iterdir()}, assets())
                 if race == "extra":
                     self.assertTrue((private / "extra").exists())
                 self.execute("download")

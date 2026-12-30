@@ -253,7 +253,7 @@ def select(objects, prefix, attempt, name, pattern, exact):
     return {label: pair[1] for label, pair in sorted(chosen.items())}
 
 
-def stage_archive(archive, root, staging, source, staged, folders, cleanup):
+def stage_archive(archive, root, private, source, staged, folders, cleanup):
     with zipfile.ZipFile(archive) as z:
         entries = z.infolist()
         if not entries:
@@ -263,7 +263,7 @@ def stage_archive(archive, root, staging, source, staged, folders, cleanup):
                 raise ValueError("Unexpected archive entry type")
             parts = member_parts(entry.filename)
             target = scope.local_path(root.joinpath(*parts))
-            if (target in staged or target in folders or target.is_relative_to(staging)
+            if (target in staged or target in folders or any(target.is_relative_to(p) for p in private)
                     or any(parent in staged for parent in target.parents)):
                 raise ValueError("Conflicting output paths")
             folders.update(target.parents)
@@ -272,7 +272,7 @@ def stage_archive(archive, root, staging, source, staged, folders, cleanup):
             pending = str(len(staged))
             with z.open(entry) as src, scope.new_file(source, pending) as dst:
                 identity = os.fstat(dst.fileno())
-                cleanup.callback(discard_staging, source, pending, identity)
+                cleanup.callback(discard_staging, source, pending, identity, source)
                 checksum = hashlib.sha256()
 
                 def write(chunk):
@@ -284,24 +284,24 @@ def stage_archive(archive, root, staging, source, staged, folders, cleanup):
             staged[target] = pending, identity, entry.file_size, checksum.digest()
 
 
-def undo_output(parent, name, identity, directory=False, *, quarantine=None):
-    # Unlink files only in a private runner directory, never in an output
-    # parent. The runner and processes with its UID are trusted.
-    if quarantine is None:
-        tmp = secrets.token_hex(16)
-        os.mkdir(tmp, 0o700, dir_fd=parent)
-        with ExitStack() as handles:
-            fd = scope.directory_fd(handles, Path(tmp), parent)
-            owned = os.fstat(fd)
-            if owned.st_uid != os.getuid() or owned.st_mode & 0o077:
-                raise ValueError("Unexpected quarantine owner or mode")
-            try:
-                undo_output(parent, name, identity, directory, quarantine=fd)
-            finally:
-                if not os.path.samestat(os.lstat(tmp, dir_fd=parent), owned):
-                    raise ValueError("Quarantine changed")
-                os.rmdir(tmp, dir_fd=parent)  # Never recursively remove unexpected files.
-        return
+def private_dir(handles, root):
+    # The runner and processes with its UID are trusted.
+    name = secrets.token_hex(16)
+    os.mkdir(name, 0o700, dir_fd=root)
+    fd = scope.directory_fd(handles, Path(name), root)
+    info = os.fstat(fd)
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("Unexpected directory owner or mode")
+    return name, fd, info
+
+
+def remove_empty(root, name, info):
+    if not os.path.samestat(os.lstat(name, dir_fd=root), info):
+        raise ValueError("Quarantine changed")
+    os.rmdir(name, dir_fd=root)
+
+
+def undo_output(parent, name, identity, quarantine, directory=False):
     held = secrets.token_hex(16)
     try:
         if not os.path.samestat(os.stat(name, dir_fd=parent, follow_symlinks=False), identity):
@@ -322,16 +322,15 @@ def undo_output(parent, name, identity, directory=False, *, quarantine=None):
             scope.rename_exclusive(quarantine, held, parent, name)
 
 
-def discard_staging(parent, name, identity, directory=False):
+def discard_staging(*args):
     try:
-        undo_output(parent, name, identity, directory, quarantine=None if directory else parent)
+        undo_output(*args)
     except OSError:
-        # One identity-checked cleanup retry. The original failure still aborts the batch.
-        undo_output(parent, name, identity, directory, quarantine=None if directory else parent)
+        undo_output(*args)  # Retry cleanup once but abort the batch.
         raise
 
 
-def commit_download(dest, root, source, staged, cleanup, staging):
+def commit_download(dest, root, source, staged, cleanup, staging, quarantine, guard):
     folders = {}
 
     def open_parent(path, create=False):
@@ -349,13 +348,13 @@ def commit_download(dest, root, source, staged, cleanup, staging):
                         tmp = secrets.token_hex(16)
                         os.mkdir(tmp, dir_fd=source)
                         info = os.lstat(tmp, dir_fd=source)
+                        rollback.callback(undo, folder, info, True)
                         try:
                             scope.rename_exclusive(source, tmp, fd, part)
                         except BaseException:
-                            undo_output(source, tmp, info, True, quarantine=source)
+                            undo_output(source, tmp, info, quarantine, True)
                             raise
                         folders[folder] = info
-                        rollback.callback(undo, folder, info, True)
                 child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
                 os.close(fd)
                 fd = child
@@ -377,7 +376,7 @@ def commit_download(dest, root, source, staged, cleanup, staging):
                 return
             raise
         try:
-            undo_output(fd, path.name, identity, directory)
+            undo_output(fd, path.name, identity, quarantine, directory)
         finally:
             os.close(fd)
 
@@ -416,7 +415,7 @@ def commit_download(dest, root, source, staged, cleanup, staging):
                             linked = current
                     except OSError:
                         pass
-                    undo_output(fd, target.name, linked, quarantine=source)
+                    undo_output(fd, target.name, linked, quarantine)
 
                 try:
                     os.link(pending, target.name, src_dir_fd=source, dst_dir_fd=fd, follow_symlinks=False)
@@ -457,6 +456,7 @@ def commit_download(dest, root, source, staged, cleanup, staging):
             current = scope.local_path(target).lstat()
             if not os.path.samestat(before, current) or current.st_ctime_ns != before.st_ctime_ns:
                 raise ValueError("Changed output path")
+        guard.close()
         rollback.pop_all()
 
 
@@ -477,7 +477,7 @@ def download(s3, bucket, prefix, tmp):
         raise ValueError("Expected one artifact and a full checksum")
     flat = bool(name or exact or env["ARTIFACT_MERGE"].lower() == "true")
     staged, folders = {}, set()
-    with ExitStack() as handles, ExitStack() as cleanup:
+    with ExitStack() as handles, ExitStack() as guard, ExitStack() as cleanup:
         staging = None
         for label, key in objects.items():
             info = s3.head_object(Bucket=bucket, Key=key).get("Metadata") or {}
@@ -495,12 +495,15 @@ def download(s3, bucket, prefix, tmp):
                     raise ValueError("Artifact checksum mismatch")
                 if staging is None:
                     root = scope.directory_fd(handles, dest, create=True)
-                    staging = dest / secrets.token_hex(16)
-                    os.mkdir(staging.name, 0o700, dir_fd=root)
-                    source = scope.directory_fd(handles, Path(staging.name), root)
-                    cleanup.callback(discard_staging, root, staging.name, os.fstat(source), directory=True)
-                stage_archive(archive, dest if flat else dest / label, staging, source, staged, folders, cleanup)
-        commit_download(dest, root, source, staged, cleanup, staging)
+                    # Reserve rollback space before exposing any output.
+                    private, quarantine, owner = private_dir(handles, root)
+                    guard.callback(remove_empty, root, private, owner)
+                    tmp_name, source, info = private_dir(handles, root)
+                    staging = dest / tmp_name
+                    cleanup.callback(discard_staging, root, tmp_name, info, quarantine, True)
+                stage_archive(archive, dest if flat else dest / label, (staging, dest / private),
+                              source, staged, folders, cleanup)
+        commit_download(dest, root, source, staged, cleanup, staging, quarantine, guard)
     for key in objects.values():
         print("Verified " + key)
 
