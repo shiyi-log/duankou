@@ -58,8 +58,27 @@ class BuildHistoryTests(unittest.TestCase):
             with self.subTest(outcome=outcome), self.assertRaises(RuntimeError):
                 self.pages[route(42, 1)] = jobs(42, 1, outcome)
                 guard.check(self.env)
+            self.pages[route(41, 1)] = jobs(41, 1, outcome)
+            with patch.dict(self.current, run_attempt=1), self.assertRaisesRegex(RuntimeError, "正式构建"):
+                guard.check(ENV)
+
+    def test_rerun_cannot_prove_no_newer_build_was_deleted(self):
+        self.env["GITHUB_RUN_ATTEMPT"] = "2"
+        self.current["run_attempt"] = 2
         self.pages[route(42, 1)] = jobs(42, 1, "skipped")
-        guard.check(self.env)
+        # Run 3 built this version. Its deletion leaves an apparently contiguous prefix.
+        newer = dict(PRIOR, id=43, run_number=3)
+        self.pages[route(43, 1)] = jobs(43, 1, "success")
+        for runs in ([newer, self.current, self.prior], [self.current, self.prior]):
+            self.pages[RUNS] = dict(total_count=len(runs), workflow_runs=runs)
+            with self.subTest(count=len(runs)), self.assertRaises(RuntimeError):
+                guard.check(self.env)
+
+    def test_first_attempt_must_be_latest_dispatch(self):
+        newer = dict(PRIOR, id=43, run_number=3, display_title=f"mirror {TAG} @ {SHA}")
+        self.pages[RUNS] = dict(total_count=3, workflow_runs=[newer, self.current, self.prior])
+        with self.assertRaises(RuntimeError):
+            guard.check(self.env)
 
     def test_new_run_cannot_rebuild_same_version_on_different_commit(self):
         self.prior.update(run_attempt=2, head_sha="b" * 40, display_title=f"publish {TAG} @ " + "b" * 40)
@@ -115,8 +134,10 @@ class BuildHistoryTests(unittest.TestCase):
                 guard.check(self.env)
 
     def test_find_prior_build_on_second_page(self):
+        self.current["run_number"] = 101
+        self.env["GITHUB_RUN_NUMBER"] = "101"
         filler = [dict(PRIOR, id=i+100, run_number=i, display_title=f"mirror {TAG} @ {SHA}")
-                  for i in range(3, 102)]
+                  for i in range(2, 101)]
         self.pages[RUNS] = dict(total_count=101, workflow_runs=filler + [self.current])
         self.pages[RUNS[:-1] + "2"] = dict(total_count=101, workflow_runs=[self.prior])
         self.pages[route(41, 1)] = jobs(41, 1, "success")
@@ -125,5 +146,6 @@ class BuildHistoryTests(unittest.TestCase):
 
     def test_guard_runs_before_formal_build(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/release.yml").read_text()
+        self.assertNotIn("scripts.release_history", workflow.split("\n  publish:", 1)[1])
         self.assertLess(workflow.index("python3 -m scripts.release_history"),
                         workflow.index("python3 -m scripts.release build"))

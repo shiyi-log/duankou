@@ -54,8 +54,12 @@ def check(env):
             and env["GITHUB_EVENT_NAME"] == "workflow_dispatch" and env["GITHUB_REF"] == "refs/heads/main"
             and re.fullmatch("v" + VERSION_PATTERN, tag) and re.fullmatch("[0-9a-f]{40}", revision)
             and env["GITHUB_SHA"] == revision and min(current, attempt, number) > 0, "正式构建来源不符")
+    # An older rerun sees no gap when a later build has disappeared from the tail.
+    # Only a fresh dispatch supplies a new sequence number. Publisher retries skip this guard.
+    require(attempt == 1, "禁止重跑构建作业。仅发布中断时单独重试原发布作业")
     runs = list(records("/actions/workflows/release.yml/runs", "workflow_runs"))
     # The workflow's run_number is monotonic across dispatches, unchanged by retries.
+    require(len(runs) == number, "当前派发并非最新或运行记录不完整")
     require(all(type(r["run_number"]) is int and type(r["run_attempt"]) is int and r["run_attempt"] > 0
                 for r in runs) and sorted(r["run_number"] for r in runs) == list(range(1, len(runs) + 1)),
             "缺少发布运行历史")
@@ -75,9 +79,9 @@ def check(env):
                     and title == f"publish {tag} @ {revision}" and run["head_sha"] == revision
                     and run["status"] == "in_progress", "当前发布运行不符")
             found = True
-            previous = attempt - 1
-        elif (title.startswith(f"publish {tag} @ ")
-              or not re.fullmatch(rf"(?:mirror|publish) v{VERSION_PATTERN} @ [a-f0-9]{{40}}", title)):
+            continue
+        if (title.startswith(f"publish {tag} @ ")
+                or not re.fullmatch(rf"(?:mirror|publish) v{VERSION_PATTERN} @ [a-f0-9]{{40}}", title)):
             # An unrecognized historical title cannot establish a different tag.
             require(run["status"] == "completed",
                     "同版本发布仍在进行或缺少尝试记录")
