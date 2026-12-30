@@ -880,7 +880,7 @@ def previous_heads(pr, events):
 
 
 def comparison(base, tip, number):
-    reserve()
+    reserve(65)  # 同后续状态查询
     row = read(f"/compare/{base}...{tip}?per_page=100&page={number}")
     size = row["total_commits"]
     require(row["base_commit"]["sha"] == base and type(size) is int and size >= 0, "祖先基线或数量异常")
@@ -1275,7 +1275,7 @@ def main():
             # 轮值首项可推进历史，其余按剩余队列均分。
             fair = total * later // (later + 1)
             if not index:
-                fair = max(total * 2 // 5, total - 128)
+                fair = total * 2 // 5
             return min(cap * later, fair)
 
         with hold_back(reserve_for_peers(remaining, 16), reserve_for_peers(max(0, deadline - monotonic()), 14)):

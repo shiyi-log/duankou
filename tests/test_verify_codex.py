@@ -210,6 +210,9 @@ class VerifyCodexTests(unittest.TestCase):
     def routes(self, fixtures):
         return override(self.data, fixtures)
 
+    def moved(self, **fields):
+        return self.pr_at(MOVED.head, **fields)
+
     def pr_at(self, head, **fields):
         return dict(self.pr, head=dict(self.pr["head"], sha=head), **fields)
 
@@ -327,8 +330,7 @@ class VerifyCodexTests(unittest.TestCase):
             def run(self):
                 for values in product(*axes.values()):
                     params = dict(zip(axes, values))
-                    with self.case(**params):
-                        self.reset(initial)
+                    with self.scenario(initial, **params):
                         test(self, **params)
             return run
         return decorate
@@ -855,14 +857,20 @@ class VerifyCodexTests(unittest.TestCase):
                 self.expect()
             self.idle()
 
+    def add_peer(self, pr, rows):
+        self.data[PULLS].append(pr)
+        self.data[f"/pulls/{pr['number']}"] = pr
+        self.data[log_path(pr["head"]["sha"])] = rows
+
+    def external(self, count, draft):
+        self.data[PULLS] = [self.pr]
+        for n in range(10, 10 + count):
+            head = f"{1000+n:040x}"
+            pr = self.pr_at(head, number=n, user=dict(OWNER, id=n), draft=draft)
+            self.add_peer(pr, [])
+
     def test_external_pull_budget(self):
-        pulls = []
-        for n in range(10, 40):
-            pr = self.pr_at(MOVED.head, number=n, user=dict(OWNER, id=n))
-            self.data[f"/pulls/{n}"] = pr
-            pulls.append(pr)
-        self.data[PULLS] = pulls + [self.pr]
-        self.data[log_path(MOVED.head)] = []
+        self.external(30, False)
         with mock_gate("retire_previous", wraps=gate.retire_previous) as history:
             self.scan(0)
             history.assert_called_once_with(self.pr, 1)
@@ -909,8 +917,11 @@ class VerifyCodexTests(unittest.TestCase):
             list(gate.previous_heads(self.pr, []))
             read.assert_not_called()
 
-    def test_force_push_budget(self):
-        tips = [f"{i:040x}" for i in range(130)]
+    @cases(case=((130, 0, 12), (3, 7, 1), (130, 12, 20)))
+    def test_force_push_budget(self, case):
+        count, drafts, rounds = case
+        self.external(drafts, True)
+        tips = [f"{i:040x}" for i in range(count)]
         calls = []
         for tip in tips:
             heads = [MOVED.head, tip] if tip == tips[-1] else [tip]
@@ -920,7 +931,7 @@ class VerifyCodexTests(unittest.TestCase):
         nodes = [dict(id=h, beforeCommit=dict(oid=h)) for h in tips]
         tracking = self.track({MOVED.head: [saved()]})
         with tracking as posts, self.budgeted(gate.call, pushes=nodes, calls=calls):
-            for run in range(1, 13):
+            for run in range(1, rounds + 1):
                 with environment(GITHUB_RUN_NUMBER=str(run)):
                     if gate.main() == 0:
                         break
@@ -1024,8 +1035,7 @@ class VerifyCodexTests(unittest.TestCase):
             peer = Candidate(n, C.base, head, MOVED.merge)
             peers[head] = [saved(candidate=peer)]
             pr = self.pr_at(head, number=n, draft=draft, merge_commit_sha=peer.merge)
-            self.data[PULLS].append(pr)
-            self.data[f"/pulls/{n}"] = pr
+            self.add_peer(pr, peers[head])
         calls = []
 
         def crowded(route, payload):
@@ -1109,7 +1119,7 @@ class VerifyCodexTests(unittest.TestCase):
         with self.track({lost: [saved()]}) as posts:
             dispatch = gate.call
             budget = 176 if count in (1186, 2601) else 240
-            pulls = [self.pr, self.pr_at(MOVED.head, number=8)][:peers]
+            pulls = [self.pr, self.moved(number=8)][:peers]
             history = self.budgeted(api, pushes=nodes, enforce=False)
             with history, mock_gate("REQUESTS", budget), self.routes({PULLS: pulls}):
                 # 仅首位有足够额度，按实际排首位的序号核验。
@@ -1123,7 +1133,7 @@ class VerifyCodexTests(unittest.TestCase):
             self.eq(self.rows[0]["state"], FAIL if blocked else OK)
 
     def test_timeout_after_write_and_source_move(self):
-        moved = self.pr_at(MOVED.head)
+        moved = self.moved()
         routes = {DETAIL: chain([DEFAULT] * 2, repeat(TimeoutError)), PULLS: iter([[self.pr], [self.pr], [moved]])}
         self.scan(1, replies(routes))
         self.states(OK, WAIT)
@@ -1132,8 +1142,8 @@ class VerifyCodexTests(unittest.TestCase):
         first, other = "9" * 40, "8" * 40
         self.seed()
         self.past["commits"] = gql_page([dict(commit=dict(oid=h)) for h in (first, MOVED.head)])
-        views = iter([self.pr_at(other), self.pr_at(MOVED.head)])
-        self.data[DETAIL] = self.pr_at(MOVED.head, merge_commit_sha=MOVED.merge)
+        views = iter([self.pr_at(other), self.moved()])
+        self.data[DETAIL] = self.moved(merge_commit_sha=MOVED.merge)
 
         def moving(route, payload=None):
             if route == f"repos/{gate.ORG}" + DETAIL:
@@ -1149,7 +1159,7 @@ class VerifyCodexTests(unittest.TestCase):
     def test_source_moves_on_second_history_page(self):
         old = "9" * 40
         self.seed()
-        self.data[DETAIL] = self.pr_at(MOVED.head, merge_commit_sha=MOVED.merge)
+        self.data[DETAIL] = self.moved(merge_commit_sha=MOVED.merge)
         page = gql_page([dict(commit=dict(oid=old))], "more")
 
         def moving(route, payload=None):
@@ -1261,25 +1271,18 @@ class VerifyCodexTests(unittest.TestCase):
     def bad_security(self, security):
         self.eq(gate.verdict(summary(CLEAN, security), C.head), WAIT)
 
-    def check_security_status(self, security, expected):
+    def check_security(self, security, expected):
         body = summary(security=security)
         self.set_report(body)
         self.eq(gate.verdict(body, C.head), expected)
         self.expect(expected)
         self.single(expected)
 
-    def test_security_review_omitted(self):
-        self.check_security_status(OMITTED, WAIT)
-
-    def test_security_review_null_revokes_previous_success(self):
-        self.seed()
-        self.check_security_status(None, WAIT)
-
-    def test_security_review_explicitly_disabled(self):
-        self.check_security_status(DISABLED, OK)
-
-    def test_security_review_completed_on_current_commit(self):
-        self.check_security_status(CLEAN, OK)
+    @cases(security=(OMITTED, None, DISABLED, CLEAN))
+    def test_security_review(self, security):
+        if security is None:
+            self.seed()
+        self.check_security(security, WAIT if security in (OMITTED, None) else OK)
 
     def test_invalid_security_stays_pending(self):
         for bad in ({}, dict(DISABLED, extra=None), {"status": None}, [], False,
@@ -1319,7 +1322,7 @@ class VerifyCodexTests(unittest.TestCase):
     @cases(key=("has_any_findings", "has_unresolved_findings"),
            value=(0, 1, "false", "true", None, OMITTED, False, True))
     def test_boolean_security_flags(self, key, value):
-        self.check_security_status(with_field(CLEAN, key, value), OK if value is False else WAIT)
+        self.check_security(with_field(CLEAN, key, value), OK if value is False else WAIT)
 
     def check_stale_run(self):
         self.scan(1, environment(GITHUB_SHA="e" * 40))
@@ -1443,7 +1446,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.renew()
 
     def test_ownership_change_forces_review(self):
-        for changed in ([], [dict(self.pr, draft=True)], [self.pr_at(MOVED.head)]):
+        for changed in ([], [dict(self.pr, draft=True)], [self.moved()]):
             with self.scenario(OK, change=changed):
                 self.scan(1, read_once(PULLS, 2, changed))
                 self.rebound()
@@ -1457,13 +1460,13 @@ class VerifyCodexTests(unittest.TestCase):
     def test_moved_draft_keeps_shared_head_visible(self):
         self.seed()
         first, other = (dict(self.pr, draft=True, number=n) for n in (8, 9))
-        data = {"/pulls/8": self.pr_at(MOVED.head, draft=True, number=8), "/pulls/9": other,
+        data = {"/pulls/8": self.moved(draft=True, number=8), "/pulls/9": other,
                 log_path(MOVED.head): [], PULLS: [first, other]}
         self.scan_revoke(0, self.routes(data))
 
     def test_retire_after_return(self):
         self.seed()
-        moved = self.pr_at(MOVED.head, number=8, merge_commit_sha=MOVED.merge)
+        moved = self.moved(number=8, merge_commit_sha=MOVED.merge)
         details = iter([moved, moved, self.other])
         self.scan_revoke(1, self.routes({PULLS: [self.other]}), replies({"/pulls/8": details}))
 
@@ -1532,7 +1535,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.unchanged()
 
     def test_unconfirmed_source_keeps_first_binding(self):
-        moved = self.pr_at(MOVED.head, mergeable=None, merge_commit_sha=MOVED.merge)
+        moved = self.moved(mergeable=None, merge_commit_sha=MOVED.merge)
         self.scan_revoke(1, self.detail_reads(DEFAULT, then=moved))
         self.switch()
         self.renew(gate.candidate(7))
@@ -1783,7 +1786,7 @@ class VerifyCodexTests(unittest.TestCase):
 
     @cases(issues=BOOL, missing=(True, False))
     def test_unavailable_merge_before_source_move(self, issues, missing):
-        moved = self.pr_at(MOVED.head)
+        moved = self.moved()
         first = dict(self.pr, **(MISSING_MERGE if missing else {}))
         routes = {PULLS: repeat(TimeoutError if issues else [first]),
                   OPEN_ISSUES: repeat([dict(number=7, pull_request=True)]),
@@ -1794,7 +1797,7 @@ class VerifyCodexTests(unittest.TestCase):
     def check_move(self, path, expected, *, prior=OK, binding=PEER_MOVED, state=OK,
                    missing=False, unavailable=False):
         merge = MISSING_MERGE if missing else dict(merge_commit_sha=MOVED.merge)
-        moved = self.pr_at(MOVED.head, **merge)
+        moved = self.moved(**merge)
         listed = dict(self.pr, draft=path not in ("ready", "withdraw"))
         other = dict(listed, number=9)
         timeout = prior == "timeout"
@@ -1886,7 +1889,7 @@ class VerifyCodexTests(unittest.TestCase):
 
     @contextmanager
     def stale_listing(self, draft=False, *, missing=False, failed_by=None):
-        pr = self.pr_at(MOVED.head, draft=draft)
+        pr = self.moved(draft=draft)
         status = log_path(MOVED.head)
         data = {PULLS: [pr]}
         if failed_by:
