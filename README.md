@@ -161,7 +161,7 @@ Linux 会跳过依赖 macOS FSEvents 和文件系统路径查询的测试。合�
 2. 工作流锁定版本与提交，重跑 Ubuntu 检查，保存一套正式附件。组织标签和草稿创建后，逐项回读源码 ZIP、对应校验文件、`manifest.json`、`SHA256SUMS` 和 `duankou-python-X.Y.Z.tar.gz`，核验通过再发布。建议两端在仓库设置中启用不可变发行。
 3. 组织发布成功后，控制器复制原标签对象、说明、发布状态和原始附件到个人仓库。发布工作流显式调用主分支核验，等待个人发行并逐文件比较 SHA256。Fuwu 继续使用个人仓库的发行清单。
 
-构建和发布作业通过 GitHub OIDC 获取临时 AWS 凭据，在私有 S3 桶中交接同一套附件，保留 30 天。正式附件仍上传到 GitHub Release。
+组织仓库设置 `S3_ARTIFACT_BUCKET=shiyi-work-repos-apse1`、`S3_ARTIFACT_REGION=ap-southeast-1` 和本项目的 `S3_ARTIFACT_ROLE_ARN`。构建和发布通过 GitHub OIDC 访问私有桶，仅使用 `duankou/v1/1503368162/<运行 ID>/<尝试号>/`。正式制品带 `retention=30` 标签，实际清理由桶的生命周期规则决定。正式附件仍发布到 GitHub Release。
 
 - 发布作业中断时，在原运行中只重试失败的发布作业，复用已校验的原附件。
 - 若上传超时或连接中断，构建作业按预先固定的对象键和 SHA256 读回原制品。仅在来源、版本、提交、完整摘要及五项附件全部一致时继续。证据丢失、同版冲突或验证失败时停止，禁止重建或覆盖。详见[回执丢失恢复方案](docs/s3-recovery.md)。

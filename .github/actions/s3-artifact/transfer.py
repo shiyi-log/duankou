@@ -10,6 +10,13 @@ import sys
 import tempfile
 import zipfile
 
+# python -I excludes the checkout. Import only the project's trusted release modules.
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+try:
+    from scripts import artifact_scope as scope, release_handoff
+finally:
+    sys.path.pop(0)
+
 env = os.environ
 
 
@@ -77,7 +84,13 @@ def protect_writes(client):
         client.meta.events.register("before-parameter-build.s3." + operation, require_new_object)
 
 
+def verify_destination(bucket, prefix):
+    if bucket != scope.BUCKET or prefix != scope.run_prefix(env):
+        raise ValueError("Unexpected artifact destination")
+
+
 def upload(s3, bucket, prefix, tmp):
+    verify_destination(bucket, prefix)
     name = check_name(env["ARTIFACT_NAME"])
     key = prefix + env["GITHUB_RUN_ATTEMPT"] + "/" + name + ".zip"
     days = int(env["ARTIFACT_DAYS"])
@@ -105,12 +118,6 @@ def upload(s3, bucket, prefix, tmp):
     with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
         print("artifact-id=" + key, file=out)
     print(f"Uploaded {key} (sha256 {sha})")
-
-
-def keys(s3, bucket, prefix):
-    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
-        for item in page.get("Contents", []):
-            yield item["Key"]
 
 
 def select(objects, prefix, attempt, name, pattern, exact):
@@ -151,11 +158,15 @@ def extract(archive, root, written):
 
 
 def download(s3, bucket, prefix, tmp):
+    verify_destination(bucket, prefix)
     name, exact = env["ARTIFACT_NAME"], env["ARTIFACT_ID"]
     pattern = env["ARTIFACT_PATTERN"]
     if not name and not pattern and not exact:
         raise ValueError("An artifact name, key or explicit pattern is required")
-    objects = select(keys(s3, bucket, prefix), prefix, int(env["GITHUB_RUN_ATTEMPT"]), name, pattern, exact)
+    if exact:
+        scope.original_attempt(exact, prefix, env["GITHUB_RUN_ATTEMPT"])
+        check_name(exact.rsplit("/", 1)[1][:-4])
+    objects = select(scope.keys(s3, bucket, prefix), prefix, int(env["GITHUB_RUN_ATTEMPT"]), name, pattern, exact)
     dest = Path(env["ARTIFACT_PATH"])
     if dest.is_symlink():
         raise ValueError("Refusing symlink destination")
@@ -176,6 +187,7 @@ def download(s3, bucket, prefix, tmp):
 
 
 def main():
+    scope.run_prefix(env)
     sys.path.insert(0, env["ARTIFACT_LIB"])
     import boto3
     from botocore.config import Config
@@ -189,17 +201,10 @@ def main():
 
 
 def run(s3, uncertain=(TimeoutError, ConnectionError)):
+    prefix = scope.run_prefix(env)
     if env["ARTIFACT_OP"] in ("release-check", "release-upload", "release-download"):
-        # Isolated Python does not search the checkout. Import the trusted release verifier explicitly.
-        sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-        try:
-            from scripts import release_handoff
-        finally:
-            sys.path.pop(0)
         return release_handoff.run(s3, env, uncertain)
-    bucket = env["ARTIFACT_BUCKET"]
-    repo = "v1/" + env["GITHUB_REPOSITORY_ID"] + "/"
-    prefix = repo + env["GITHUB_RUN_ID"] + "/"
+    bucket = scope.BUCKET
     op = env["ARTIFACT_OP"]
     if op not in ("upload", "download", "check-new"):
         raise ValueError("Invalid artifact operation")
@@ -207,9 +212,10 @@ def run(s3, uncertain=(TimeoutError, ConnectionError)):
         # Only used inside the serialized, single-build release workflow.
         # Retry its failed publisher; never rebuild an already stored bundle.
         suffix = "/" + check_name(env["ARTIFACT_NAME"]) + ".zip"
-        for key in keys(s3, bucket, repo):
+        for key in scope.keys(s3, bucket, scope.PREFIX):
             if key.endswith(suffix):
-                raise RuntimeError(f"Bundle already exists, re-run the failed jobs of run {key.split('/')[2]}")
+                run = key.removeprefix(scope.PREFIX).split("/", 1)[0]
+                raise RuntimeError(f"Bundle already exists, re-run the failed jobs of run {run}")
         return
     with tempfile.TemporaryDirectory(dir=env["RUNNER_TEMP"]) as folder:
         {"upload": upload, "download": download}[op](s3, bucket, prefix, Path(folder))

@@ -61,8 +61,10 @@ runs:
         ROLE: ${{ inputs.role-arn }}
       run: |
         set -euo pipefail
-        [[ "$GITHUB_REPOSITORY_OWNER" == shiyi-work && "$GITHUB_EVENT_NAME" =~ ^(push|workflow_dispatch)$ ]] || exit 1
-        [[ -n "$BUCKET" && -n "$REGION" && -n "$ROLE" && -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]] || exit 1
+        [[ "$GITHUB_REPOSITORY" == shiyi-work/duankou && "$GITHUB_REPOSITORY_ID" == 1503368162 ]] || exit 1
+        [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_EVENT_NAME" =~ ^(push|workflow_dispatch)$ ]] || exit 1
+        [[ "$BUCKET" == shiyi-work-repos-apse1 && "$REGION" == ap-southeast-1 ]] || exit 1
+        [[ -n "$ROLE" && -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]] || exit 1
     - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
       if: inputs.python == ''
       id: runtime

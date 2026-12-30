@@ -4,17 +4,24 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 import transfer
 
 
+BUCKET = "shiyi-work-repos-apse1"
+PREFIX = "duankou/v1/1503368162/"
+RUN_PREFIX = PREFIX + "123/"
+
+
 class Store:
     def __init__(self):
         self.objects = {}
+        self.listed = []
 
     def upload_file(self, file, bucket, key, ExtraArgs):
+        assert bucket == BUCKET and key.startswith(RUN_PREFIX)
         self.objects[key] = (Path(file).read_bytes(), ExtraArgs)
 
     def get_paginator(self, operation):
@@ -22,14 +29,23 @@ class Store:
         return self
 
     def paginate(self, Bucket, Prefix):
-        for key in self.objects:
-            if key.startswith(Prefix):
-                yield {"Contents": [{"Key": key}]}
+        assert Bucket == BUCKET and Prefix in (PREFIX, RUN_PREFIX)
+        self.listed.append(Prefix)
+        keys = [key for key in self.objects if key.startswith(Prefix)]
+        if not keys:
+            yield dict(IsTruncated=False, KeyCount=0)
+        for i, key in enumerate(keys):
+            page = dict(Contents=[dict(Key=key)], IsTruncated=i + 1 < len(keys), KeyCount=1)
+            if page["IsTruncated"]:
+                page["NextContinuationToken"] = str(i + 1)
+            yield page
 
     def head_object(self, Bucket, Key):
+        assert Bucket == BUCKET and Key.startswith(RUN_PREFIX)
         return self.objects[Key][1]
 
     def download_file(self, bucket, key, file):
+        assert bucket == BUCKET and key.startswith(RUN_PREFIX)
         Path(file).write_bytes(self.objects[key][0])
 
 
@@ -41,12 +57,13 @@ class Transfer(unittest.TestCase):
         self.source = self.folder / "build"
         self.source.mkdir()
         self.dest = self.folder / "output"
-        self.prefix = "v1/42/123/"
+        self.prefix = RUN_PREFIX
         self.store = Store()
         self.env = dict(
             GITHUB_OUTPUT=str(self.folder / "outputs"), GITHUB_SHA="a" * 40,
-            GITHUB_REPOSITORY_ID="42", GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1",
-            RUNNER_TEMP=str(self.folder), ARTIFACT_BUCKET="bucket", ARTIFACT_DAYS="7",
+            GITHUB_REPOSITORY="shiyi-work/duankou", GITHUB_REPOSITORY_ID="1503368162",
+            GITHUB_REF="refs/heads/main", GITHUB_EVENT_NAME="push", GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1",
+            RUNNER_TEMP=str(self.folder), ARTIFACT_BUCKET=BUCKET, ARTIFACT_REGION="ap-southeast-1", ARTIFACT_DAYS="7",
             ARTIFACT_LEVEL="0", ARTIFACT_MISSING="error", ARTIFACT_NAME="app",
             ARTIFACT_MERGE="false", ARTIFACT_PATTERN="", ARTIFACT_ID="",
             ARTIFACT_PATH=str(self.source),
@@ -56,11 +73,11 @@ class Transfer(unittest.TestCase):
         self.addCleanup(context.stop)
 
     def send(self):
-        transfer.upload(self.store, "bucket", self.prefix, self.folder)
+        transfer.upload(self.store, BUCKET, self.prefix, self.folder)
 
     def receive(self):
         self.env["ARTIFACT_PATH"] = str(self.dest)
-        transfer.download(self.store, "bucket", self.prefix, self.folder)
+        transfer.download(self.store, BUCKET, self.prefix, self.folder)
 
     def run_operation(self, op, **kwargs):
         self.env.update(ARTIFACT_OP=op, **kwargs)
@@ -72,24 +89,78 @@ class Transfer(unittest.TestCase):
         path.write_bytes(data)
         self.assertEqual(transfer.digest(path), hashlib.sha256(data).hexdigest())
 
+    def test_wrong_scope_rejected_before_any_request(self):
+        (self.source / "file").write_bytes(b"original")
+        changes = dict(ARTIFACT_BUCKET="legacy-bucket", ARTIFACT_REGION="us-east-1",
+                       GITHUB_REPOSITORY="shiyi-log/duankou", GITHUB_REPOSITORY_ID="1447253309",
+                       GITHUB_REF="refs/heads/other", GITHUB_EVENT_NAME="pull_request",
+                       GITHUB_RUN_ID="../456", GITHUB_RUN_ATTEMPT="0", GITHUB_SHA="a" * 39)
+        for op in ("check-new", "upload", "download"):
+            for k, value in changes.items():
+                with self.subTest(op=op, field=k), patch.dict(self.env, {k: value, "ARTIFACT_OP": op}):
+                    store = Mock(spec=Store)
+                    with self.assertRaises(ValueError):
+                        transfer.run(store)
+                    self.assertEqual(store.mock_calls, [])
+        self.assertFalse(Path(self.env["GITHUB_OUTPUT"]).exists())
+
+    def test_direct_transfers_cannot_override_destination(self):
+        (self.source / "file").write_bytes(b"original")
+        for bucket, prefix in (("legacy-bucket", self.prefix), (BUCKET, self.prefix.removeprefix("duankou/")),
+                               (BUCKET, "other/" + self.prefix), (BUCKET, PREFIX + "456/")):
+            for operation in (transfer.upload, transfer.download):
+                with self.subTest(op=operation.__name__, bucket=bucket, prefix=prefix):
+                    store = Mock(spec=Store)
+                    with self.assertRaises(ValueError):
+                        operation(store, bucket, prefix, self.folder)
+                    self.assertEqual(store.mock_calls, [])
+
+    def test_invalid_exact_key_rejected_before_listing(self):
+        key = self.prefix + "1/app.zip"
+        for bad in (key.removeprefix("duankou/"), key.replace("duankou/", "other/"),
+                    key.replace("/1503368162/", "/43/"), key.replace("/123/", "/456/"),
+                    key.replace("/1/", "/2/"), self.prefix + "1/../app.zip"):
+            with self.subTest(key=bad), patch.object(self, "store", Mock(spec=Store)) as store:
+                with self.assertRaises(ValueError):
+                    self.run_operation("download", ARTIFACT_NAME="", ARTIFACT_ID=bad, ARTIFACT_PATH=str(self.dest))
+                self.assertEqual(store.mock_calls, [])
+        self.assertFalse(self.dest.exists())
+
     def test_check_new_rejects_existing_bundle_even_on_same_run(self):
         # Each key is its own page. Unrelated repositories and names must not block.
-        self.store.objects.update({"v1/43/123/1/app.zip": None, "v1/42/123/1/other.zip": None})
+        key = self.prefix + "1/app.zip"
+        self.store.objects.update({key.removeprefix("duankou/"): None, key.replace("duankou/", "other/"): None,
+                                   key.replace("/1503368162/", "/43/"): None, self.prefix + "1/other.zip": None})
         self.run_operation("check-new", GITHUB_RUN_ATTEMPT="2")
+        self.assertEqual(self.store.listed, [PREFIX])
         for run in ("123", "456"):
-            key = f"v1/42/{run}/1/app.zip"
+            key = PREFIX + f"{run}/1/app.zip"
             with self.subTest(run=run), patch.dict(self.store.objects, {key: None}):
                 with self.assertRaisesRegex(RuntimeError, f"run {run}$"):
                     self.run_operation("check-new")
 
     def test_incomplete_listing_does_not_authorize_build(self):
         def partial_pages(Bucket, Prefix):
-            yield {"Contents": [{"Key": Prefix + "123/1/unrelated.zip"}]}
+            yield dict(Contents=[dict(Key=Prefix + "123/1/unrelated.zip")], IsTruncated=True,
+                       KeyCount=1, NextContinuationToken="next")
             raise TimeoutError("listing interrupted")
 
         with patch.object(self.store, "paginate", partial_pages), self.assertRaises(TimeoutError):
             self.run_operation("check-new")
         self.assertFalse(self.store.objects)
+
+    def test_listing_must_finish_in_scope_before_download(self):
+        key = self.prefix + "1/app.zip"
+        first = dict(Contents=[dict(Key=key)], IsTruncated=True, KeyCount=1, NextContinuationToken="next")
+        bad_keys = (key.removeprefix("duankou/"), key.replace("duankou/", "other/"), key.replace("/123/", "/456/"))
+        endings = [[], [first], [dict(IsTruncated=False, KeyCount=1)]]
+        for other in bad_keys:
+            endings.append([dict(Contents=[dict(Key=other)], IsTruncated=False, KeyCount=1)])
+        for ending in endings:
+            with self.subTest(ending=ending), patch.object(self.store, "paginate", return_value=[first] + ending):
+                with self.assertRaises(RuntimeError):
+                    self.run_operation("download", ARTIFACT_PATH=str(self.dest))
+        self.assertFalse(self.dest.exists())
 
     def test_failed_upload_has_no_receipt_or_downloadable_bundle(self):
         (self.source / "file").write_bytes(b"original")
@@ -137,9 +208,10 @@ class Transfer(unittest.TestCase):
             self.run_operation("download", GITHUB_RUN_ATTEMPT="2")
         self.assertEqual((self.dest / "manifest.json").read_bytes(), b"original")
         self.assertEqual(list(self.store.objects), [key])
+        self.assertEqual(self.store.listed, [self.prefix, self.prefix])
 
     def test_publish_cannot_use_another_run_or_future_attempt(self):
-        self.store.objects.update({"v1/42/456/1/app.zip": None, self.prefix + "3/app.zip": None})
+        self.store.objects.update({PREFIX + "456/1/app.zip": None, self.prefix + "3/app.zip": None})
         with self.assertRaises(FileNotFoundError):
             self.run_operation("download", GITHUB_RUN_ATTEMPT="2", ARTIFACT_PATH=str(self.dest))
         self.assertFalse(self.dest.exists())
@@ -156,16 +228,17 @@ class Transfer(unittest.TestCase):
     def test_exact_retry_and_retention(self):
         (self.source / "file").write_bytes(b"ok")
         (self.source / ".hidden").write_bytes(b"ignore")
-        self.send()
+        self.run_operation("upload")
         key = self.prefix + "1/app.zip"
+        self.assertEqual(Path(self.env["GITHUB_OUTPUT"]).read_text(), f"artifact-id={key}\n")
         self.assertEqual(self.store.objects[key][1]["Tagging"], "retention=7")
-        self.env.update(GITHUB_RUN_ATTEMPT="2", ARTIFACT_NAME="", ARTIFACT_ID=key)
-        self.receive()
+        self.run_operation("download", GITHUB_RUN_ATTEMPT="2", ARTIFACT_NAME="",
+                           ARTIFACT_ID=key, ARTIFACT_PATH=str(self.dest))
         self.assertEqual((self.dest / "file").read_bytes(), b"ok")
         self.assertFalse((self.dest / ".hidden").exists())
 
     def test_scope_and_retry(self):
-        objects = ["v1/11/123/1/app.zip", "v1/42/124/1/app.zip",
+        objects = [self.prefix.removeprefix("duankou/") + "1/app.zip", PREFIX + "124/1/app.zip",
                    self.prefix + "3/app.zip", self.prefix + "1/app.zip", self.prefix + "2/app.zip"]
         actual = transfer.select(objects, self.prefix, 2, "app", "", "")
         self.assertEqual(actual["app"], self.prefix + "2/app.zip")
@@ -222,7 +295,6 @@ class Transfer(unittest.TestCase):
                 self.send()
 
     def test_both_writes_are_conditional(self):
-        from unittest.mock import Mock
         client = Mock()
         transfer.protect_writes(client)
         operations = set()
