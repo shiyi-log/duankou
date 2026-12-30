@@ -462,7 +462,7 @@ def blocker(c, records):
         if s["state"] != FAIL:
             continue
         url, tagged, since = (s.get("target_url") or "").partition("#since-")
-        old = previous_candidate(c.head, c.base, dict(s, target_url=url), (FAIL,))
+        old = prior_for(c.head, c.base, dict(s, target_url=url), (FAIL,))
         if old and old.number == c.number and old.base == c.base:
             if tagged:
                 # 仍检查更早的阻断。
@@ -508,7 +508,7 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), guard=
                     except Exception:
                         if not undo:
                             verify_base(c)
-                        require(previous_candidate(c.head, c.base, top) and latest(c) == top, "撤销时状态已变")
+                        require(prior_for(c.head, c.base, top) and latest(c) == top, "撤销时状态已变")
                         call(route, shared_pending(c.head))
                         raise
                 return top if first else [top, *rows] if top else []
@@ -637,7 +637,7 @@ def decide(c, records, guard):
     return state
 
 
-def previous_candidate(head, base, last, states=(OK, WAIT)):
+def prior_for(head, base, last, states=(OK, WAIT)):
     if not last or last["state"] not in states:
         return None
     match = re.fullmatch(
@@ -652,7 +652,7 @@ def previous_candidate(head, base, last, states=(OK, WAIT)):
 
 
 def suspended(n, head, base, last):
-    old = previous_candidate(head, base, last)
+    old = prior_for(head, base, last)
     if old and old.number == n and old.base == base:
         return old.status(WAIT, renew=needs_new_review(old, last))
     return dict(context=CONTEXT, state=WAIT, description=f"Recheck required on PR #{n}",
@@ -671,7 +671,7 @@ def revocation_view(pr):
             require(eligible(pr) and eligible(current, allow_draft=True), "补查归属不明")
             key = Candidate(n, base, head, "")
             last = latest(key)
-            old = previous_candidate(head, base, last, (OK,))
+            old = prior_for(head, base, last, (OK,))
             if old and old.number == n:
                 revoke(key, current, last, shared_pending(head))
             raise UnclearBinding("补查源已变")
@@ -725,7 +725,7 @@ def retire(pr, observed=None, *, replacement=None, confirmed=(), moves=0, views=
             if views is not None:
                 views.append(current)
             replacement = current if current["head"]["sha"] != head else None
-        old = previous_candidate(head, base, last)
+        old = prior_for(head, base, last)
         if moves and not replacement:
             retire_replacement(key, current, from_list, last, old, confirmed)
             return
@@ -760,7 +760,7 @@ def withdraw(pr, observed=None, *, rechecked=None, transient=None, intermediate=
                     require(SHA.fullmatch(c.head), "无效提交")
                     done.add(c.head)
                     last = latest(c)
-                    old = previous_candidate(c.head, base, last)
+                    old = prior_for(c.head, base, last)
                     if last is None or (old and old.number == n):
                         revoke(c, current, last, shared_pending(c.head))
                 except Exception:
@@ -789,8 +789,8 @@ def withdraw_current(views, pr, observed, *, undo=None, hint=None, switched=Fals
     if last and last["state"] not in (OK, WAIT):
         return
     merge = current.get("merge_commit_sha")
-    old = previous_candidate(head, base, last)
-    keep_marker = (unconfirmed and old is not None and old.number == n and old.base == base
+    old = prior_for(head, base, last)
+    keep_marker = (unconfirmed and old and last["state"] == WAIT and old.number == n and old.base == base
                    and observed in (None, old)
                    and any(needs_new_review(old, item) for item in history(key)))
     if not shared:
@@ -823,10 +823,7 @@ def withdraw_current(views, pr, observed, *, undo=None, hint=None, switched=Fals
             return
         status = c.status(WAIT, renew=not same)
     elif keep_marker:
-        # 保留原门槛，但不能让成功继续生效。
-        if last["state"] == WAIT:
-            return
-        status = old.status(WAIT)
+        return
     else:
         changed = switched or any(c and c.merge and not matches(c, last) for c in (seen, key))
         status = suspended(n, head, base, {} if changed or not last else last)
@@ -972,11 +969,13 @@ def retire_previous(pr, outer):
             suffix = batch_suffix(row)
             if suffix and actions(row) and row["state"] == WAIT:
                 plain = dict(row, target_url=row["target_url"][:-len(suffix)])
-                if previous_candidate(source, base, plain) or shared_pending(source).items() <= plain.items():
+                if prior_for(source, base, plain) or shared_pending(source).items() <= plain.items():
                     verified.add(suffix)
     except Exception:
         incomplete, markers = True, []
     pages_cost = max(0, start - remaining - 1)
+    if pages_cost and remaining <= 3 * pages_cost:
+        raise Deferred
     blocked = markers and markers[0]["state"] == FAIL and blocker(key, markers)
     # 完成后轮查历史，处理延迟回写。
     completed, span = [], outer
@@ -1117,7 +1116,7 @@ def retire_previous(pr, outer):
         except Exception:
             incomplete = True
             continue
-        old = previous_candidate(head, base, last)
+        old = prior_for(head, base, last)
         if old and old.number == n and last["state"] == OK:
             try:
                 current, from_list = revocation_view(pr)

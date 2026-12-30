@@ -16,21 +16,22 @@ from scripts.verify_codex import Candidate, shared_pending
 OK, FAIL, WAIT = "success", "failure", "pending"
 C = Candidate(7, "a" * 40, "b" * 40, "c" * 40)
 MOVED = Candidate(7, C.base, "e" * 40, "f" * 40)
-PEER_MOVED = Candidate(8, MOVED.base, MOVED.head, MOVED.merge)
-ALT = Candidate(7, C.base, C.head, "f" * 40)
-OTHER_PR = Candidate(8, C.base, C.head, C.merge)
+BASE, HEAD, NEW_HEAD = C.base, C.head, MOVED.head
+PEER_MOVED = Candidate(8, MOVED.base, NEW_HEAD, MOVED.merge)
+ALT = Candidate(7, BASE, HEAD, "f" * 40)
+OTHER_PR = Candidate(8, BASE, HEAD, C.merge)
 
 
 def log_of(head):
     return f"/commits/{head}/statuses?per_page=100"
 
 
-STATUSES = log_of(C.head)
+STATUSES = log_of(HEAD)
 PAGE_TWO = STATUSES + "&page=2"
 OPEN_ISSUES = "/issues?state=open&per_page=100"
 OWNER = dict(id=304774077, login="shiyi-log", type="User")
 WRITER = dict(id=41898282, login="github-actions[bot]", type="Bot")
-CLEAN = dict(commit_sha=C.head, status="completed", has_any_findings=False, has_unresolved_findings=False)
+CLEAN = dict(commit_sha=HEAD, status="completed", has_any_findings=False, has_unresolved_findings=False)
 DISABLED = dict(commit_sha=None, status=None, has_any_findings=None, has_unresolved_findings=None)
 NO_MERGE = dict(mergeable=None, merge_commit_sha=None)
 UNCONFIRMED = dict(mergeable=None, merge_commit_sha=ALT.merge)
@@ -40,7 +41,7 @@ PULLS = "/pulls?state=open&base=main&per_page=100"
 COMMENTS = "/issues/7/comments?per_page=100"
 BOOL = False, True
 OMITTED = object()
-PENDING = shared_pending(C.head)
+PENDING = shared_pending(HEAD)
 
 
 override = patch.dict
@@ -179,7 +180,7 @@ class VerifyCodexTests(unittest.TestCase):
         repo = dict(id=1503368162, full_name="shiyi-work/duankou", private=False,
                 fork=True, default_branch="main", parent=fork)
         self.pr = dict(number=7, state="open", draft=False, user=OWNER, mergeable=True, merge_commit_sha=C.merge,
-                head=dict(ref="codex/task", repo=fork, sha=C.head), base=dict(ref="main", repo=repo, sha=C.base))
+                head=dict(ref="codex/task", repo=fork, sha=HEAD), base=dict(ref="main", repo=repo, sha=BASE))
         self.alternate = dict(self.pr, merge_commit_sha=ALT.merge)
         self.other = dict(self.pr, number=8)
         self.report = dict(id=5, node_id="summary", updated_at=at("14:38:05"), body=summary(),
@@ -187,23 +188,24 @@ class VerifyCodexTests(unittest.TestCase):
                 performed_via_github_app=dict(id=1144995, slug="chatgpt-codex-connector"))
         self.node = dict(body=self.report["body"], isMinimized=False, lastEditedAt=self.report["updated_at"],
                 author=dict(databaseId=199175422), editor=dict(databaseId=199175422))
-        self.timeline = dict(headRefOid=C.head, baseRefOid=C.base, isDraft=False, state="OPEN",
+        self.timeline = dict(headRefOid=HEAD, baseRefOid=BASE, isDraft=False, state="OPEN",
                 timelineItems=dict(nodes=[]), lastForce=dict(nodes=[]))
         self.sent, self.rows = [], []
         empty = page_of([])
-        self.past = dict(baseRefOid=C.base, headRefOid=C.head, commits=empty, pushes=empty)
-        self.delta = dict(status="ahead", merge_base_commit=dict(sha=C.base))
-        self.merge = dict(sha=C.merge, parents=[dict(sha=C.base), dict(sha=C.head)], tree=dict(sha="d" * 40))
+        self.past = dict(baseRefOid=BASE, headRefOid=HEAD, commits=empty, pushes=empty)
+        self.delta = dict(status="ahead", merge_base_commit=dict(sha=BASE))
+        self.merge = dict(sha=C.merge, parents=[dict(sha=BASE), dict(sha=HEAD)], tree=dict(sha="d" * 40))
         self.data = {
             "": repo, PULLS: [self.pr], DETAIL: self.pr,
-            MAIN: dict(object=dict(sha=C.base)),
-            f"/compare/{C.base}...{C.head}?per_page=1": self.delta,
-            f"/git/commits/{C.merge}": self.merge, f"/git/commits/{C.head}": dict(sha=C.head, tree=dict(sha="d" * 40)),
+            MAIN: dict(object=dict(sha=BASE)),
+            f"/compare/{BASE}...{HEAD}?per_page=1": self.delta,
+            f"/git/commits/{C.merge}": self.merge, f"/git/commits/{HEAD}": dict(sha=HEAD, tree=dict(sha="d" * 40)),
             COMMENTS: [self.report], STATUSES: self.rows,
         }
-        for fixture in (stub("call", self.github), patch("builtins.print"),
+        for fixture in (mocked("remaining", gate.REQUESTS), mocked("deadline", float("inf")),
+                stub("call", self.github), patch("builtins.print"),
                 environment(GITHUB_REPOSITORY=gate.ORG, GITHUB_REF="refs/heads/main",
-                GITHUB_REPOSITORY_ID="1503368162", GITHUB_SHA=C.base,
+                GITHUB_REPOSITORY_ID="1503368162", GITHUB_SHA=BASE,
                 GITHUB_EVENT_NAME="issue_comment", GITHUB_RUN_NUMBER="1", GH_TOKEN="offline")):
             fixture.start()
             self.addCleanup(fixture.stop)
@@ -212,7 +214,7 @@ class VerifyCodexTests(unittest.TestCase):
         return override(self.data, fixtures)
 
     def moved(self, **fields):
-        return self.pr_at(MOVED.head, **fields)
+        return self.pr_at(NEW_HEAD, **fields)
 
     def pr_at(self, head, **fields):
         return dict(self.pr, head=dict(self.pr["head"], sha=head), **fields)
@@ -254,7 +256,7 @@ class VerifyCodexTests(unittest.TestCase):
         path = route.removeprefix("repos/shiyi-work/duankou")
         if req is None:
             return copy.deepcopy(self.data[path])
-        self.eq(route, f"repos/shiyi-work/duankou/statuses/{C.head}")
+        self.eq(route, f"repos/shiyi-work/duankou/statuses/{HEAD}")
         self.sent.append(req)
         self.rows.insert(0, dict(req, id=len(self.sent), creator=WRITER))
         if len(self.rows) > 100:
@@ -284,7 +286,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.eq(self.sent, [PENDING] if expected else [])
 
     def suspended(self, number):
-        self.eq(self.sent, [gate.suspended(number, C.head, C.base, {})])
+        self.eq(self.sent, [gate.suspended(number, HEAD, BASE, {})])
 
     def idle(self):
         self.false(self.sent)
@@ -296,10 +298,10 @@ class VerifyCodexTests(unittest.TestCase):
         self.rows[:] = [saved(state, **fields)] if state else []
 
     def expect(self, expected=OK):
-        self.eq(gate.reconcile(7, C.head), expected)
+        self.eq(gate.reconcile(7, HEAD), expected)
 
     def one_of(self, *states):
-        self.assertIn(gate.reconcile(C.number, C.head), states)
+        self.assertIn(gate.reconcile(C.number, HEAD), states)
 
     def rescan(self, *fixtures, code=1, times=1):
         self.seed()
@@ -399,10 +401,10 @@ class VerifyCodexTests(unittest.TestCase):
     def test_verdict_schema(self):
         for body in ("👍", summary() * 2, summary().replace("v1 ", "v2 "), summary({}),
                 summary().replace('"status":', '"status":"failed","status":'),
-                summary(dict(CLEAN, commit_sha=C.base)), summary(dict(CLEAN, status="failed")),
+                summary(dict(CLEAN, commit_sha=BASE)), summary(dict(CLEAN, status="failed")),
                 summary(dict(CLEAN, status="in_progress")), summary(dict(CLEAN, has_any_findings=0))):
-            self.eq(gate.verdict(body, C.head), WAIT)
-        self.eq(gate.verdict(summary(dict(CLEAN, has_any_findings=True)), C.head), FAIL)
+            self.eq(gate.verdict(body, HEAD), WAIT)
+        self.eq(gate.verdict(summary(dict(CLEAN, has_any_findings=True)), HEAD), FAIL)
         self.bad_security(dict(CLEAN, has_unresolved_findings=True))
 
     @cases(prior=(None, OK), lost=(False, True, "partial", "empty"))
@@ -417,17 +419,17 @@ class VerifyCodexTests(unittest.TestCase):
 
     def test_incomplete_candidate(self):
         for obj, change in [(self.delta, dict(status="diverged")), (self.merge, dict(parents=[])),
-                (self.merge, dict(tree=dict(sha=C.base))), (self.pr, dict(mergeable=None)),
-                (os.environ, dict(GITHUB_SHA=C.head)),
+                (self.merge, dict(tree=dict(sha=BASE))), (self.pr, dict(mergeable=None)),
+                (os.environ, dict(GITHUB_SHA=HEAD)),
                 (self.data, {COMMENTS: None})]:
             with override(obj, change), self.raises(ValueError):
-                gate.reconcile(7, C.head)
+                gate.reconcile(7, HEAD)
         self.idle()
 
     def test_success_scope(self):
         self.data[COMMENTS] = []
-        for base, merge in (("d" * 40, C.merge), (C.base, "e" * 40)):
-            old = Candidate(C.number, base, C.head, merge)
+        for base, merge in (("d" * 40, C.merge), (BASE, "e" * 40)):
+            old = Candidate(C.number, base, HEAD, merge)
             self.seed(key=old)
             self.renew()
         legacy = saved(FAIL, OWNER,
@@ -459,7 +461,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.seed(FAIL, writer=OWNER)
         self.expect("local")
         self.idle()
-        other = Candidate(8, C.base, C.head, "a" * 40)
+        other = Candidate(8, BASE, HEAD, "a" * 40)
         for writer, candidate in ((WRITER, C), (WRITER, ALT), (OWNER, C), (OWNER, other)):
             self.seed(FAIL, writer=writer, key=candidate)
             for count in (0, 1):
@@ -473,7 +475,7 @@ class VerifyCodexTests(unittest.TestCase):
     def done(self, *, findings=False, when=at("15:11:04.122000"), reason="PR opened"):
         code = dict(CLEAN, has_any_findings=findings)
         row = (f'\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime="{when}">{when}'
-               f'</relative-time> | `{C.head[:7]}` | {reason} |')
+               f'</relative-time> | `{HEAD[:7]}` | {reason} |')
         self.set_report(summary(code) + row)
 
     def early(self, findings=False):
@@ -631,7 +633,7 @@ class VerifyCodexTests(unittest.TestCase):
             self.sent.clear()
 
     def test_unknown_merge_rejects_old_base(self):
-        old = Candidate(C.number, "e" * 40, C.head, C.merge)
+        old = Candidate(C.number, "e" * 40, HEAD, C.merge)
         self.seed(WAIT, key=old)
         self.scan(1, self.unknown_merge())
         self.suspended(7)
@@ -739,7 +741,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.rebound()
 
     def test_history_move(self):
-        self.rescan(self.stale(failed_by=OWNER), override(self.past, headRefOid=C.head))
+        self.rescan(self.stale(failed_by=OWNER), override(self.past, headRefOid=HEAD))
         self.rebound()
 
     def test_summary_detects_transient_head(self):
@@ -749,7 +751,7 @@ class VerifyCodexTests(unittest.TestCase):
     def test_independent_timeouts(self):
         self.seed()
         with self.stale(failed_by=OWNER) as pr:
-            lost = Candidate(7, C.base, "9" * 40, C.merge)
+            lost = Candidate(7, BASE, "9" * 40, C.merge)
             with replies({log_of(lost.head): repeat(TimeoutError)}), self.raises(ValueError):
                 gate.withdraw(pr, lost, rechecked=C, shared=True)
         self.neutral()
@@ -843,10 +845,10 @@ class VerifyCodexTests(unittest.TestCase):
 
     def comparison(self, commits, total=None):
         count = len(commits) if total is None else total
-        return dict(base_commit=dict(sha=C.base), commits=commits, total_commits=count)
+        return dict(base_commit=dict(sha=BASE), commits=commits, total_commits=count)
 
     def compare_path(self, tip):
-        return f"/compare/{C.base}...{tip}?per_page=100&page=1"
+        return f"/compare/{BASE}...{tip}?per_page=100&page=1"
 
     def test_comment_budget(self):
         for page in range(1, 20):
@@ -856,7 +858,7 @@ class VerifyCodexTests(unittest.TestCase):
         requests = []
         with self.budgeted(calls=requests), mocked("remaining", 220):
             self.expect()
-            before_post = requests.index(f"repos/{gate.ORG}/statuses/{C.head}")
+            before_post = requests.index(f"repos/{gate.ORG}/statuses/{HEAD}")
             self.true(len(requests) - before_post > 25)
             self.reset()
             gate.remaining = before_post + 25
@@ -890,6 +892,19 @@ class VerifyCodexTests(unittest.TestCase):
 
     @cases(page=(1, 3, 5), length=(112, 150, 300))
     def test_long_tail(self, page, length):
+        self.tail(page, length)
+
+    def test_no_merge_tail(self):
+        self.pr.update(NO_MERGE)
+        self.tail(1, 300)
+
+    def test_ancestor_tail(self):
+        self.past["commits"] = page_of([dict(commit=dict(oid=NEW_HEAD, status=None))])
+        self.data[log_of(NEW_HEAD)] = []
+        self.data[STATUSES + "&page=201"] = []
+        self.tail(5, 200)
+
+    def tail(self, page, length):
         self.data[COMMENTS] = []
         for i in range(1, length + 1):
             rows = [dict(context=str(i))] * 100
@@ -906,7 +921,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.neutral()
 
     def test_prior_owner(self):
-        former = MOVED.head
+        former = NEW_HEAD
         old = dict(oid=former, status=None)
         tip = dict(oid="9" * 40, status=dict(contexts=[dict(context=gate.CONTEXT, state="PENDING")]))
         for field, node in (("commits", dict(commit=old)), ("pushes", dict(id="force", beforeCommit=old)),
@@ -935,10 +950,10 @@ class VerifyCodexTests(unittest.TestCase):
                     self.eq(posts[former], expected)
 
     def test_ancestor_timeout_allows_revocation(self):
-        self.past["pushes"] = page_of([dict(id="force", beforeCommit=dict(oid=MOVED.head))])
-        first = dict(base_commit=dict(sha=C.base), total_commits=3, commits=[dict(sha="1" * 40)])
-        records = {c: [saved()] for c in [MOVED.head, "1" * 40]}
-        with self.track(records) as posts, self.routes({self.compare_path(MOVED.head): first}):
+        self.past["pushes"] = page_of([dict(id="force", beforeCommit=dict(oid=NEW_HEAD))])
+        first = dict(base_commit=dict(sha=BASE), total_commits=3, commits=[dict(sha="1" * 40)])
+        records = {c: [saved()] for c in [NEW_HEAD, "1" * 40]}
+        with self.track(records) as posts, self.routes({self.compare_path(NEW_HEAD): first}):
             self.scan(1)
         self.revoked(posts, *records)
 
@@ -953,12 +968,12 @@ class VerifyCodexTests(unittest.TestCase):
         tips = [f"{i:040x}" for i in range(count)]
         calls = []
         for tip in tips:
-            heads = [MOVED.head, tip] if tip == tips[-1] else [tip]
+            heads = [NEW_HEAD, tip] if tip == tips[-1] else [tip]
             self.data[self.compare_path(tip)] = self.comparison([dict(sha=h) for h in heads])
             self.data[log_of(tip)] = []
 
         nodes = [dict(id=h, beforeCommit=dict(oid=h)) for h in tips]
-        tracking = self.track({MOVED.head: [saved()]})
+        tracking = self.track({NEW_HEAD: [saved()]})
         with tracking as posts, self.budgeted(gate.call, pushes=nodes, calls=calls, noise=noise):
             for run in range(1, rounds + 1):
                 with environment(GITHUB_RUN_NUMBER=str(run)):
@@ -967,11 +982,11 @@ class VerifyCodexTests(unittest.TestCase):
                 self.pending()
             covered = {r.split("...")[1][:40] for r in calls if "/compare/" in r and "per_page=100" in r}
             self.eq(covered, set(tips))
-            self.revoked(posts, MOVED.head)
+            self.revoked(posts, NEW_HEAD)
             self.last(OK)
 
     def test_draft_refresh(self):
-        head = MOVED.head
+        head = NEW_HEAD
         rows = [saved(id=70)] + [dict(context="CI", id=i) for i in range(500)]
         clue = dict(context=gate.CONTEXT, state="SUCCESS", targetUrl=rows[0]["target_url"])
         old = dict(oid=head, status=dict(contexts=[clue]))
@@ -1054,13 +1069,13 @@ class VerifyCodexTests(unittest.TestCase):
 
     @cases(draft=BOOL, count=(1, 9))
     def test_queue_revocation(self, draft, count):
-        self.past["headRefOid"] = C.head
+        self.past["headRefOid"] = HEAD
         self.seed()
         peers = {}
         self.data[PULLS] = [self.pr]
         for n in range(8, 8 + count):
-            head = MOVED.head if n == 8 else f"{n:040x}"
-            peer = Candidate(n, C.base, head, MOVED.merge)
+            head = NEW_HEAD if n == 8 else f"{n:040x}"
+            peer = Candidate(n, BASE, head, MOVED.merge)
             peers[head] = [saved(key=peer)]
             pr = self.pr_at(head, number=n, draft=draft, merge_commit_sha=peer.merge)
             self.add_peer(pr, peers[head])
@@ -1081,13 +1096,13 @@ class VerifyCodexTests(unittest.TestCase):
             self.scan(1, self.budgeted(crowded, calls=calls))
         self.true(len(calls) <= gate.REQUESTS)
         for n, head in enumerate(peers, 8):
-            peer = Candidate(n, C.base, head, MOVED.merge)
+            peer = Candidate(n, BASE, head, MOVED.merge)
             self.eq(posts[head], [shared_pending(head) if draft else peer.status(WAIT)])
         self.eq(self.sent[-1]["state"], WAIT)
 
     def test_missing_counts_keep_revocations(self):
         self.seed(FAIL)
-        tip = MOVED.head
+        tip = NEW_HEAD
         self.past["pushes"] = page_of([dict(id="f", beforeCommit=dict(oid=tip))])
         for page in ({}, dict(total_commits=None)):
             self.data[self.compare_path(tip)] = page
@@ -1168,7 +1183,7 @@ class VerifyCodexTests(unittest.TestCase):
     def test_history_moves(self):
         first, other = "9" * 40, "8" * 40
         self.seed()
-        self.past["commits"] = page_of([dict(commit=dict(oid=h)) for h in (first, MOVED.head)])
+        self.past["commits"] = page_of([dict(commit=dict(oid=h)) for h in (first, NEW_HEAD)])
         views = iter([self.pr_at(other), self.moved()])
         self.data[DETAIL] = self.moved(merge_commit_sha=MOVED.merge)
 
@@ -1177,7 +1192,7 @@ class VerifyCodexTests(unittest.TestCase):
                 return next(views, self.data[DETAIL])
             return self.github(route, req)
 
-        records = {first: [saved()], MOVED.head: [saved(key=MOVED)], other: [saved()]}
+        records = {first: [saved()], NEW_HEAD: [saved(key=MOVED)], other: [saved()]}
         with stub("call", moving), self.track(records) as posts:
             self.scan(1)
         self.neutral()
@@ -1193,15 +1208,15 @@ class VerifyCodexTests(unittest.TestCase):
             if is_past(route, req):
                 self.past["commits"] = page
                 if req["variables"]["commits"]:
-                    self.past["headRefOid"] = MOVED.head
+                    self.past["headRefOid"] = NEW_HEAD
             return self.github(route, req)
 
-        records = {old: [saved()], MOVED.head: [saved(key=MOVED)]}
+        records = {old: [saved()], NEW_HEAD: [saved(key=MOVED)]}
         with stub("call", moving), self.track(records) as posts:
             self.scan(1)
         self.revoked(posts, old)
         self.neutral()
-        self.eq(posts[MOVED.head][-1]["state"], WAIT)
+        self.eq(posts[NEW_HEAD][-1]["state"], WAIT)
 
     def test_renewal_error(self):
         for lost in BOOL:
@@ -1222,7 +1237,7 @@ class VerifyCodexTests(unittest.TestCase):
     def test_retirement_snapshot(self):
         commits = []
         for k, writer in (("e", WRITER), ("9", OWNER)):
-            former = Candidate(7, C.base, k * 40, "d" * 40)
+            former = Candidate(7, BASE, k * 40, "d" * 40)
             commit = dict(oid=former.head, status=dict(contexts=[dict(context=gate.CONTEXT, state="SUCCESS")]))
             commits.append(dict(commit=commit))
             self.data[log_of(former.head)] = [saved(writer=writer, key=former)]
@@ -1266,7 +1281,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.idle()
 
     def test_obsolete_failure_allows_new_review(self):
-        other_base = Candidate(7, "9" * 40, C.head, "a" * 40)
+        other_base = Candidate(7, "9" * 40, HEAD, "a" * 40)
         for old, dirty in product((OTHER_PR, other_base), BOOL):
             self.reset(FAIL, key=old)
             self.done(findings=dirty)
@@ -1293,15 +1308,15 @@ class VerifyCodexTests(unittest.TestCase):
             self.last(WAIT, prior)
             self.expect(OK if prior == C else WAIT)
         bad = saved(writer=dict(WRITER, id=5))
-        self.assertNotEqual(gate.suspended(7, C.head, C.base, bad), C.status(WAIT))
+        self.assertNotEqual(gate.suspended(7, HEAD, BASE, bad), C.status(WAIT))
 
     def bad_security(self, security):
-        self.eq(gate.verdict(summary(CLEAN, security), C.head), WAIT)
+        self.eq(gate.verdict(summary(CLEAN, security), HEAD), WAIT)
 
     def security_case(self, security, expected):
         body = summary(security=security)
         self.set_report(body)
-        self.eq(gate.verdict(body, C.head), expected)
+        self.eq(gate.verdict(body, HEAD), expected)
         self.expect(expected)
         self.single(expected)
 
@@ -1336,7 +1351,7 @@ class VerifyCodexTests(unittest.TestCase):
     def test_invalid_security_retries(self):
         dirty = dict(CLEAN, has_any_findings=True)
         for security in (OMITTED, None, {}, dict(status=None), dict(CLEAN, status=None),
-                dict(CLEAN, has_any_findings=0), dict(CLEAN, commit_sha=C.base)):
+                dict(CLEAN, has_any_findings=0), dict(CLEAN, commit_sha=BASE)):
             with self.scenario(security=security):
                 self.set_report(summary(dirty, security))
                 self.expect(WAIT)
@@ -1344,7 +1359,7 @@ class VerifyCodexTests(unittest.TestCase):
                 self.expect()
                 self.eq(self.sent, [C.status(WAIT), C.status(OK)])
         for security in (DISABLED, CLEAN):
-            self.eq(gate.verdict(summary(dirty, security), C.head), FAIL)
+            self.eq(gate.verdict(summary(dirty, security), HEAD), FAIL)
 
     @cases(key=("has_any_findings", "has_unresolved_findings"),
            value=(0, 1, "false", "true", None, OMITTED, False, True))
@@ -1465,11 +1480,11 @@ class VerifyCodexTests(unittest.TestCase):
         self.seed()
 
         def move():
-            self.pr["head"]["sha"] = MOVED.head
+            self.pr["head"]["sha"] = NEW_HEAD
             return DEFAULT
 
         self.scan_revoke(1, read_once(DETAIL, 2, move))
-        self.pr["head"]["sha"] = C.head
+        self.pr["head"]["sha"] = HEAD
         self.renew()
 
     def test_owner_change(self):
@@ -1488,7 +1503,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.seed()
         first, other = (dict(self.pr, draft=True, number=n) for n in (8, 9))
         data = {"/pulls/8": self.moved(draft=True, number=8), "/pulls/9": other,
-                log_of(MOVED.head): [], PULLS: [first, other]}
+                log_of(NEW_HEAD): [], PULLS: [first, other]}
         self.scan_revoke(0, self.routes(data))
 
     def test_retire_after_return(self):
@@ -1521,7 +1536,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.replays()
 
     def reset_base(self):
-        self.data[MAIN]["object"]["sha"] = self.pr["base"]["sha"] = C.base
+        self.data[MAIN]["object"]["sha"] = self.pr["base"]["sha"] = BASE
 
     @cases(advance=("post", "graphql"), lost=(False, True, "partial", "empty"),
            turn=(4, 5, 6, 99), bad=(TimeoutError, [], None, [{}], [dict(context=gate.CONTEXT, id=7)], "old", "partial"))
@@ -1576,10 +1591,10 @@ class VerifyCodexTests(unittest.TestCase):
 
     def test_error_then_move_needs_review(self):
         def move():
-            self.pr["head"]["sha"] = MOVED.head
+            self.pr["head"]["sha"] = NEW_HEAD
 
         self.scan_revoke(1, fault_at("receipt", move))
-        self.pr["head"]["sha"] = C.head
+        self.pr["head"]["sha"] = HEAD
         new = self.switch()
         self.early()
         self.renew(new)
@@ -1597,7 +1612,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.expect(WAIT)
         self.stale_failure()
 
-    @cases(target=(None, dict(oid=MOVED.head)), prior=(OK, WAIT, None), finding=BOOL)
+    @cases(target=(None, dict(oid=NEW_HEAD)), prior=(OK, WAIT, None), finding=BOOL)
     def test_force_then_advance(self, target, prior, finding):
         self.seed(prior, renew=prior == WAIT, created_at=EARLY)
         self.force_push(target)
@@ -1609,7 +1624,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.unchanged()
 
     def test_return_marker_precedes_first_available_summary(self):
-        self.force_push(dict(oid=C.base))
+        self.force_push(dict(oid=BASE))
         self.timeline_event()
         for reports, change in (([], {}), ([self.report] * 2, {}), ([], dict(potentialMergeCommit=None)),
                 ([dict(self.report, performed_via_github_app=None)], {})):
@@ -1697,7 +1712,7 @@ class VerifyCodexTests(unittest.TestCase):
 
     @cases(batch=BOOL)
     def test_force_then_interrupted_first_scan(self, batch):
-        self.force_push(dict(oid=MOVED.head))
+        self.force_push(dict(oid=NEW_HEAD))
         if batch:
             self.long_history()
             self.scan(1)
@@ -1718,7 +1733,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.states(OK, WAIT)
 
     def test_force_to_head(self):
-        self.force_push(dict(oid=C.head))
+        self.force_push(dict(oid=HEAD))
         self.done(when=at("13:59:59"))
         self.pending_result()
         self.fresh()
@@ -1842,17 +1857,17 @@ class VerifyCodexTests(unittest.TestCase):
         data = {PULLS: [other, listed] if path == "shared" else [listed],
                 "/pulls/9": other, DETAIL: moved,
                 OPEN_ISSUES: [dict(number=7, pull_request=dict(url="unused"))]}
-        tracking = self.track({MOVED.head: latest}, post_id=55)
+        tracking = self.track({NEW_HEAD: latest}, post_id=55)
         with self.routes(data), replies(routes), tracking as posts:
             result = gate.main()
         self.neutral(expected=prior == OK)
-        self.eq(posts[MOVED.head], expected)
+        self.eq(posts[NEW_HEAD], expected)
         self.eq(result, int(path in ("ready", "issues", "withdraw") or timeout))
 
     @cases(path=("ready", "draft", "shared", "issues", "withdraw"),
            state=(OK, FAIL), binding=(PEER_MOVED, MOVED))
     def test_move_retires_both_sources(self, path, state, binding):
-        pending = shared_pending(MOVED.head) if binding == PEER_MOVED else MOVED.status(WAIT)
+        pending = shared_pending(NEW_HEAD) if binding == PEER_MOVED else MOVED.status(WAIT)
         self.move_case(path, [pending] if state == OK else [], binding=binding, state=state)
 
     def test_listing_cannot_confirm_new_head(self):
@@ -1860,7 +1875,7 @@ class VerifyCodexTests(unittest.TestCase):
 
     @cases(path=("draft", "shared", "issues"), prior=(None, FAIL, "timeout"))
     def test_moved_draft_no_success(self, path, prior):
-        self.move_case(path, [shared_pending(MOVED.head)], prior=prior)
+        self.move_case(path, [shared_pending(NEW_HEAD)], prior=prior)
 
     @cases(path=("ready", "draft", "issues", "withdraw"))
     def test_moved_head_renewal(self, path):
@@ -1869,8 +1884,8 @@ class VerifyCodexTests(unittest.TestCase):
 
     @cases(prior=(None, FAIL, "timeout"), state=(OK, FAIL), draft=BOOL)
     def test_move_after_error(self, prior, state, draft):
-        middle, final = MOVED.head, "f" * 40
-        other = Candidate(8, C.base, final, C.merge)
+        middle, final = NEW_HEAD, "f" * 40
+        other = Candidate(8, BASE, final, C.merge)
         records = {middle: [saved(FAIL, OWNER)] if prior == FAIL else [],
                 final: [saved(state, key=other)]}
         change = NO_MERGE if draft else {}
@@ -1904,7 +1919,7 @@ class VerifyCodexTests(unittest.TestCase):
 
     @cases(turn=(2, 3), state=(OK, WAIT, FAIL))
     def test_confirmation_tracks_replacement(self, turn, state):
-        head = MOVED.head
+        head = NEW_HEAD
         moved = self.pr_at(head, merge_commit_sha=MOVED.merge)
         changed = dict(moved, merge_commit_sha="1" * 40)
         latest = [saved(state, renew=state == WAIT, key=MOVED, created_at=NOON)]
@@ -1917,20 +1932,20 @@ class VerifyCodexTests(unittest.TestCase):
     @contextmanager
     def stale(self, draft=False, *, missing=False, failed_by=None):
         pr = self.moved(draft=draft)
-        status = log_of(MOVED.head)
+        status = log_of(NEW_HEAD)
         data = {PULLS: [pr]}
         if failed_by:
             data[DETAIL] = pr
             data[status] = [saved(FAIL, failed_by)]
         elif not missing:
             data[status] = []
-        with self.routes(data), override(self.past, headRefOid=MOVED.head):
+        with self.routes(data), override(self.past, headRefOid=NEW_HEAD):
             yield pr
 
     def transient_head(self, path, original):
         records = {}
         if path in ("history", "roundtrip"):
-            old = Candidate(7, C.base, "9" * 40, C.merge)
+            old = Candidate(7, BASE, "9" * 40, C.merge)
             self.past["commits"] = page_of([dict(commit=dict(oid=old.head))])
             records[old.head] = [saved(key=old)]
         details = {"roundtrip": [self.alternate] + [self.pr] * 4,
@@ -1997,7 +2012,7 @@ class VerifyCodexTests(unittest.TestCase):
         self.idle()
 
     def test_security_sha(self):
-        for sha in ("", C.head[:7], None, "z" * 40, OMITTED, C.base):
+        for sha in ("", HEAD[:7], None, "z" * 40, OMITTED, BASE):
             self.bad_security(with_field(CLEAN, "commit_sha", sha))
 
     def test_restore_withdrawn(self):
@@ -2008,9 +2023,9 @@ class VerifyCodexTests(unittest.TestCase):
         self.fresh()
 
     def test_no_write_when_inputs_change(self):
-        other = Candidate(7, C.base, C.head, "e" * 40)
+        other = Candidate(7, BASE, HEAD, "e" * 40)
         for name, responses in [("candidate", [C, other]), ("receipt", [gate.receipt(C), (WAIT, None)]),
                 ("history", [[], [saved(FAIL, OWNER)]])]:
             with stub(name, responses), self.raises(ValueError):
-                gate.reconcile(7, C.head)
+                gate.reconcile(7, HEAD)
         self.idle()
