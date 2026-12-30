@@ -474,11 +474,12 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0), guard=
                 rows = history(c)
                 top = next(rows, None)
                 if retry:
-                    if undo == "lost" and top and top["state"] == OK and matches(c, top) and not written(top, c.status(OK)):
+                    require(top and top not in expected, "等待回写")
+                    if undo == "lost" and top["state"] == OK and matches(c, top) and not written(top, c.status(OK)):
                         chain = list(rows)
                         if chain and written(chain[0], c.status(OK)) and chain[1:] == expected:
                             raise Superseded([top, *chain])
-                    require(top and top not in expected and written(top, c.status(OK)) and top["id"]
+                    require(written(top, c.status(OK)) and top["id"]
                             and (last is None or top["id"] == last["id"]), "撤销前状态已变")
                 require(top or pre and last is None, "状态历史暂缺")
                 return top if first else [top, *rows] if top else []
