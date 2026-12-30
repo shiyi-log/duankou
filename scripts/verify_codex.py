@@ -83,14 +83,15 @@ remaining, deadline = REQUESTS, float("inf")
 
 def call(route, payload=None):
     global remaining
-    require(remaining > 0 and monotonic() < deadline, "本轮请求已达上限")
+    seconds = deadline - monotonic()
+    require(remaining > 0 and seconds > 0, "本轮请求已达上限")
     remaining -= 1
     args = ["gh", "api", "--hostname", "github.com", route]
     if payload is not None:
         args.extend(["--method", "POST", "--input", "-"])
     env = {key: os.environ[key] for key in ("PATH", "HOME", "GH_TOKEN")}
     output = subprocess.run(args, env=env, input=json.dumps(payload) if payload is not None else None,
-                            text=True, capture_output=True, timeout=30, check=True)
+                            text=True, capture_output=True, timeout=min(seconds, 30), check=True)
     return json.loads(output.stdout)
 
 
@@ -607,7 +608,7 @@ def withdraw(pr, observed=None, *, rechecked=None, transient=None, intermediate=
     # 先处理首尾源，再逐 PR 撤销中间源。
     views = []
     try:
-        withdraw_current(views, pr, observed, rechecked=rechecked, **options)
+        withdraw_current(views, pr, observed, rechecked=rechecked, intermediate=intermediate, **options)
     finally:
         if views:
             current = views[-1]
@@ -629,7 +630,8 @@ def withdraw(pr, observed=None, *, rechecked=None, transient=None, intermediate=
             require(not failed, "部分中间提交未能撤销")
 
 
-def withdraw_current(views, pr, observed, *, hint=None, switched=False, shared=False, unconfirmed=False, rechecked=None):
+def withdraw_current(views, pr, observed, *, hint=None, switched=False, shared=False, unconfirmed=False, rechecked=None,
+                     intermediate=()):
     # 异常也记录首次候选，网络故障不算代码缺陷。
     n, head = pr["number"], pr["head"]["sha"]
     require(type(n) is int and n > 0 and re.fullmatch("[0-9a-f]{40}", head), "无效提交")
@@ -640,10 +642,10 @@ def withdraw_current(views, pr, observed, *, hint=None, switched=False, shared=F
     # 列表和未就绪详情不能证明候选。
     seen = observed or hint
     if current["head"]["sha"] != head:
-        retire(pr, seen, replacement=current, confirmed=(observed, rechecked), views=views)
+        retire(pr, seen, replacement=current, confirmed=(observed, rechecked, *intermediate), views=views)
         return
     if not eligible(current):
-        retire(pr, seen, confirmed=(observed, rechecked), views=views)
+        retire(pr, seen, confirmed=(observed, rechecked, *intermediate), views=views)
         return
     base = current["base"]["sha"]
     key = listed_candidate(current) or Candidate(n, base, head, "")
@@ -669,7 +671,7 @@ def withdraw_current(views, pr, observed, *, hint=None, switched=False, shared=F
                 moved = False
             if moved:
                 views.append(fresh)
-                retire(pr, seen, replacement=fresh, confirmed=(observed, rechecked), views=views)
+                retire(pr, seen, replacement=fresh, confirmed=(observed, rechecked, *intermediate), views=views)
                 return
             shared = True
         except Exception:
@@ -721,12 +723,12 @@ def reserve():
     require(remaining > 110 and monotonic() + 100 < deadline, "预留撤销额度")
 
 
-def offset(count):
-    return (int(os.environ.get("GITHUB_RUN_NUMBER", "1")) - 1) % (count or 1)
+def offset(count, span=1):
+    return (int(os.environ.get("GITHUB_RUN_NUMBER", "1")) - 1) // span % (count or 1)
 
 
-def rotate(items, size=32):
-    start = offset((len(items) + size - 1) // size) * size
+def rotate(items, size=32, span=1):
+    start = offset((len(items) + size - 1) // size, span) * size
     return items[start:start + size]
 
 
@@ -833,19 +835,36 @@ def retire_previous(pr):
         incomplete, markers = True, []
     blocked = markers and markers[0]["state"] == "failure"
     # 完成所有强推批次前只能写待定。完成后轮查历史，处理延迟回写。
-    if len(tips) > 32:
-        groups = [tips[i:i+32] for i in range(0, len(tips), 32)]
-        pending = [g for g in groups if stamp("tips", g) not in verified]
-        if pending:
-            tips = pending[offset(len(pending)) if blocked else 0]
-            checkpoint = stamp("tips", tips)
-        else:
-            tips = rotate(tips)
-    for tip in tips:
+    completed, span = [], 1
+    # 按实际比较量截断，已核验前缀通过事件序列和有序目标摘要恢复。
+    while tips and not blocked:
+        part = tips[:32]
+        length = next((i for i in range(1, len(part)+1) if stamp("tips", part[:i]) in verified), 0)
+        if not length:
+            break
+        completed.append(part[:length])
+        tips = tips[length:]
+    final_batch = bool(tips and completed)
+    if blocked:
+        span = max(1, (len(tips)+31)//32)
+        tips = rotate(tips)
+    elif not tips and completed:
+        span = len(completed)
+        tips = completed[offset(span)]
+    scanned = []
+    volume = 0
+    for tip in tips[:32]:
         try:
-            collect(ancestors(base, tip))
+            for row in ancestors(base, tip):
+                collect((row,))
+                volume += 1
+            scanned.append(tip)
         except Exception:
             incomplete = True
+        if volume >= 1000 and not blocked:
+            break
+    if final_batch or len(scanned) < len(tips):
+        checkpoint = stamp("tips", scanned)
     # 成功线索始终回查绑定。
     known, unknown, cached = [], [], []
     for head, item in heads.items():
@@ -862,7 +881,7 @@ def retire_previous(pr):
         if mark not in verified:
             # 已有失败时不能用进度覆盖它。按工作流序号轮查后批，仅做撤销。
             if blocked:
-                group.extend(rotate(unknown[width:], refresh))
+                group.extend(rotate(unknown[width:], refresh, span))
             checkpoint, unknown = mark, group
             break
         # compare 没有状态，复用旧进度前批量回查这些祖先。
@@ -887,8 +906,8 @@ def retire_previous(pr):
         cached.extend(group)
         unknown = unknown[width:]
     # 若成功线索过多，逐轮改变检查起点，仍须在全部验证后才能放行。
-    first = 32 * offset((len(known) + 31) // 32)
-    for head in dict.fromkeys(known[first:] + known[:first] + unknown + rotate(cached, refresh)):
+    first = 32 * offset((len(known) + 31) // 32, span)
+    for head in dict.fromkeys(known[first:] + known[:first] + unknown + rotate(cached, refresh, span)):
         if remaining < 20 or monotonic() + 45 >= deadline:
             incomplete = True
             break

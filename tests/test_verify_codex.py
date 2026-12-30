@@ -96,6 +96,11 @@ class GitHubTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 review.read(PULLS)
             run.assert_called_once()
+            with patch.object(review, "deadline", 26), patch.object(review, "monotonic", return_value=0), \
+                    patch.object(review, "remaining", 20):
+                with review.hold_back(14, 25):
+                    review.read(COMMENTS)
+                self.assertLessEqual(run.call_args.kwargs["timeout"], 1)
 
     def test_cli_receives_only_required_environment(self):
         with patch.dict(os.environ, GH_TOKEN="offline", OTHER="unrelated"), \
@@ -921,16 +926,65 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertEqual(posts[MOVED.head], [review.shared_pending(MOVED.head)])
         self.assertEqual(self.writes[-1]["state"], "pending")
 
+    def test_nested_rotation_and_costly_tips(self):
+        for total, count, rounds, blocked in ((64, 5, 4, True), (32, 500, 300, False)):
+            tips = [f"{i:040x}" for i in range(total)]
+            status = dict(contexts=[dict(context=review.CONTEXT, state="PENDING")])
+            nodes = [dict(id=h, beforeCommit=dict(oid=h, status=status)) for h in tips]
+            seen, ids = set(), {}
+            self.reset_history("failure" if blocked else None)
+
+            def api(route, payload=None):
+                review.remaining -= 1
+                if route == "graphql":
+                    v = payload["variables"]
+                    if "ids" in v:
+                        return dict(data=dict(nodes=[dict(oid=h, status=None) for h in v["ids"]]))
+                    if "beforeCommit" in payload["query"]:
+                        start = int(v.get("pushes") or 0)
+                        info = dict(hasNextPage=start+20 < total, endCursor=str(start+20))
+                        self.past["pushes"] = dict(nodes=nodes[start:start+20], pageInfo=info)
+                if "/compare/" in route and "per_page=100" in route:
+                    tip = route.split("...")[1][:40]
+                    start = 100 * (int(route.split("=")[-1])-1)
+                    page = [dict(sha=h, node_id=h) for h in ids[tip][start:start+100]]
+                    return dict(base_commit=dict(sha=C.base), commits=page, total_commits=count)
+                if not blocked and status_path(C.head) in route:
+                    start = (int(route.split("&page=")[1])-1)*100 if "&page=" in route else 0
+                    return [dict(r, id=len(self.writes)-i, creator=WRITER)
+                            for i, r in enumerate(reversed(self.writes)) if start <= i < start+100]
+                if "/statuses?" in route:
+                    seen.add(route.split("/")[-2])
+                return dispatch(route, payload)
+
+            for i, tip in enumerate(tips):
+                ids[tip] = [f"{1000+i*count+j:040x}" for j in range(count-1)] + [tip]
+                for head in ids[tip]:
+                    self.data[status_path(head)] = []
+            lost = ids[tips[-1]][-2]
+            with self.track_heads({lost: [saved()]}) as posts:
+                dispatch = review.call
+                with mock_calls(api):
+                    for run in range(1, rounds+1):
+                        with patch.dict(os.environ, GITHUB_RUN_NUMBER=str(run)):
+                            if not review.main() and not blocked:
+                                break
+                        self.assertGreaterEqual(review.remaining, 0)
+                self.assertEqual(posts[lost], [review.shared_pending(lost)])
+                self.assertTrue(all(set(group[:-1]) <= seen for group in ids.values()))
+                self.assertEqual(self.statuses[0]["state"], "failure" if blocked else "success")
+
     def test_repeated_history_moves_retire_every_transient_source(self):
         first, other = "9" * 40, "8" * 40
         self.seed()
         self.past["commits"] = dict(nodes=[dict(commit=dict(oid=h)) for h in (first, MOVED.head)],
                                     pageInfo=dict(hasNextPage=False))
-        views = iter([self.pr_at(other), self.pr_at(MOVED.head, merge_commit_sha=MOVED.merge)])
+        views = iter([self.pr_at(other), self.pr_at(MOVED.head)])
+        self.data[DETAIL] = self.pr_at(MOVED.head, merge_commit_sha=MOVED.merge)
 
         def moving(route, payload=None):
             if route == f"repos/{review.ORG}" + DETAIL:
-                return next(views, self.pr)
+                return next(views, self.data[DETAIL])
             return self.github(route, payload)
 
         records = {first: [saved()], MOVED.head: [saved(candidate=MOVED)], other: [saved()]}
@@ -1730,7 +1784,7 @@ class VerifyCodexTests(unittest.TestCase):
 
     def test_complete_security_review_requires_full_commit(self):
         for sha in ("", C.head[:7], None, "z" * 40):
-            bad = dict(CLEAN, commit_sha=sha, has_unresolved_findings=True)
+            bad = dict(CLEAN, commit_sha=sha)
             self.assertSecurityPending(bad)
         del bad["commit_sha"]
         self.assertSecurityPending(bad)
