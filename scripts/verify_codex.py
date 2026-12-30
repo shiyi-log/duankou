@@ -215,7 +215,7 @@ def verdict(body, head):
             if (item["commit_sha"] != head or item["status"] != "completed"
                     or any(type(item[key]) is not bool for key in flags)):
                 return "pending"
-        if data["security_review"]["has_unresolved_findings"] is True:
+        if any(data["security_review"][key] for key in flags):
             return "pending"
         return "failure" if any(data["code_review"][key] for key in flags) else "success"
     except (ValueError, KeyError, TypeError, AttributeError):
@@ -467,7 +467,14 @@ def reconcile(n, expected_head, *, observed=None):
     require(c.number == n and c.head == expected_head, "PR 列表与候选不一致")
     verify_base(c)
     # 同源可返回旧候选，须看完整阻断历史。
+    start = remaining
     records = list(history(c))
+    # 撤销最多重读五次状态页，首页已在外层预留。
+    with hold_back(5 * max(0, start - remaining - 1), 0):
+        return decide(c, records)
+
+
+def decide(c, records):
     prior = records[0] if records else None
     blocked = blocker(c, records)
     if blocked and prior["state"] == "failure":
@@ -894,7 +901,7 @@ def retire_previous(pr, outer):
             break
     if final_batch or len(scanned) < len(tips):
         checkpoint = stamp("tips", scanned)
-    # 成功线索始终回查绑定。
+    # 优先回查明确成功，超额线索按实际状态分批核验。
     known, unknown, cached = [], [], []
     for head, item in heads.items():
         urgent = priority(item, n)
@@ -902,12 +909,14 @@ def retire_previous(pr, outer):
             (known if urgent else unknown).append(head)
     # 优先保证已知成功及本轮核验有额度，缩小新批次与回查批次。
     cost = (sum("node" in heads[h] for h in unknown) + 99) // 100
+    if len(known) + cost > remaining - 80:
+        known, unknown = [], known + unknown
     available = remaining - len(known) - cost
     width = 64 if available >= 160 else 32 if available >= 128 else min(16, max(1, available - 54))
     refresh = min(width, 32, max(1, available - 80))
     while len(unknown) > width:
         group = unknown[:width]
-        mark = stamp("states", group)
+        mark = stamp("states", [heads[h] for h in group])
         if mark not in verified:
             # 已有失败时不能用进度覆盖它。按工作流序号轮查后批，仅做撤销。
             if blocked:
