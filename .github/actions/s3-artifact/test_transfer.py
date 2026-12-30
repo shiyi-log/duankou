@@ -97,6 +97,47 @@ class Transfer(Workflow):
         for name in names:
             self.assertEqual((self.dest / name).read_text(), name)
 
+    def assertReceipt(self, key):
+        digest = sha(self.objects[key][0])
+        self.assertEqual(self.outputs.read_text(), f"artifact-id={key}\nartifact-sha256={digest}\n")
+
+    def test_download_honors_supplied_digest(self):
+        self.source_file()
+        self.send()
+        self.assertNoDownload(ValueError, "checksum", ARTIFACT_ID=APP, EXPECTED_SHA256="0" * 64)
+        self.receive(EXPECTED_SHA256=sha(self.objects[APP][0]))
+        self.assertEqual((self.dest / "file").read_bytes(), b"original")
+
+    def test_unapproved_inputs_block_the_whole_upload(self):
+        self.source_file()
+        for name in ("id_ecdsa", "identity.PEM", "credentials", "build.log", "local.conf", "config.ini"):
+            with self.subTest(name=name):
+                path = self.source_file(b"fixture", name)
+                with self.assertRaises(ValueError):
+                    self.send()
+                path.unlink()
+        # Synthetic marker across a read boundary, no key data.
+        self.source_file(b"." * (1024 * 1024 - 5) + b"-----BEGIN " + b"TEST PRIVATE " + b"KEY-----")
+        with self.assertRaises(ValueError):
+            self.send()
+        self.assertFalse(self.objects or self.outputs.exists())
+
+    def test_input_changed_after_selection(self):
+        src = self.source_file()
+        other = self.folder / "other"
+        other.write_bytes(b"unselected")
+        files = transfer.files
+
+        def swapped(paths):
+            for item in files(paths):
+                src.unlink()
+                src.symlink_to(other)
+                yield item
+
+        with patch.object(transfer, "files", swapped), self.assertRaises((ValueError, OSError)):
+            self.send()
+        self.assertFalse(self.objects or self.outputs.exists())
+
     def test_temp_zip_inside_source_is_excluded(self):
         self.source_file(b"ok")
         for level in ("0", "6"):
@@ -199,7 +240,7 @@ class Transfer(Workflow):
         with patch.object(self.store, "upload_file", wraps=self.store.upload_file) as put:
             self.execute("upload")
             put.assert_called_once()
-        self.assertEqual(self.outputs.read_text(), f"artifact-id={APP}\n")
+        self.assertReceipt(APP)
         self.receive(ARTIFACT_ID=APP)
         self.assertEqual((self.dest / "file").read_bytes(), b"original")
         self.assertEqual(list(self.objects), [APP])
@@ -227,7 +268,7 @@ class Transfer(Workflow):
         version = (Path(__file__).resolve().parents[3] / "VERSION").read_text().strip()
         self.assertEqual(metadata, dict(repository="1503368162", run="123", attempt="2", version=version,
                                         revision=self.env["GITHUB_SHA"], sha256=sha(data)))
-        self.assertEqual(self.outputs.read_text(), f"artifact-id={RETRY_APP}\n")
+        self.assertReceipt(RETRY_APP)
         self.assertFalse(self.store.listed)
 
     def test_upload_requires_a_valid_checkout_version(self):
@@ -362,7 +403,7 @@ class Transfer(Workflow):
         self.assertEqual(requests, [dict(Bucket=BUCKET, Key=APP)] * 3)
         self.assertEqual([call.args[0] for call in self.sleep.call_args_list], [1, 2])
         self.assertTrue(all(body.closed for body in streams))
-        self.assertEqual(self.outputs.read_text(), f"artifact-id={APP}\n")
+        self.assertReceipt(APP)
 
     def partial_download(self, key, error=TimeoutError):
         return patch.multiple(self.store, partial_key=key, interrupt=error is TimeoutError)
@@ -396,7 +437,7 @@ class Transfer(Workflow):
         self.source_file(b"ok")
         self.source_file(b"ignore", ".hidden")
         self.execute("upload")
-        self.assertEqual(self.outputs.read_text(), f"artifact-id={APP}\n")
+        self.assertReceipt(APP)
         self.assertEqual(self.objects[APP][1]["Tagging"], "retention=7")
         self.execute("download", attempt="2", ARTIFACT_NAME="", ARTIFACT_ID=APP)
         self.assertEqual((self.dest / "file").read_bytes(), b"ok")

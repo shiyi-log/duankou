@@ -1,4 +1,8 @@
-"""One conditional write, then read-only verification of the exact release bundle."""
+"""One conditional write, then read-only verification of the exact release bundle.
+
+The caller must serialize releases and check build history before building.
+IfNoneMatch protects an individual key, not different runs of the same tag.
+"""
 
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -41,6 +45,7 @@ def identity(env):
             and env["ARTIFACT_NAME"] == f"duankou-{tag}-{revision}", "发行来源、版本或提交不符")
     if env["ARTIFACT_OP"] == "release-download":
         attempt = scope.original_attempt(env["ARTIFACT_ID"], prefix, attempt)
+    require(attempt == "1", "重试与单次构建要求冲突，仅可重试发布原制品")
     bundle = Bundle(repository, run, attempt, tag, revision)
     if env["ARTIFACT_OP"] == "release-download":
         require(env["ARTIFACT_ID"] == bundle.key and re.fullmatch("[0-9a-f]{64}", env["EXPECTED_SHA256"]),
@@ -58,13 +63,22 @@ def inventory(store, bucket, bundle, *, present):
     return found
 
 
-def check_inventory(store, bucket, bundle, *, present, settling=False):
-    # Wait only for a missing PUT.
-    for delay in ((0, 1, 2, 4) if settling else (0,)):
+def check_inventory(store, bucket, bundle, *, present, settling=False, interrupted=()):
+    # Restart an interrupted listing from page one. Only a lost PUT can settle.
+    delays = (0, 1, 2, 4) if settling else (0, 1, 2)
+    for delay in delays:
         if delay:
             sleep(delay)
-        if inventory(store, bucket, bundle, present=present) == present:
+        try:
+            found = inventory(store, bucket, bundle, present=present)
+        except interrupted:
+            if delay == delays[-1]:
+                raise
+            continue
+        if found == present:
             return
+        if not settling:
+            break
     raise RuntimeError("对象缺失")
 
 
@@ -76,17 +90,20 @@ def pack(directory, bundle):
     verify(files, bundle.tag, bundle.revision)
     result = BytesIO()
     with ZipFile(result, "w", compression=ZIP_DEFLATED) as archive:
+        # Bind the pinned digest to this PUT even for identical concurrent builds.
+        # The nonce belongs only to the transport ZIP, not the published assets.
+        archive.comment = secrets.token_hex(16).encode("ascii")
         for name in sorted(files):
             archive.writestr(name, files[name])
     return result.getvalue()
 
 
 def read_zip(store, bucket, bundle, expected, interrupted):
-    # SDK retries stop at headers.
     for attempt in range(3):
-        response = store.get_object(Bucket=bucket, Key=bundle.key)
-        body = response["Body"]
+        body = None
         try:
+            response = store.get_object(Bucket=bucket, Key=bundle.key)
+            body = response["Body"]
             require(response["Metadata"] == bundle.metadata(expected), "原对象来源或摘要元数据不符")
             data = body.read()
         except interrupted:
@@ -96,18 +113,19 @@ def read_zip(store, bucket, bundle, expected, interrupted):
             require(len(data) == response["ContentLength"] and digest(data) == expected, "原对象长度或摘要不符")
             return data
         finally:
-            body.close()
+            if body is not None:
+                body.close()
         sleep(2 ** attempt)
 
 
 def read_back(store, bucket, bundle, expected, interrupted, *, settling=False):
-    check_inventory(store, bucket, bundle, present=True, settling=settling)
+    check_inventory(store, bucket, bundle, present=True, settling=settling, interrupted=interrupted)
     data = read_zip(store, bucket, bundle, expected, interrupted)
     with ZipFile(BytesIO(data)) as archive:
         require(sorted(archive.namelist()) == sorted(filenames(bundle.tag)), "ZIP 附件缺失、重复或未知")
         files = {name: archive.read(name) for name in archive.namelist()}
     verify(files, bundle.tag, bundle.revision)
-    check_inventory(store, bucket, bundle, present=True)
+    check_inventory(store, bucket, bundle, present=True, interrupted=interrupted)
     return files
 
 
@@ -163,7 +181,7 @@ def run(store, env, uncertain, interrupted):
         store.put_object(Bucket=bucket, Key=bundle.key, Body=data, IfNoneMatch="*",
                          Metadata=bundle.metadata(expected), Tagging="retention=30",
                          ServerSideEncryption="AES256", ChecksumAlgorithm="SHA256")
-    except uncertain:
+    except uncertain + interrupted:
         settling = True
         print("未收到上传回执，只读核验本次构建的原对象")
     read_back(store, bucket, bundle, expected, interrupted, settling=settling)

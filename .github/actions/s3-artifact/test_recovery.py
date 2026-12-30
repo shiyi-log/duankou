@@ -146,6 +146,32 @@ class Recovery(Workflow):
             put.assert_called_once()
         self.assertFalse(self.outputs.exists())
 
+    def test_ambiguous_put_cannot_claim_an_identical_concurrent_write(self):
+        handoff = transfer.release_handoff
+
+        def competing(**request):
+            data = handoff.pack(self.source, handoff.identity(self.env))
+            for blob, mark in ((request["Body"], b"1"), (data, b"2")):
+                with ZipFile(io.BytesIO(blob)) as archive:
+                    self.assertEqual(archive.comment, mark * 32)
+                    self.assertEqual({k: archive.read(k) for k in archive.namelist()}, assets())
+            self.store.objects[KEY] = data, dict(request["Metadata"], sha256=sha(data))
+            raise TimeoutError
+
+        with patch.object(handoff.secrets, "token_hex", side_effect=("1" * 32, "2" * 32)), \
+                patch.object(self.store, "put_object", side_effect=competing) as put:
+            self.rejected("upload", "元数据")
+        put.assert_called_once()
+        self.assertEqual(self.store.reads, [KEY])
+        self.assertFalse(self.outputs.exists())
+
+    def test_retries_cannot_build_even_when_inventory_is_empty(self):
+        for op in ("check", "upload"):
+            with self.subTest(op=op):
+                self.rejected(op, GITHUB_RUN_ATTEMPT="2")
+        self.assertEqual(len(self.store.puts), 0)
+        self.assertFalse(self.store.listed or self.outputs.exists())
+
     def test_ambiguous_put_waits_for_empty_page(self):
         paginate = self.store.paginate
         self.store.put_error = ClientError(500, "InternalError")
@@ -283,11 +309,61 @@ class Recovery(Workflow):
 
     def test_failed_readback_never_rebuilds(self):
         self.store.put_error = TimeoutError()
-        with patch.object(self.store, "get_object", side_effect=TimeoutError), self.assertRaises(TimeoutError):
+        with patch.object(self.store, "get_object", side_effect=TimeoutError) as get, self.assertRaises(TimeoutError):
             self.execute("upload")
+        self.assertEqual(get.call_count, 3)
+        self.assertEqual(self.sleep.call_count, 2)
         self.assertFalse(self.outputs.exists())
         for op in ("check", "upload"):
             self.rejected(op, "冲突", GITHUB_RUN_ATTEMPT="2")
+        self.assertOnePut()
+
+    def test_readback_retries_do_not_repeat_write(self):
+        for method, fail_at in (("get_object", 1), ("paginate", 2), ("paginate", 3)):
+            self.store = Store()
+            self.store.put_error = TimeoutError()
+            original = getattr(self.store, method)
+
+            def transient(**request):
+                if calls.call_count == fail_at:
+                    raise ConnectionResetError
+                return original(**request)
+
+            fault = patch.object(self.store, method, side_effect=transient)
+            with self.subTest(method=method, fail_at=fail_at), patch.dict(self.env), fault as calls:
+                self.upload()
+                self.assertOnePut()
+                self.assertEqual(calls.call_count, 2 if method == "get_object" else 4)
+                self.assertEqual(self.store.reads, [KEY])
+                self.outputs.unlink()
+
+    def test_truncated_put_response_can_only_recover_the_original(self):
+        class Interrupted(Exception):
+            pass
+
+        self.store.put_error = Interrupted()
+        self.env["ARTIFACT_OP"] = "release-upload"
+        transfer.run(self.store, interrupted=(Interrupted,))
+        self.assertOnePut()
+        self.assertEqual(self.store.reads, [KEY])
+        self.assertIn(sha(self.store.objects[KEY][0]), self.outputs.read_text())
+
+    def test_repeated_partial_post_read_inventory_cannot_issue_receipt(self):
+        paginate = self.store.paginate
+
+        def interrupted(**request):
+            if not self.store.reads:
+                yield from paginate(**request)
+                return
+            yield listing(PREFIX, KEY, more="next")
+            raise ConnectionResetError
+
+        with patch.object(self.store, "paginate", side_effect=interrupted) as pages, self.assertRaises(ConnectionResetError):
+            self.execute("upload")
+        self.assertEqual(pages.call_count, 5)
+        self.assertEqual(self.sleep.call_count, 2)
+        self.assertFalse(self.outputs.exists())
+        self.assertEqual(self.store.reads, [KEY])
         self.assertOnePut()
 
     def test_check_scope_before_requests(self):

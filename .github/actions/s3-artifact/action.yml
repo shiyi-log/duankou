@@ -20,7 +20,7 @@ inputs:
     description: Exact object key returned by a producer in this run
     default: ''
   expected-sha256:
-    description: Full ZIP SHA256 from the original build job for release-download
+    description: Full ZIP SHA256 from the producer, required for release-download and optional for a single download
     default: ''
   merge-multiple:
     description: Extract into one directory

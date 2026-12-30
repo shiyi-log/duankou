@@ -76,11 +76,38 @@ def files(paths):
     if selected:
         root = Path(os.path.commonpath(roots))
         for f in sorted(selected):
-            if f.suffix.lower() in (".key", ".p12", ".pfx", ".jks", ".keystore") or f.name in ("id_rsa", "id_ed25519"):
-                raise ValueError("Unexpected key material")
+            if (f.suffix.lower() in (".key", ".pem", ".p12", ".pfx", ".jks", ".keystore", ".ppk",
+                                     ".log", ".ini", ".conf", ".cfg", ".env")
+                    or f.name.lower() in ("credentials", "config", "id_rsa", "id_ecdsa", "id_ed25519",
+                                          "id_ecdsa_sk", "id_ed25519_sk", "id_dsa")):
+                raise ValueError("Unexpected private artifact input")
             relative = f.relative_to(root).as_posix()
             member_parts(relative)
             yield f, relative
+
+
+def add_input(archive, path, relative):
+    # Re-open every component without following links. Inspect the bytes actually archived.
+    with ExitStack() as stack:
+        parent = scope.directory_fd(stack, path.parent)
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(path.name, flags, dir_fd=parent)
+        source = stack.enter_context(os.fdopen(fd, "rb"))
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise ValueError("Expected regular input with a single link")
+        tail = b""
+        with archive.open(relative, "w", force_zip64=before.st_size >= zipfile.ZIP64_LIMIT) as target:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                window = tail + chunk
+                if re.search(rb"-----BEGIN [A-Z0-9 -]{0,64}PRIVATE KEY-----", window):
+                    raise ValueError("Unexpected key material")
+                tail = window[-128:]
+                target.write(chunk)
+        after = os.fstat(fd)
+        if (not os.path.samestat(before, scope.local_path(path).lstat())
+                or before.st_ctime_ns != after.st_ctime_ns or before.st_size != source.tell()):
+            raise ValueError("Changed input during packaging")
 
 
 def require_new_object(params, **kwargs):
@@ -167,7 +194,7 @@ def upload(s3, bucket, prefix, tmp, uncertain=TRANSPORT_ERRORS, interrupted=TRAN
     with zipfile.ZipFile(archive, "w", method, compresslevel=level) as z:
         for f, relative in files(env["ARTIFACT_PATH"]):
             if not f.samefile(archive):
-                z.write(f, relative)
+                add_input(z, f, relative)
         if not z.namelist():
             policy = env["ARTIFACT_MISSING"]
             if policy == "error":
@@ -189,7 +216,7 @@ def upload(s3, bucket, prefix, tmp, uncertain=TRANSPORT_ERRORS, interrupted=TRAN
         lost = error
     confirm_upload(s3, bucket, key, metadata, size, lost, interrupted)
     with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-        print("artifact-id=" + key, file=out)
+        print(f"artifact-id={key}\nartifact-sha256={sha}", file=out)
     print(f"Uploaded {key} (sha256 {sha})")
 
 
@@ -295,6 +322,9 @@ def download(s3, bucket, prefix, tmp):
     if dest.exists() and not dest.is_dir():
         raise NotADirectoryError(dest)
     objects = select(scope.keys(s3, bucket, prefix), prefix, int(env["GITHUB_RUN_ATTEMPT"]), name, pattern, exact)
+    pinned = env.get("EXPECTED_SHA256", "")
+    if pinned and (len(objects) != 1 or not re.fullmatch(r"[0-9a-f]{64}", pinned)):
+        raise ValueError("Expected one artifact and a full checksum")
     flat = bool(name or exact or env["ARTIFACT_MERGE"].lower() == "true")
     staged = {}
     with ExitStack() as cleanup:
@@ -308,6 +338,8 @@ def download(s3, bucket, prefix, tmp):
             expected = dict(provenance(attempt), sha256=info["sha256"], upload=info.get("upload"))
             if info != expected or not re.fullmatch("[0-9a-f]{32}", info.get("upload") or ""):
                 raise ValueError("Artifact provenance mismatch")
+            if pinned and info["sha256"] != pinned:
+                raise ValueError("Unexpected artifact checksum")
             s3.download_file(bucket, key, str(archive))
             if digest(archive) != info.get("sha256"):
                 raise ValueError("Artifact checksum mismatch")
