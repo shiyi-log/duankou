@@ -20,12 +20,17 @@ PRIOR = """query($number:Int!, $commits:String, $pushes:String){
   pullRequest(number:$number){
    headRefOid baseRefOid
    commits(first:100,after:$commits){pageInfo{hasNextPage endCursor}
-    nodes{commit{oid}}}
+    nodes{commit{... previous}}}
    pushes:timelineItems(first:100,after:$pushes,itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]){
     pageInfo{hasNextPage endCursor}
-    nodes{... on HeadRefForcePushedEvent{beforeCommit{oid}}}}
+    nodes{... on HeadRefForcePushedEvent{beforeCommit{... previous}}}}
   }
  }
+}
+fragment previous on Commit {
+ oid statusCheckRollup {contexts(first:12) {
+  totalCount pageInfo{hasNextPage} nodes {__typename ... on StatusContext {context state}}
+ }}
 }"""
 PR_FIELDS = """
   repository(owner:"shiyi-work", name:"duankou") {
@@ -425,8 +430,15 @@ def reconcile(n, expected_head, *, observed=None):
         return blocked
     verify_tree(c)
     # 状态按新到旧排列。成功或普通待定不能抹去上次切换候选时的重审门槛。
-    marker = next((s for s in records if needs_new_review(c, s)), None)
-    changed = prior is not None and not matches(c, prior)
+    # 延迟到达的成功或普通待定可能盖住另一个候选，向前找最近一次可信重审边界。
+    marker, changed = None, False
+    for item in records:
+        if needs_new_review(c, item):
+            marker = item
+            break
+        if not matches(c, item):
+            changed = True
+            break
     result = receipt(c)
     state, evidence = result
     returned = needs_return_marker(c, evidence, marker)
@@ -568,15 +580,20 @@ def withdraw(pr, observed=None, *, rechecked=None, transient=None, **options):
             current = views[-1]
             n, base = pr["number"], pr["base"]["sha"]
             done = {pr["head"]["sha"], current["head"]["sha"]}
+            failed = False
             for c in (observed, rechecked, transient, *map(detail_key, views[:-1])):
                 if not c or c.number != n or c.base != base or c.head in done:
                     continue
-                require(re.fullmatch("[a-f0-9]{40}", c.head), "无效提交")
-                done.add(c.head)
-                last = latest(c)
-                old = previous_candidate(c.head, base, last)
-                if last is None or (old and old.number == n):
-                    revoke(c, current, last, shared_pending(c.head))
+                try:
+                    require(re.fullmatch("[a-f0-9]{40}", c.head), "无效提交")
+                    done.add(c.head)
+                    last = latest(c)
+                    old = previous_candidate(c.head, base, last)
+                    if last is None or (old and old.number == n):
+                        revoke(c, current, last, shared_pending(c.head))
+                except Exception:
+                    failed = True
+            require(not failed, "部分中间提交未能撤销")
 
 
 def withdraw_current(views, pr, observed, *, hint=None, switched=False, shared=False, unconfirmed=False, rechecked=None):
@@ -652,18 +669,37 @@ def withdraw_current(views, pr, observed, *, hint=None, switched=False, shared=F
     write_status(key, status, last)
 
 
+def no_success(commit):
+    # 只对完整、可辨认的检查列表排除成功。缺页、空摘要和不明类型仍须读提交状态。
+    page = (commit.get("statusCheckRollup") or {}).get("contexts") or {}
+    nodes = page.get("nodes")
+    return (type(nodes) is list and type(page.get("totalCount")) is int and len(nodes) == page["totalCount"]
+            and page.get("pageInfo", {}).get("hasNextPage") is False
+            and all(s.get("__typename") == "CheckRun" or
+                    (s.get("__typename") == "StatusContext" and s.get("context")
+                     and (s["context"].lower() != CONTEXT.lower() or s.get("state") in
+                          ("PENDING", "FAILURE", "ERROR", "EXPECTED"))) for s in nodes))
+
+
 def retire_previous(pr):
-    # GraphQL 仅列举历史 SHA。逐个从状态接口确认绑定，不依赖可能缺失的状态摘要。
     n, base, source = pr["number"], pr["base"]["sha"], pr["head"]["sha"]
     require(re.fullmatch("[0-9a-f]{40}", source), "无效提交")
     cursors = {"commits": None, "pushes": None}
     checked = set()
     observed = unconfirmed = None
+    lookups = 0
+    incomplete = False
     for _ in range(1000):
         data = call("graphql", {"query": PRIOR, "variables": dict(cursors, number=n)})
         require(not data.get("errors"), "无法查询旧提交")
         snapshot = data["data"]["repository"]["pullRequest"]
-        require(snapshot["baseRefOid"] == base and snapshot.get("headRefOid") == source, "历史查询期间 PR 已变")
+        require(snapshot["baseRefOid"] == base, "历史查询期间基线已变")
+        moved = snapshot.get("headRefOid")
+        if moved != source:
+            change = CandidateChanged("历史查询期间源提交已变")
+            if eligible(pr) and re.fullmatch("[0-9a-f]{40}", moved or ""):
+                change.detail = Candidate(n, base, moved, "")
+            raise change
         for field, cursor in list(cursors.items()):
             page = snapshot[field]
             require(type(page["nodes"]) is list and type(page["pageInfo"]["hasNextPage"]) is bool,
@@ -675,8 +711,16 @@ def retire_previous(pr):
                 if head == source or head in checked:
                     continue
                 checked.add(head)
+                if no_success(commit):
+                    continue
+                lookups += 1
+                require(lookups <= 100, "旧状态查询超出单次核验范围")
                 key = Candidate(n, base, head, "")
-                last = latest(key)
+                try:
+                    last = latest(key)
+                except Exception:
+                    incomplete = True
+                    continue
                 old = previous_candidate(head, base, last)
                 if old and old.number == n and last["state"] == "success":
                     current, from_list = revocation_view(pr)
@@ -703,6 +747,7 @@ def retire_previous(pr):
             else:
                 del cursors[field]
         if not cursors:
+            require(not incomplete, "旧状态不完整")
             return observed, unconfirmed
     raise ValueError("旧提交过多")
 
