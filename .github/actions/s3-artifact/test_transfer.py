@@ -1,5 +1,6 @@
 """Offline artifact tests."""
 from io import BytesIO
+from itertools import product
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -817,8 +818,8 @@ class Transfer(ArtifactTest):
     def test_staging_replaced_inside_link(self):
         link = os.link
         self.put_zip("one", "two")
-        for symlink, replace in ((False, False), (True, False), (False, True)):
-            self.fresh_destination(f"out-{symlink}-{replace}")
+        for symlink, replace, lost in product((False, True), repeat=3):
+            self.fresh_destination(f"out-{symlink}-{replace}-{lost}")
             original = self.source_file(b"keep")
 
             def swap(pending, name, **options):
@@ -832,9 +833,11 @@ class Transfer(ArtifactTest):
                 link(pending, name, **options)
                 if name == "two" and replace:
                     os.replace(self.source_file(b"other", "concurrent"), name, dst_dir_fd=options["dst_dir_fd"])
+                if name == "two" and lost:
+                    raise TimeoutError("link receipt")
 
-            with self.subTest(symlink=symlink, replace=replace), patch.object(os, "link", swap):
-                with self.assertRaises(ValueError):
+            with self.subTest(symlink=symlink, replace=replace, lost=lost):
+                with patch.object(os, "link", swap), self.assertRaises(TimeoutError if lost else ValueError):
                     self.receive()
                 self.assertFalse((self.dest / "one").exists())
                 self.assertEqual(original.read_bytes(), b"keep")
@@ -843,6 +846,7 @@ class Transfer(ArtifactTest):
                     self.assertEqual(output.read_bytes(), b"other")
                 else:
                     self.assertFalse(os.path.lexists(output))
+                    self.retry_files("one", "two")
 
     def test_directory_replaced_before_open_survives_rollback(self):
         self.put_zip("first", "sub/item")

@@ -405,27 +405,34 @@ def commit_download(dest, root, source, staged, cleanup, staging):
                 handles.callback(os.close, fd)
                 # Pin the expected inode through link and immediate rollback.
                 verify(source, pending, item, handles)
-                linked = identity
+
+                def undo_link():
+                    # Even if link raised, it may have linked a swapped entry.
+                    # Require both names to identify that entry before rollback.
+                    linked = identity
+                    try:
+                        current = os.lstat(pending, dir_fd=source)
+                        if os.path.samestat(current, os.lstat(target.name, dir_fd=fd)):
+                            linked = current
+                    except OSError:
+                        pass
+                    undo_output(fd, target.name, linked, quarantine=source)
+
                 try:
                     os.link(pending, target.name, src_dir_fd=source, dst_dir_fd=fd, follow_symlinks=False)
                 except FileExistsError:
                     raise
                 except BaseException:
-                    undo_output(fd, target.name, identity, quarantine=source)
+                    undo_link()
                     raise
                 try:
-                    current = os.lstat(pending, dir_fd=source)
-                    if not os.path.samestat(current, identity):
-                        # If link picked up the replacement, require independent
-                        # evidence from both names before undoing that link.
-                        if os.path.samestat(current, os.lstat(target.name, dir_fd=fd)):
-                            linked = current
+                    if not os.path.samestat(os.lstat(pending, dir_fd=source), identity):
                         raise ValueError("Staging changed during link")
                     verify(fd, target.name, item, handles, links=2)
                     if not os.path.samestat(scope.local_path(target).lstat(), identity):
                         raise ValueError("Redirected output path")
                 except BaseException:
-                    undo_output(fd, target.name, linked, quarantine=source)
+                    undo_link()
                     raise
                 rollback.callback(undo, relative, identity)
         # Unlinking staged names changes ctime. Verify the final files after
