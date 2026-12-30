@@ -437,11 +437,20 @@ def write_status(c, desired, last, expected=None, *, recheck_cost=(0, 0)):
         requests, seconds = recheck_cost
         require(remaining >= 25 + 2 * requests and monotonic() + 60 + 2 * seconds < deadline,
                 "无复核及撤销余量")
-    saved = call(route, desired)
+    lost = False
+    try:
+        saved = call(route, desired)
+    except Exception:
+        if desired["state"] != "success":
+            raise
+        saved = latest(c)
+        if not saved:
+            raise
+        lost = True
     after = list(history(c))
     require(all(saved.get(k) == v for k, v in desired.items()) and actions(saved)
             and after and after[0]["id"] == saved["id"], "无法确认回写结果")
-    if after[1:] != before:
+    if lost or after[1:] != before:
         blocked = blocker(c, after)
         if desired["state"] == "success" or (blocked and desired["state"] != "failure"):
             restore = failure if blocked else c.status("pending", renew=True)
@@ -894,7 +903,7 @@ def retire_previous(pr):
     # 优先保证已知成功及本轮核验有额度，缩小新批次与回查批次。
     available = remaining - len(known)
     width = 64 if available >= 160 else 32 if available >= 128 else 16
-    refresh = min(width, 32)
+    refresh = min(width, 32, max(1, available - 80))
     while len(unknown) > width:
         group = unknown[:width]
         mark = stamp("states", group)

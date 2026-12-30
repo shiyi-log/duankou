@@ -435,7 +435,8 @@ class VerifyCodexTests(unittest.TestCase):
             self.assertScan(1)
         self.assertEqual(self.writes[0], C.status("success"))
         self.assertIn(marker, self.statuses)
-        self.assertPendingRenewal()
+        self.assertRenewal()
+        self.assertOutcome("unchanged")
         self.check_replayed_summaries()
 
     def test_first_error_then_stale_summary(self):
@@ -864,7 +865,7 @@ class VerifyCodexTests(unittest.TestCase):
 
     def test_repeated_foreign_successes_leave_budget_for_batches(self):
         nodes = self.long_history()
-        for i in range(140):
+        for i in range(160):
             head = f"{i+1000:040x}"
             status = dict(contexts=[dict(context=review.CONTEXT, state="SUCCESS")])
             nodes.append(dict(commit=dict(oid=head, status=status)))
@@ -1026,9 +1027,11 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertEqual(posts[MOVED.head][-1]["state"], "pending")
 
     def test_racing_renewal_survives_failed_withdrawal(self):
-        with self.race_success(renewal(LATE, id=44)), patch.object(review, "withdraw", side_effect=TimeoutError):
-            self.assertScan(1)
-        self.assertRenewal()
+        for lost in (False, True):
+            self.reset_history()
+            with self.race_success(renewal(LATE, id=44), lost=lost), patch.object(review, "withdraw", side_effect=TimeoutError):
+                self.assertScan(1)
+            self.assertRenewal()
 
     def test_unknown_history_blocks_approval(self):
         for field, key in (("commits", "commit"), ("pushes", "beforeCommit")):
