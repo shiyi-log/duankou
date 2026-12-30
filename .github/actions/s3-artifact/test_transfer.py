@@ -162,7 +162,7 @@ class Transfer(ArtifactTest):
         def replace(*args):
             with ZipFile(self.folder / "artifact.zip", "w") as other:
                 other.writestr("other", b"changed")
-            stage(*args)
+            return stage(*args)
 
         with patch("transfer.stage_archive", replace):
             self.receive(EXPECTED_SHA256=sha(self.data[APP][0]))
@@ -721,14 +721,14 @@ class Transfer(ArtifactTest):
 
     def fail_link(self, replace_first=False, linked=False, mode="link interrupted"):
         self.put_zip(*NESTED)
-        link, mkdir, move = os.link, os.mkdir, scope.rename_exclusive
+        link, verify, move = os.link, api.verify, scope.rename_exclusive
         first = self.dest / NESTED[0]
-        full = False
 
-        def create(*args, **kw):
-            if full:
-                raise OSError(errno.ENOSPC, "full")
-            mkdir(*args, **kw)
+        def check(fd, name, *args, **kw):
+            if mode == "verify" and name == "second" and kw.get("links", 1) == 1:
+                mkdir.side_effect = OSError(errno.ENOSPC, "full")
+                raise OSError(mode)
+            return verify(fd, name, *args, **kw)
 
         def publish(*args):
             move(*args)
@@ -736,10 +736,10 @@ class Transfer(ArtifactTest):
                 raise TimeoutError("lost")
 
         def interrupted(*args, **kw):
-            nonlocal full
-            if not first.exists():
+            if mode == "verify" or not first.exists():
                 link(*args, **kw)
-                full = mode == "full"
+                if mode == "full":
+                    mkdir.side_effect = OSError(errno.ENOSPC, mode)
                 return
             if linked:
                 link(*args, **kw)
@@ -747,7 +747,7 @@ class Transfer(ArtifactTest):
                 self.input(b"other", "replacement").replace(first)
             raise OSError("link interrupted")
 
-        with patch("os.link", interrupted), patch("os.mkdir", create), \
+        with patch("os.link", interrupted), patch("os.mkdir", wraps=os.mkdir) as mkdir, patch.object(api, "verify", check), \
                 patch.object(scope, "rename_exclusive", publish), self.expect(OSError, mode):
             self.receive()
         return first
@@ -771,7 +771,7 @@ class Transfer(ArtifactTest):
             self.eq(list(moved.iterdir()), [])
 
     def test_failed_link_rolls_back_files_and_directories(self):
-        for mode in ("link interrupted", "full", "lost"):
+        for mode in ("link interrupted", "full", "lost", "verify"):
             self.new_dir(mode)
             keep = self.dest / "keep"
             keep.write_bytes(b"original")

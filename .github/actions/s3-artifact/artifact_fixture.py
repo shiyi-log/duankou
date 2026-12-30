@@ -57,7 +57,7 @@ class Inventory:
 
 class ArtifactTest(unittest.TestCase):
     case = unittest.TestCase.subTest
-    eq = equal = unittest.TestCase.assertEqual
+    eq = unittest.TestCase.assertEqual
     false = unittest.TestCase.assertFalse
     true = unittest.TestCase.assertTrue
     raises = unittest.TestCase.assertRaises
@@ -72,7 +72,7 @@ class ArtifactTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.folder = Path(directory.name).resolve()
-        self.src = self.source = self.folder / "build"
+        self.src = self.folder / "build"
         self.src.mkdir()
         self.dest = self.folder / "output"
         self.outputs = self.folder / "outputs"
@@ -129,7 +129,7 @@ class ArtifactTest(unittest.TestCase):
                        GITHUB_REF="refs/heads/other", GITHUB_EVENT_NAME="pull_request",
                        GITHUB_RUN_ID="../456", GITHUB_RUN_ATTEMPT="0", GITHUB_SHA="a" * 39)
         for op, (field, value) in product(operations, changes.items()):
-            with self.subTest(op=op, field=field), patch.dict(self.env, {field: value, "ARTIFACT_OP": op}):
+            with self.case(op=op, field=field), patch.dict(self.env, {field: value, "ARTIFACT_OP": op}):
                 with self.before_request(store=Mock()) as store:
                     transfer.run(store)
         self.no_output()

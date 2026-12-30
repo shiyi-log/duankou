@@ -427,14 +427,14 @@ def commit_download(dest, root, source, staged, cleanup, staging, private, vault
             pass
         else:
             raise ValueError("Staging remains")
-        rollback.callback(rearm)
-        guard.close()
         verified = {}
         for target, item in staged.items():
             with ExitStack() as handles:
                 parent = open_parent(target.relative_to(dest))
                 handles.callback(os.close, parent)
                 verified[target] = verify(parent, target.name, item, handles)
+        rollback.callback(rearm)
+        guard.close()
         for target, before in verified.items():
             current = scope.local_path(target).lstat()
             check(samestat(before, current) and current.st_ctime_ns == before.st_ctime_ns, "Output changed")
