@@ -17,7 +17,6 @@ from time import sleep
 from types import SimpleNamespace
 import zipfile
 
-# Restore checkout under python -I.
 PROJECT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(PROJECT))
 try:
@@ -96,7 +95,6 @@ ARMOR_MARKER = b"-----BEGIN "
 
 
 def add_input(archive, path, relative, expected):
-    # Inspect bytes as they enter the archive.
     with ExitStack() as stack:
         parent = scope.directory_fd(stack, path.parent)
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -161,7 +159,6 @@ def verify_upload(response, expected, size):
 
 
 def confirm_upload(s3, bucket, key, expected, size, lost, interrupted):
-    # Retry only reads of this exact key.
     for attempt in range(3):
         try:
             response = s3.get_object(Bucket=bucket, Key=key)
@@ -180,7 +177,6 @@ def confirm_upload(s3, bucket, key, expected, size, lost, interrupted):
 
 def upload(s3, bucket, prefix, tmp, uncertain=TRANSPORT_ERRORS, interrupted=TRANSPORT_ERRORS):
     verify_destination(bucket, prefix)
-    # Never reopen the archive by name.
     with tempfile.TemporaryFile(dir=tmp) as archive:
         send_bundle(s3, bucket, prefix, archive, uncertain, interrupted)
 
@@ -214,7 +210,6 @@ def send_bundle(s3, bucket, prefix, archive, uncertain, interrupted):
             return
     size = archive.tell()
     sha = hash_stream(archive)
-    # Distinguish byte-identical uploads.
     metadata = dict(provenance(env["GITHUB_RUN_ATTEMPT"]), sha256=sha, upload=secrets.token_hex(16))
     lost = None
     try:
@@ -260,10 +255,10 @@ def stage_archive(archive, root, private, source, staged, folders, cleanup):
             folders.update(target.parents)
             if target.exists():
                 raise FileExistsError("Artifact output already exists")
-            pending = str(len(staged))
-            with z.open(entry) as src, scope.new_file(source, pending) as dst:
+            slot = str(len(staged))
+            with z.open(entry) as src, scope.new_file(source, slot) as dst:
                 inode = os.fstat(dst.fileno())
-                cleanup.callback(discard_staging, source, pending, inode, source)
+                cleanup.callback(discard_staging, source, slot, inode, source)
                 checksum = sha256()
 
                 def write(chunk):
@@ -272,12 +267,7 @@ def stage_archive(archive, root, private, source, staged, folders, cleanup):
                         raise OSError("Short staging write")
 
                 shutil.copyfileobj(src, SimpleNamespace(write=write))
-            staged[target] = pending, inode, entry.file_size, checksum.digest()
-
-
-def remove_empty(root, name, info):
-    check(samestat(os.lstat(name, dir_fd=root), info), "Quarantine changed")
-    os.rmdir(name, dir_fd=root)
+            staged[target] = slot, inode, entry.file_size, checksum.digest()
 
 
 def verify(parent, name, item, handles, links=1):
@@ -296,14 +286,14 @@ def verify(parent, name, item, handles, links=1):
     return before
 
 
-def undo_output(parent, name, inode, holding, directory=False, item=None):
+def undo_output(parent, name, inode, vault, directory=False, item=None):
     held = secrets.token_hex(16)
     try:
         if not samestat(os.stat(name, dir_fd=parent, follow_symlinks=False), inode):
             return
-        if holding is None:
+        if vault is None:
             raise RuntimeError("Rollback unavailable: output still present")
-        scope.rename_exclusive(parent, name, holding, held)
+        scope.rename_exclusive(parent, name, vault, held)
     except FileNotFoundError:
         try:
             current = os.lstat(name, dir_fd=parent)
@@ -314,20 +304,20 @@ def undo_output(parent, name, inode, holding, directory=False, item=None):
         return
     removed = False
     try:
-        info = os.lstat(held, dir_fd=holding)
+        info = os.lstat(held, dir_fd=vault)
         if samestat(info, inode):
-            # An in-place edit keeps the inode. Restore it on any uncertainty.
+            # Check in-place edits too.
             if item:
                 with ExitStack() as handles:
-                    verify(holding, held, item, handles, info.st_nlink)
-            (os.rmdir if directory else os.unlink)(held, dir_fd=holding)
+                    verify(vault, held, item, handles, info.st_nlink)
+            (os.rmdir if directory else os.unlink)(held, dir_fd=vault)
             removed = True
     except OSError as error:
         if not directory or error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
             raise
     finally:
         if not removed:
-            scope.rename_exclusive(holding, held, parent, name)
+            scope.rename_exclusive(vault, held, parent, name)
 
 
 def discard_staging(*args):
@@ -338,26 +328,25 @@ def discard_staging(*args):
         raise
 
 
-def commit_download(dest, root, source, staged, cleanup, staging, private, holding, guard):
+def commit_download(dest, root, source, staged, cleanup, staging, private, vault, guard):
     folders = {}
 
     def rearm():
-        # rmdir may have succeeded before raising. Reuse only a live binding.
-        nonlocal holding
-        name, info = private, os.fstat(holding)
-        previous, holding = holding, None
+        # rmdir may raise after removal.
+        nonlocal vault
+        name, info = private, os.fstat(vault)
+        previous, vault = vault, None
         try:
             same = samestat(os.lstat(name, dir_fd=root), info)
         except FileNotFoundError:
             same = False
         if same:
-            holding = previous
+            vault = previous
         else:
-            name, holding, info = scope.private_dir(guard, root)
-        guard.callback(remove_empty, root, name, info)
+            name, vault, info = scope.private_dir(guard, root)
+        guard.callback(scope.remove_empty, root, name, info)
 
     def open_parent(path, create=False, recover=False):
-        # Bound open descriptors.
         fd = os.dup(root)
         folder = Path()
         try:
@@ -375,11 +364,11 @@ def commit_download(dest, root, source, staged, cleanup, staging, private, holdi
                         try:
                             scope.rename_exclusive(source, tmp, fd, part)
                         except BaseException:
-                            undo_output(source, tmp, info, holding, True)
+                            undo_output(source, tmp, info, vault, True)
                             raise
                         folders[folder] = info
                 if recover:
-                    # Look only among siblings. Recheck the opened inode.
+                    # Same-parent moves only.
                     with os.scandir(fd) as entries:
                         part = next((e.name for e in entries if e.inode() == folders[folder].st_ino), None)
                     check(part, "Lost rollback directory")
@@ -399,50 +388,50 @@ def commit_download(dest, root, source, staged, cleanup, staging, private, holdi
         except (ValueError, OSError):
             fd = open_parent(path, recover=True)
         try:
-            undo_output(fd, path.name, inode, holding, directory, staged.get(dest / path))
+            undo_output(fd, path.name, inode, vault, directory, staged.get(dest / path))
         finally:
             os.close(fd)
 
     with ExitStack() as rollback:
         for target, item in staged.items():
-            pending, inode, _, _ = item
+            slot, inode, _, _ = item
             relative = target.relative_to(dest)
             with ExitStack() as handles:
                 fd = open_parent(relative, create=True)
                 handles.callback(os.close, fd)
                 # Pin through link and rollback.
-                verify(source, pending, item, handles)
+                verify(source, slot, item, handles)
 
                 def undo_link():
-                    # A raised link may still have linked a swapped entry.
+                    # link may raise after success.
                     linked = inode
                     try:
-                        current = os.lstat(pending, dir_fd=source)
+                        current = os.lstat(slot, dir_fd=source)
                         if samestat(current, os.lstat(target.name, dir_fd=fd)):
                             linked = current
                     except OSError:
                         pass
-                    undo_output(fd, target.name, linked, holding,
+                    undo_output(fd, target.name, linked, vault,
                                 item=item if samestat(linked, inode) else None)
 
                 try:
-                    os.link(pending, target.name, src_dir_fd=source, dst_dir_fd=fd, follow_symlinks=False)
+                    os.link(slot, target.name, src_dir_fd=source, dst_dir_fd=fd, follow_symlinks=False)
                 except FileExistsError:
                     raise
                 except BaseException:
                     undo_link()
                     raise
                 try:
-                    check(samestat(os.lstat(pending, dir_fd=source), inode), "Staging changed during link")
+                    check(samestat(os.lstat(slot, dir_fd=source), inode), "Staging changed during link")
                     verify(fd, target.name, item, handles, links=2)
                     check(samestat(scope.local_path(target).lstat(), inode), "Redirected output path")
                 except BaseException:
                     undo_link()
                     raise
                 rollback.callback(undo, relative, inode)
-        # Unlink changes ctime. Recheck after cleanup, before disarming rollback.
-        for pending, inode, _, _ in staged.values():
-            check(samestat(os.lstat(pending, dir_fd=source), inode), "Changed staged file")
+        # Unlink changes ctime.
+        for slot, inode, _, _ in staged.values():
+            check(samestat(os.lstat(slot, dir_fd=source), inode), "Changed staged file")
         cleanup.close()
         try:
             os.lstat(staging.name, dir_fd=root)
@@ -497,20 +486,19 @@ def download(s3, bucket, prefix, tmp):
                 check(hash_stream(archive) == info.get("sha256"), "Artifact checksum mismatch")
                 if staging is None:
                     root = scope.directory_fd(handles, dest, create=True)
-                    # Reserve rollback space before exposing any output.
-                    private, holding, owner = scope.private_dir(handles, root)
-                    guard.callback(remove_empty, root, private, owner)
+                    # Reserve rollback space.
+                    private, vault, owner = scope.private_dir(handles, root)
+                    guard.callback(scope.remove_empty, root, private, owner)
                     tmp_name, source, info = scope.private_dir(handles, root)
                     staging = dest / tmp_name
-                    cleanup.callback(discard_staging, root, tmp_name, info, holding, True)
+                    cleanup.callback(discard_staging, root, tmp_name, info, vault, True)
                 stage_archive(archive, dest if flat else dest / label, (staging, dest / private),
                               source, staged, folders, cleanup)
-        commit_download(dest, root, source, staged, cleanup, staging, private, holding, guard)
+        commit_download(dest, root, source, staged, cleanup, staging, private, vault, guard)
     print(f"Downloaded and verified: {len(objects)}")
 
 
 def reject_redirect(response, **kwargs):
-    # Redirects bypass total_max_attempts.
     if response is None:
         return
     http, parsed = response
@@ -544,7 +532,6 @@ def main():
     if env["ARTIFACT_OP"] == "upload":
         from boto3.exceptions import S3UploadFailedError
         wrapped = S3UploadFailedError
-    # A truncated PUT response is uncertain.
     errors = TRANSPORT_ERRORS + (ConnectionClosedError, ReadTimeoutError, ConnectTimeoutError,
                                  EndpointConnectionError, ResponseStreamingError, IncompleteReadError)
     run(storage(client, wrapped), errors, errors)
@@ -568,7 +555,6 @@ RELEASE_IO = ("release-upload", "release-stage", "release-recover", "release-dow
 def storage(client, wrapped=()):
     op = env["ARTIFACT_OP"]
     if op == "upload":
-        # Disable SDK write retries.
         store = client(1)
         protect_writes(store)
 

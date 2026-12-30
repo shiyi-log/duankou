@@ -45,7 +45,6 @@ def local_path(name):
 
 
 def directory_fd(stack, path, parent=None, *, create=False):
-    # The initial parent belongs to the caller. Keep only the current hop.
     owned = None
     try:
         for part in path.parts:
@@ -87,9 +86,23 @@ def rename_exclusive(src_fd, src_name, dst_fd, dst_name):
         raise OSError(code, os.strerror(code))
 
 
+def remove_empty(root, name, info):
+    # Isolate the entry before inspecting it. Never rmdir the exposed name.
+    held = ".gc-" + secrets.token_hex(16)
+    rename_exclusive(root, name, root, held)
+    try:
+        if not os.path.samestat(os.lstat(held, dir_fd=root), info):
+            raise ValueError("Directory replaced")
+        os.rmdir(held, dir_fd=root)
+    except BaseException:
+        with suppress(FileNotFoundError):
+            rename_exclusive(root, held, root, name)
+        raise
+
+
 def new_file(parent, name):
-    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
-    return os.fdopen(fd, "wb")
+    fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
+    return os.fdopen(fd, "w+b", buffering=0)
 
 
 def member_name(entry):
@@ -106,7 +119,6 @@ def check_name(name, error=ValueError):
 
 
 def run_prefix(env):
-    """Validate scope before requests."""
     if (env.get("ARTIFACT_BUCKET") != BUCKET or env.get("ARTIFACT_REGION") != REGION
             or env.get("GITHUB_REPOSITORY") != SOURCE or env.get("GITHUB_REPOSITORY_ID") != str(IDS[SOURCE])
             or env.get("GITHUB_REF") != "refs/heads/main"
@@ -118,7 +130,6 @@ def run_prefix(env):
 
 
 def original_attempt(key, prefix, current):
-    """Pin retries to the producer."""
     match = key.startswith(prefix) and KEY.fullmatch(key)
     if not match or int(match[1]) > int(current):
         raise ValueError("Unexpected artifact key or attempt")

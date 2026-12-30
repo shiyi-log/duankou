@@ -16,6 +16,8 @@ import transfer
 from transfer import scope, release_handoff as handoff
 from artifact_fixture import BAD_SUFFIXES, BUCKET, PREFIX, SHA, Inventory, ArtifactTest, listing, missing_scope
 
+UPLOAD, DOWNLOAD = "upload", "download"
+
 
 TAG = "v1.3.1"
 NAME = "duankou-" + TAG + "-" + SHA
@@ -61,7 +63,7 @@ def offline_sdk(env, client, operation, *, connect=TimeoutError, stream=OSError)
                              ConnectionClosedError=ConnectionError, ReadTimeoutError=TimeoutError,
                              ResponseStreamingError=stream, IncompleteReadError=IncompleteReadError)
     sdk = {"boto3": Mock(), "botocore.config": Mock(), "botocore.exceptions": errors}
-    if operation == "upload":
+    if operation == UPLOAD:
         sdk["boto3.exceptions"] = SimpleNamespace(S3UploadFailedError=RuntimeError)
     sdk["boto3"].client.return_value = client
     env.update(ARTIFACT_LIB="offline", ARTIFACT_OP=operation,
@@ -129,6 +131,10 @@ class ReleaseTest(ArtifactTest):
                         BUILD_ASSETS_SHA256=handoff.assets_digest(assets(), TAG, SHA),
                         ARTIFACT_NAME=NAME, ARTIFACT_DAYS="30")
 
+    @property
+    def objects(self):
+        return self.store.objects
+
     def prepare(self):
         # Each simulated build has its own runner. Only step outputs cross jobs.
         self.env["RUNNER_TEMP"] = tempfile.mkdtemp(dir=self.folder)
@@ -147,19 +153,19 @@ class ReleaseTest(ArtifactTest):
             if op == "prepare":
                 return transfer.main()
             if self.single_job:
-                if op != "upload":
+                if op != UPLOAD:
                     return transfer.run(self.store)
                 self.prepare()
             store = transfer.storage(lambda _: self.store)
-            if op in ("recover", "download"):
+            if op in ("recover", DOWNLOAD):
                 self.false(hasattr(store, "put_object"))
             transfer.run(store)
 
     def upload(self):
-        self.run_op("upload")
+        self.run_op(UPLOAD)
         self.equal(self.pin(self.outputs), {"artifact-id": KEY, "artifact-sha256": self.store.digest})
         self.env["ARTIFACT_PATH"] = str(self.dest)
-        return self.store.objects[KEY]
+        return self.objects[KEY]
 
     def reject(self, op, reason=None, *, error=RuntimeError, **values):
         with self.expect(error, reason):
@@ -169,7 +175,7 @@ class ReleaseTest(ArtifactTest):
         self.equal({p.name: p.read_bytes() for p in (directory or self.dest).iterdir()}, assets())
 
     def conflict(self, *ops, key=OTHER_RUN):
-        with patch.dict(self.store.objects, {key: None}):
+        with patch.dict(self.objects, {key: None}):
             for op in ops:
                 self.reject(op, "冲突")
 
@@ -188,22 +194,23 @@ class Recovery(ReleaseTest):
 
     def test_lost_receipt_same_run_publish(self):
         for run in (121, 122):
-            self.store.objects[f"{PREFIX}{run}/1/other.zip"] = None
+            self.objects[f"{PREFIX}{run}/1/other.zip"] = None
         self.run_op("check")
         self.store.put_error = TimeoutError()
         self.upload()
         self.source.rename(self.folder / "gone")
-        self.run_op("download", GITHUB_RUN_ATTEMPT="2")
+        self.run_op(DOWNLOAD, GITHUB_RUN_ATTEMPT="2")
         self.check_assets()
-        self.one_put(reads=2)
+        self.false(any(self.folder.glob(".duankou-*")))
+        self.one_put(2)
         self.reject("check", "冲突", GITHUB_RUN_ATTEMPT="2")
 
     def test_no_receipt_on_definite_failure(self):
         for error in (TimeoutError(), ConnectionError(), FileExistsError(), PermissionError(),
                       ClientError(403, "AccessDenied"), ClientError(412, "PreconditionFailed")):
-            with self.subTest(error=error), self.watch("put_object", error) as put:
+            with self.case(error), self.watch("put_object", error) as put:
                 expected = RuntimeError if isinstance(error, (TimeoutError, ConnectionError)) else type(error)
-                self.reject("upload", error=expected)
+                self.reject(UPLOAD, error=expected)
                 put.assert_called_once()
                 self.false(self.outputs.exists() or self.store.reads)
 
@@ -214,7 +221,7 @@ class Recovery(ReleaseTest):
             raise error
 
         with self.watch("put_object", disconnect) as put:
-            self.reject("upload", "元数据")
+            self.reject(UPLOAD, "元数据")
         put.assert_called_once()
         self.no_output()
 
@@ -230,16 +237,15 @@ class Recovery(ReleaseTest):
                     self.equal({k: archive.read(k) for k in archive.namelist()}, assets())
             return data
 
-        with patch.object(handoff.secrets, "token_hex", side_effect=("1" * 32, "2" * 32)):
+        with patch("secrets.token_hex", side_effect=("1" * 32, "2" * 32)):
             self.competing_put(competing, TimeoutError)
         self.equal(self.store.reads, [KEY])
 
     def test_retries_cannot_build_even_when_inventory_is_empty(self):
-        for op in ("check", "upload"):
-            with self.subTest(op=op):
+        for op in ("check", UPLOAD):
+            with self.case(op):
                 self.reject(op, GITHUB_RUN_ATTEMPT="2")
-        self.equal(len(self.store.puts), 0)
-        self.false(self.store.listed or self.outputs.exists())
+        self.false(self.store.puts or self.store.listed or self.outputs.exists())
 
     def test_ambiguous_put_waits_for_empty_page(self):
         self.store.put_error = ClientError(500, "InternalError")
@@ -250,7 +256,7 @@ class Recovery(ReleaseTest):
         with self.watch("paginate", delayed) as calls:
             self.upload()
         self.equal([c.args[0] for c in self.sleep.call_args_list], [1, 2])
-        self.one_put(reads=1)
+        self.one_put(1)
 
     def test_ambiguous_put_rejects_partial_listing(self):
         def lost(**request):
@@ -264,9 +270,9 @@ class Recovery(ReleaseTest):
         for case in ("missing", "conflict", "partial"):
             store = self.store = Store()
             self.sleep.reset_mock()
-            with self.subTest(case=case), self.watch("put_object", lost):
-                self.reject("upload")
-                self.equal(self.sleep.call_count, 3 if case == "missing" else 0)
+            with self.case(case), self.watch("put_object", lost):
+                self.reject(UPLOAD)
+                self.calls(self.sleep, 3 if case == "missing" else 0)
                 self.one_put()
                 self.false(store.reads or self.outputs.exists())
 
@@ -285,7 +291,7 @@ class Recovery(ReleaseTest):
             store.reads.clear()
             streams = []
             self.sleep.reset_mock()
-            with self.subTest(failures=failures), self.alter_read(interrupted):
+            with self.case(failures), self.alter_read(interrupted):
                 if failures == 3:
                     with self.raises(error):
                         upload()
@@ -293,8 +299,8 @@ class Recovery(ReleaseTest):
                 else:
                     upload()
                     self.assertIn("artifact-sha256=" + store.digest, self.outputs.read_text())
-                self.one_put(reads=min(3, failures + 1))
-                self.equal(self.sleep.call_count, min(2, failures))
+                self.one_put(min(3, failures + 1))
+                self.calls(self.sleep, min(2, failures))
                 self.true(all(body.closed for body in streams))
 
     def test_reopen_exact_stream_and_close_bodies(self):
@@ -308,10 +314,9 @@ class Recovery(ReleaseTest):
         self.store.meta = Mock()
         with offline_sdk(self.env, self.store, "release-upload") as config:
             self.check_stream(IncompleteReadError, upload)
-        configs = config.call_args_list
-        self.equal([c.kwargs["retries"]["total_max_attempts"] for c in configs], [5, 1, 5, 1])
+        self.equal([c.kwargs["retries"]["total_max_attempts"] for c in config.call_args_list], [5, 1, 5, 1])
         hooks = self.store.meta.events.register_first
-        self.equal(hooks.call_count, 4)
+        self.calls(hooks, 4)
         hooks.assert_called_with("needs-retry.s3", transfer.reject_redirect)
 
     def test_no_sdk_redirect(self):
@@ -327,8 +332,8 @@ class Recovery(ReleaseTest):
 
     def test_validation_failure_stops_retries(self):
         with self.alter_read(lambda r: r["Metadata"].update(revision=OTHER_SHA)):
-            self.reject("upload", "元数据")
-        self.one_put(reads=1)
+            self.reject(UPLOAD, "元数据")
+        self.one_put(1)
         self.sleep.assert_not_called()
         self.no_output()
 
@@ -361,11 +366,11 @@ class Recovery(ReleaseTest):
         self.store = Store(TimeoutError())
         self.sleep.reset_mock()
         with self.reader(error) as get:
-            self.reject("upload", error=expected)
-        self.equal(get.call_count, count)
-        self.equal(self.sleep.call_count, count - 1)
+            self.reject(UPLOAD, error=expected)
+        self.calls(get, count)
+        self.calls(self.sleep, count - 1)
         self.no_output()
-        for op in ("check", "upload"):
+        for op in ("check", UPLOAD):
             self.reject(op, "冲突", GITHUB_RUN_ATTEMPT="2")
         self.one_put()
 
@@ -388,11 +393,11 @@ class Recovery(ReleaseTest):
                 self.store = Store(TimeoutError())
                 results = [DEFAULT] * 4
                 results[fail_at - 1] = error
-                case = self.subTest(at=fail_at, error=error)
+                case = self.case(at=fail_at, error=error)
                 with case, patch.dict(self.env), self.watch(method, results) as calls:
                     self.upload()
-                    self.one_put(reads=1)
-                    self.equal(calls.call_count, 2 if get else 4)
+                    self.one_put(1)
+                    self.calls(calls, 2 if get else 4)
                     if get:
                         self.equal([c.kwargs for c in calls.call_args_list], [dict(Bucket=BUCKET, Key=KEY)] * 2)
                     self.outputs.unlink()
@@ -405,7 +410,7 @@ class Recovery(ReleaseTest):
         self.env["ARTIFACT_OP"] = "release-upload"
         self.prepare()
         transfer.run(self.store, interrupted=(Interrupted,))
-        self.one_put(reads=1)
+        self.one_put(1)
         self.assertIn(self.store.digest, self.outputs.read_text())
 
     def test_repeated_partial_post_read_inventory_cannot_issue_receipt(self):
@@ -414,11 +419,11 @@ class Recovery(ReleaseTest):
             raise ConnectionResetError
 
         with self.watch("paginate", lambda **kw: partial() if self.store.reads else DEFAULT) as pages:
-            self.reject("upload", error=ConnectionResetError)
-        self.equal(pages.call_count, 5)
-        self.equal(self.sleep.call_count, 2)
+            self.reject(UPLOAD, error=ConnectionResetError)
+        self.calls(pages, 5)
+        self.calls(self.sleep, 2)
         self.no_output()
-        self.one_put(reads=1)
+        self.one_put(1)
 
     def test_check_scope_before_requests(self):
         self.env.update(ARTIFACT_ID=KEY, EXPECTED_SHA256="f" * 64)
@@ -427,8 +432,8 @@ class Recovery(ReleaseTest):
     def test_formal_operations_require_checked_out_version(self):
         self.upload()
         self.version.write_text("1.3.2")
-        for op, path in (("check", self.source), ("upload", self.source), ("download", self.dest)):
-            with self.subTest(op=op), self.before_request(RuntimeError, "版本"):
+        for op, path in (("check", self.source), (UPLOAD, self.source), (DOWNLOAD, self.dest)):
+            with self.case(op), self.before_request(RuntimeError, "版本"):
                 self.run_op(op, ARTIFACT_PATH=str(path))
 
     def test_check_outputs_before_listing(self):
@@ -441,8 +446,8 @@ class Recovery(ReleaseTest):
         invalid = dict(GITHUB_RUN_ID=["456"], ARTIFACT_ID=keys, ARTIFACT_PATH=[str(link), str(link / self.dest.name)])
         for error, cases in ((RuntimeError, stale), (ValueError, invalid)):
             for k, value in variants(cases):
-                with self.subTest(field=k, value=value), self.before_request(error):
-                    self.run_op("download", **{k: value})
+                with self.case((k, value)), self.before_request(error):
+                    self.run_op(DOWNLOAD, **{k: value})
         self.absent(self.dest)
 
     def test_replaced_download_directory(self):
@@ -450,23 +455,29 @@ class Recovery(ReleaseTest):
         create = scope.new_file
 
         def fail(fd, name):
-            if swap:
-                self.dest.mkdir(exist_ok=True)
-            elif name == sorted(assets())[1]:
-                raise OSError("full")
-            return create(fd, name)
+            if name != sorted(assets())[1]:
+                return create(fd, name)
+            if race == "open":
+                raise OSError
+            stream = create(fd, name)
+            if race == "swap":
+                self.dest.mkdir()
+            else:
+                stream.write = lambda data: os.write(stream.fileno(), data[:2])
+            return stream
 
-        for swap in (False, True):
+        for race, error in (("open", OSError), ("short", RuntimeError), ("swap", FileExistsError)):
             with patch.object(scope, "new_file", fail):
-                self.reject("download", error=FileExistsError if swap else OSError)
-            self.false(list(self.dest.iterdir()) if swap else self.dest.exists())
+                self.reject(DOWNLOAD, error=error)
+            self.false(list(self.dest.iterdir()) if race == "swap" else self.dest.exists())
+            self.false(any(self.folder.glob(".duankou-*")))
 
     def test_handoff_rollback(self):
         self.upload()
-        move = scope.rename_exclusive
-        old, gone = self.folder / "old", self.folder / "gone-private"
+        move, names = scope.rename_exclusive, assets()
         reads = ("read", "move", "gone", None)
-        names = assets()
+        first, last = min(names), max(names)
+        edit = b"x" * len(names[first])
 
         def replace():
             dest.rename(old)
@@ -474,32 +485,25 @@ class Recovery(ReleaseTest):
             (dest / "keep").write_bytes(b"new")
 
         def fail(name, *args, **kw):
-            if not dest.exists() or name not in names:
-                return DEFAULT
-            last = name == max(names)
-            if race == "read" or (race == "swap" and last):
-                replace()
-            if race == "gone":
-                dest.rename(gone)
-            if race in reads:
-                raise OSError("read")
-            if last and race == "extra":
-                (dest / "extra").touch()
-            elif last and race != "swap":
-                path = dest / min(names)
-                path.write_bytes(b"x" * path.stat().st_size)
-                os.utime(path, (1, 1))  # Coarse filesystem clock.
+            if dest.exists() and name in names:
+                if race == "read" or (race == "swap" and name == last):
+                    replace()
+                if race == "gone":
+                    dest.rename(old)
+                if race in reads:
+                    raise OSError("read")
+                if name == last and race == "extra":
+                    (dest / "extra").touch()
+                if name == last and race == "edit":
+                    (dest / first).write_bytes(edit)
+                    os.utime(dest / first, (1, 1))
             return DEFAULT
 
         def rename(src, a, dst, b):
-            if b == dest.name and not staged:
-                staged.append(next(p for p in self.folder.glob(".duankou-*/bundle")
-                                   if os.path.samestat(p.parent.stat(), os.fstat(src))))
-                if race == "stage":
-                    vault = staged[0].parent
-                    vault.rename(old)
-                    vault.mkdir()
-                    (vault / "keep").touch()
+            if b == dest.name and race == "stage":
+                vault.rename(old)
+                vault.mkdir()
+                (vault / "keep").touch()
             if a == dest.name and race == "move":
                 replace()
             move(src, a, dst, b)
@@ -509,28 +513,31 @@ class Recovery(ReleaseTest):
         errors = {(OSError, "read"): reads, (RuntimeError, "已变"): ("swap", "extra", "edit", "stage"),
                   (KeyboardInterrupt, "moved"): ("lost",)}
         for (error, reason), race in variants(errors):
-            staged = []
-            dest = self.dest = self.folder / str(race)
+            root = self.folder / str(race)
+            root.mkdir()
+            dest = self.dest = root / "out"
+            old, vault = root / "old", root / ".duankou-fixed"
             self.env["ARTIFACT_PATH"] = str(dest)
-            with patch("os.open", wraps=os.open, side_effect=fail), patch.object(scope, "rename_exclusive", rename):
-                self.reject("download", reason, error=error)
+            with patch("os.open", wraps=os.open, side_effect=fail), patch.object(scope, "rename_exclusive", rename), \
+                    patch("secrets.token_hex", return_value="fixed"):
+                self.reject(DOWNLOAD, reason, error=error)
             if race in ("read", "move", "swap"):
                 self.equal((dest / "keep").read_bytes(), b"new")
-                old.rename(self.folder / ("old-" + race))
                 continue
-            self.absent(self.dest)
+            self.absent(dest)
             if race == "stage":
-                self.true((staged[0].parent / "keep").is_file())
+                self.true((vault / "keep").is_file())
                 self.check_assets(old / "bundle")
-                old.rename(self.folder / "old-stage")
                 continue
-            private = gone if race == "gone" else staged[0]
-            self.true(private.is_dir())
-            if race == "lost":
-                self.check_assets(private)
-            if race == "extra":
-                self.true((private / "extra").exists())
-            self.run_op("download")
+            if race in ("lost", None):
+                self.absent(vault)
+            elif race == "extra":
+                self.true((vault / "bundle/extra").exists())
+            elif race == "edit":
+                self.equal((vault / "bundle" / first).read_bytes(), edit)
+            else:
+                self.check_assets(old)
+            self.run_op(DOWNLOAD)
             self.check_assets()
         self.one_put()
 
@@ -541,31 +548,31 @@ class Recovery(ReleaseTest):
             changed = meta | {k: "mismatch"}
             if missing:
                 del changed[k]
-            self.store.objects[KEY] = data, changed
-            with self.subTest(field=k, missing=missing):
-                self.reject("download", "元数据")
+            self.objects[KEY] = data, changed
+            with self.case((k, missing)):
+                self.reject(DOWNLOAD, "元数据")
             self.absent(self.dest)
 
     def test_unrelated_objects_can_coexist(self):
         unrelated = (KEY.replace(NAME, "other"), KEY.replace(SHA, "source"),
                      OTHER_RUN.replace(SHA, SHA + "-logs"), OTHER_RUN.replace(TAG, TAG + "0"))
-        self.store.objects.update(dict.fromkeys(unrelated))
+        self.objects.update(dict.fromkeys(unrelated))
         self.run_op("check")
         self.upload()
-        self.run_op("download")
-        self.one_put(reads=2)
+        self.run_op(DOWNLOAD)
+        self.one_put(2)
 
     def test_reject_conflicts_before_writing(self):
         for conflict in (KEY, OTHER_ATTEMPT, OTHER_RUN, OTHER_RUN.replace(SHA, OTHER_SHA),
                          KEY.replace(TAG, "v1.3.2"), KEY.replace(SHA, OTHER_SHA)):
-            with self.subTest(key=conflict):
-                self.conflict("check", "upload", key=conflict)
+            with self.case(key=conflict):
+                self.conflict("check", UPLOAD, key=conflict)
         self.false(self.store.puts)
         self.no_output()
 
     def test_competing_object_appears_during_readback(self):
-        with self.alter_read(lambda _: self.store.objects.update({OTHER_RUN: None})):
-            self.reject("upload", "冲突")
+        with self.alter_read(lambda _: self.objects.update({OTHER_RUN: None})):
+            self.reject(UPLOAD, "冲突")
         self.no_output()
         self.one_put()
 
@@ -579,31 +586,31 @@ class Recovery(ReleaseTest):
         cases.extend([end | {k: v}] for k, v in variants(bad))
         keys = ["0/1/other.zip"] + ["456/" + suffix for suffix in BAD_SUFFIXES]
         cases.extend(two_pages(PREFIX + "122/1/other.zip", PREFIX + key) for key in keys)
-        for pages, op in product(cases, ("check", "upload")):
+        for pages, op in product(cases, ("check", UPLOAD)):
             self.store = Store()
-            with self.subTest(op=op, pages=pages), self.pages(pages):
+            with self.case((op, pages)), self.pages(pages):
                 self.reject(op)
                 self.false(self.store.puts)
 
     def test_reject_later_prefix_change(self):
         self.upload()
         for key in OUTSIDE:
-            with self.subTest(key=key), self.pages(two_pages(KEY, key)):
-                self.reject("download", "范围", GITHUB_RUN_ATTEMPT="2")
-        self.equal(self.store.reads, [KEY])
+            with self.case(key), self.pages(two_pages(KEY, key)):
+                self.reject(DOWNLOAD, "范围", GITHUB_RUN_ATTEMPT="2")
+        self.one_put(1)
         self.absent(self.dest)
 
     def test_reject_digest_or_path_conflict(self):
         data, meta = self.upload()
-        self.store.objects[KEY] = data + b"changed", meta
-        self.reject("download", "摘要")
-        self.store.objects[KEY] = data, meta
-        self.reject("download", "元数据", EXPECTED_SHA256="0" * 64)
+        self.objects[KEY] = data + b"changed", meta
+        self.reject(DOWNLOAD, "摘要")
+        self.objects[KEY] = data, meta
+        self.reject(DOWNLOAD, "元数据", EXPECTED_SHA256="0" * 64)
         self.absent(self.dest)
         self.dest.mkdir()
         path = self.dest / "manifest.json"
         path.write_bytes(b"keep")
-        self.reject("download", error=FileExistsError)
+        self.reject(DOWNLOAD, error=FileExistsError)
         self.equal(path.read_bytes(), b"keep")
         self.one_put()
 
@@ -618,17 +625,17 @@ class Recovery(ReleaseTest):
                     archive.writestr(label, data)
             raw = bundle.getvalue()
             self.store.replace(raw, meta)
-            with self.subTest(name=name):
-                self.reject("download", EXPECTED_SHA256=sha(raw))
+            with self.case(name):
+                self.reject(DOWNLOAD, EXPECTED_SHA256=sha(raw))
             self.absent(self.dest)
 
     def no_upload(self, reason=None):
-        self.reject("upload", reason)
+        self.reject(UPLOAD, reason)
         self.false(self.store.puts)
 
     def test_build_proof_before_prepare(self):
         for proof in ("", "a" * 63, OTHER_SHA, "f" * 64):
-            with patch.dict(self.env, BUILD_ASSETS_SHA256=proof), self.subTest(proof=proof):
+            with patch.dict(self.env, BUILD_ASSETS_SHA256=proof), self.case(proof):
                 self.no_upload("构建摘要")
         name = "duankou-v1.3.1-source.zip"
         (self.source / name).write_bytes(b"other")
@@ -651,12 +658,12 @@ class Recovery(ReleaseTest):
 
     def test_precondition_race_never_replaces_an_object(self):
         def competing_write(**kw):
-            self.store.objects[KEY] = (b"keep", {})
+            self.objects[KEY] = (b"keep", {})
             return DEFAULT
 
         with self.watch("put_object", competing_write):
-            self.reject("upload", error=FileExistsError)
-        self.equal(self.store.objects[KEY], (b"keep", {}))
+            self.reject(UPLOAD, error=FileExistsError)
+        self.equal(self.objects[KEY], (b"keep", {}))
         self.one_put()
         self.no_output()
         self.false(self.store.reads)
@@ -664,9 +671,9 @@ class Recovery(ReleaseTest):
     def test_read_failures_deny_publish(self):
         self.upload()
         with self.alter_read(lambda r: r.update(ContentLength=r["ContentLength"] + 1)):
-            self.reject("download")
-        self.store.objects.clear()
-        self.reject("download", "缺失")
+            self.reject(DOWNLOAD)
+        self.objects.clear()
+        self.reject(DOWNLOAD, "缺失")
         self.absent(self.dest)
         self.one_put()
 
@@ -677,7 +684,7 @@ class Recovery(ReleaseTest):
 
     def test_extra_links_rejected_before_packaging(self):
         os.link(self.source / "SHA256SUMS", self.folder / "other")
-        self.reject("upload")
+        self.reject(UPLOAD)
         self.false(self.store.puts or self.outputs.exists())
 
     def test_unknown_names_never_opened(self):

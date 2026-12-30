@@ -57,10 +57,14 @@ class Inventory:
 
 
 class ArtifactTest(unittest.TestCase):
+    case = unittest.TestCase.subTest
     equal = unittest.TestCase.assertEqual
     false = unittest.TestCase.assertFalse
     true = unittest.TestCase.assertTrue
     raises = unittest.TestCase.assertRaises
+
+    def calls(self, mock, n):
+        self.equal(mock.call_count, n)
 
     def absent(self, path):
         self.false(path.exists())

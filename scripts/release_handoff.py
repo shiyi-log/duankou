@@ -1,7 +1,7 @@
 """One conditional write per key. The caller serializes releases and checks build history."""
 
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import hashlib
 from io import BytesIO
 import json
@@ -69,15 +69,13 @@ class Bundle:
         return f"{scope.PREFIX}{self.run}/{self.attempt}/duankou-{self.tag}-{self.revision}.zip"
 
     def metadata(self, checksum):
-        return {"repository": self.repository, "run": self.run, "attempt": self.attempt,
-                "tag": self.tag, "revision": self.revision, "sha256": checksum}
+        return asdict(self) | {"sha256": checksum}
 
 
 def identity(env):
     prefix = scope.run_prefix(env)
     op = env["ARTIFACT_OP"]
     tag, revision = env["RELEASE_TAG"], env["REVISION"]
-    repository = env["GITHUB_REPOSITORY_ID"]
     run, attempt = env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"]
     require(env["GITHUB_EVENT_NAME"] == "workflow_dispatch"
             and tag == "v" + scope.project_version() and revision == env["GITHUB_SHA"]
@@ -85,17 +83,16 @@ def identity(env):
     if op in ("release-recover", "release-download"):
         attempt = scope.original_attempt(env.get("ARTIFACT_ID", ""), prefix, attempt)
     require(attempt == "1", "重试与单次构建要求冲突，仅可重试发布原制品")
-    bundle = Bundle(repository, run, attempt, tag, revision)
+    bundle = Bundle(env["GITHUB_REPOSITORY_ID"], run, attempt, tag, revision)
     if op not in ("release-check", "release-prepare"):
         require(env.get("ARTIFACT_ID") == bundle.key and re.fullmatch("[0-9a-f]{64}", env.get("EXPECTED_SHA256", "")),
                 "缺少可信的原对象键或完整摘要")
     return bundle
 
 
-def inventory(store, bucket, bundle, *, present):
-    """Reject competing attempts."""
+def inventory(store, bundle, *, present):
     found = False
-    for key in scope.keys(store, bucket, scope.PREFIX):
+    for key in scope.keys(store, scope.BUCKET, scope.PREFIX):
         _, run, _, name = key.rsplit("/", 3)
         release = scope.RELEASE.fullmatch(name)
         if release and (run == bundle.run or release[1] == bundle.tag):
@@ -104,14 +101,14 @@ def inventory(store, bucket, bundle, *, present):
     return found
 
 
-def check_inventory(store, bucket, bundle, *, present, settling=False, interrupted=()):
+def check_inventory(store, bundle, interrupted, present=False, settling=False):
     # Restart an interrupted listing from page one. Only a lost PUT can settle.
     delays = (0, 1, 2, 4) if settling else (0, 1, 2)
     for delay in delays:
         if delay:
             sleep(delay)
         try:
-            found = inventory(store, bucket, bundle, present=present)
+            found = inventory(store, bundle, present=present)
         except interrupted:
             if delay == delays[-1]:
                 raise
@@ -123,25 +120,26 @@ def check_inventory(store, bucket, bundle, *, present, settling=False, interrupt
     raise RuntimeError("对象缺失")
 
 
+def read_file(root, name, before=None):
+    before = before or os.lstat(name, dir_fd=root)
+    require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1, "需要独立普通文件")
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+    with os.fdopen(fd, "rb") as stream:
+        require(samestat(before, os.fstat(fd)), "附件已替换")
+        data = stream.read()
+        now = os.lstat(name, dir_fd=root)
+        require(samestat(before, now) and now.st_ctime_ns == before.st_ctime_ns
+                and len(data) == before.st_size, "附件已变")
+        return data
+
+
 def pack(directory, bundle, expected):
-    require(directory.is_dir() and not directory.is_symlink(), "需要构建输出目录")
-    names = sorted(filenames(bundle.tag))
-    files = {}
+    names = filenames(bundle.tag)
     with ExitStack() as handles:
         root = scope.directory_fd(handles, directory)
-        require(sorted(os.listdir(root)) == names, "附件缺失或未知")
-        for name in names:
-            before = os.lstat(name, dir_fd=root)
-            require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1, "附件必须是独立普通文件")
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
-            with os.fdopen(fd, "rb") as stream:
-                require(samestat(before, os.fstat(fd)), "附件已替换")
-                files[name] = stream.read()
-                now = os.lstat(name, dir_fd=root)
-                require(samestat(before, now) and now.st_ctime_ns == before.st_ctime_ns
-                        and len(files[name]) == before.st_size, "附件已变")
-        require(sorted(os.listdir(root)) == names and
-                samestat(directory.lstat(), os.fstat(root)), "构建目录已变")
+        require(set(os.listdir(root)) == names, "附件缺失或未知")
+        files = {name: read_file(root, name) for name in names}
+        require(set(os.listdir(root)) == names and samestat(directory.lstat(), os.fstat(root)), "构建目录已变")
     verify(files, bundle.tag, bundle.revision)
     require(assets_digest(files, bundle.tag, bundle.revision) == expected, "构建摘要不符")
     result = BytesIO()
@@ -153,11 +151,11 @@ def pack(directory, bundle, expected):
     return result.getvalue()
 
 
-def read_zip(store, bucket, bundle, expected, interrupted):
+def read_zip(store, bundle, expected, interrupted):
     for attempt in range(3):
         body = None
         try:
-            response = store.get_object(Bucket=bucket, Key=bundle.key)
+            response = store.get_object(Bucket=scope.BUCKET, Key=bundle.key)
             body = response["Body"]
             require(response["Metadata"] == bundle.metadata(expected), "原对象来源或摘要元数据不符")
             data = body.read()
@@ -182,23 +180,20 @@ def unpack(data, bundle):
     return files
 
 
-def read_back(store, bucket, bundle, expected, interrupted, *, settling=False):
-    check_inventory(store, bucket, bundle, present=True, settling=settling, interrupted=interrupted)
-    # Only a lost PUT can still settle.
+def read_back(store, bundle, expected, interrupted, *, settling=False):
+    check_inventory(store, bundle, interrupted, present=True, settling=settling)
     errors = interrupted + (FileNotFoundError,) if settling else interrupted
-    files = unpack(read_zip(store, bucket, bundle, expected, errors), bundle)
-    check_inventory(store, bucket, bundle, present=True, interrupted=interrupted)
+    files = unpack(read_zip(store, bundle, expected, errors), bundle)
+    check_inventory(store, bundle, interrupted, present=True)
     return files
 
 
 def evidence(env, bundle, expected):
     with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-        print("artifact-id=" + bundle.key, file=output)
-        print("artifact-sha256=" + expected, file=output)
+        print(f"artifact-id={bundle.key}\nartifact-sha256={expected}", file=output)
 
 
 def local_bundle(env, bundle, store, interrupted):
-    """One preparation, at most one PUT."""
     name = f"duankou-{bundle.run}-{bundle.attempt}.zip"
     require(Path(env["RUNNER_TEMP"]).is_absolute(), "缺少受信临时目录")
     with ExitStack() as stack:
@@ -211,60 +206,86 @@ def local_bundle(env, bundle, store, interrupted):
                 os.fsync(output.fileno())
             return evidence(env, bundle, digest(data))
 
-        before = os.lstat(name, dir_fd=root)
-        require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1, "预备制品类型不符")
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
-        with os.fdopen(fd, "rb") as stream:
-            require(samestat(before, os.fstat(fd)), "预备制品已替换")
-            data = stream.read()
+        data = read_file(root, name)
         require(digest(data) == env["EXPECTED_SHA256"], "预备制品摘要不符")
         unpack(data, bundle)
-        check_inventory(store, env["ARTIFACT_BUCKET"], bundle, present=False, interrupted=interrupted)
+        check_inventory(store, bundle, interrupted)
         scope.new_file(root, name + ".used").close()
         return data
 
 
 def publish_directory(directory, files):
-    with ExitStack() as handles:
+    with ExitStack() as handles, ExitStack() as cleanup:
         parent = scope.directory_fd(handles, directory.parent)
-        # Only the trusted runner can rename entries inside this pinned directory.
         staging, vault, owner = scope.private_dir(handles, parent, ".duankou-")
+        dest, written = None, {}
+
+        def unchanged(key, partial=False):
+            fd, before = written[key]
+            now = os.lstat(key, dir_fd=dest)
+            return (samestat(now, before) and now.st_nlink == 1 and now.st_size == before.st_size
+                    and now.st_ctime_ns == before.st_ctime_ns and now.st_mtime_ns == before.st_mtime_ns
+                    and (now.st_size == len(files[key]) if not partial else
+                         os.pread(fd, len(files[key]) + 1, 0) == files[key][:now.st_size]))
+
+        def discard():
+            # Keep edited bundles.
+            if not samestat(os.lstat(staging, dir_fd=parent), owner):
+                return
+            if entries := os.listdir(vault):
+                if (entries != ["bundle"] or dest is None
+                        or not samestat(os.lstat("bundle", dir_fd=vault), os.fstat(dest))
+                        or set(os.listdir(dest)) != written.keys() or not all(unchanged(k, True) for k in written)):
+                    return
+                for key in written:
+                    if not unchanged(key, True):
+                        return
+                    os.unlink(key, dir_fd=dest)
+                os.rmdir("bundle", dir_fd=vault)
+            scope.remove_empty(parent, staging, owner)
+
+        cleanup.callback(discard)
         os.mkdir("bundle", 0o700, dir_fd=vault)
         dest = scope.directory_fd(handles, Path("bundle"), vault)
-        written = {}
         for name, data in files.items():
-            with scope.new_file(dest, name) as output:
+            output = handles.enter_context(scope.new_file(dest, name))
+            fd = output.fileno()
+            try:
                 require(output.write(data) == len(data), "附件写入不完整")
                 output.flush()
-                written[name] = os.fstat(output.fileno())
+            finally:
+                written[name] = fd, os.fstat(fd)
 
         def check_files(name):
-            for key, expected in written.items():
-                current = os.lstat(key, dir_fd=dest)
-                require(samestat(current, expected) and current.st_size == len(files[key])
-                        and current.st_ctime_ns == expected.st_ctime_ns
-                        and current.st_mtime_ns == expected.st_mtime_ns, "发行附件已变")
             root = scope.local_path(directory.parent / name)
-            require(set(os.listdir(dest)) == set(files)
-                    and samestat(root.lstat(), os.fstat(dest)), "发行目录已变")
+            require(samestat(root.lstat(), os.fstat(dest)) and set(os.listdir(dest)) == files.keys()
+                    and all(map(unchanged, written)), "发行目录或附件已变")
 
         def verify_dir(name):
             check_files(name)
-            for key, expected in written.items():
-                fd = os.open(key, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dest)
-                with os.fdopen(fd, "rb") as stream:
-                    require(samestat(os.fstat(fd), expected) and stream.read() == files[key],
-                            "发行附件回读失败")
+            for key, data in files.items():
+                require(read_file(dest, key, written[key][1]) == data, "发行附件回读失败")
             check_files(name)
 
         verify_dir(Path(staging) / "bundle")
+        removing = False
         try:
             scope.rename_exclusive(vault, "bundle", parent, directory.name)
-            require(samestat(os.lstat(staging, dir_fd=parent), owner), "暂存目录已变")
             verify_dir(directory.name)
+            require(samestat(os.lstat(staging, dir_fd=parent), owner), "暂存目录已变")
+            removing = True
+            scope.remove_empty(parent, staging, owner)
+            check_files(directory.name)
+            cleanup.pop_all()
         except BaseException:
-            # Quarantine our directory only. Restore a replacement caught during rename.
+            # Restore a replacement caught during rename.
             owned = os.fstat(dest)
+            try:
+                current = samestat(os.lstat(staging, dir_fd=parent), owner)
+            except FileNotFoundError:
+                removing, current = True, False
+            if removing and not current:
+                staging, vault, owner = scope.private_dir(handles, parent, ".duankou-")
             try:
                 if samestat(os.lstat(directory.name, dir_fd=parent), owned):
                     scope.rename_exclusive(parent, directory.name, vault, "bundle")
@@ -277,21 +298,20 @@ def publish_directory(directory, files):
 
 def run(store, env, uncertain, interrupted):
     bundle = identity(env)
-    bucket = env["ARTIFACT_BUCKET"]
     op = env["ARTIFACT_OP"]
     if op == "release-check":
-        check_inventory(store, bucket, bundle, present=False, interrupted=interrupted)
+        check_inventory(store, bundle, interrupted)
         return
     if op == "release-recover":
         require(env.get("WRITE_STATE") == "success", "缺少原构建写入状态")
         expected = env["EXPECTED_SHA256"]
-        read_back(store, bucket, bundle, expected, interrupted, settling=True)
+        read_back(store, bundle, expected, interrupted, settling=True)
         return evidence(env, bundle, expected)
     if op == "release-download":
         directory = scope.local_path(env["ARTIFACT_PATH"])
         if directory.exists():
             raise FileExistsError(directory)
-        files = read_back(store, bucket, bundle, env["EXPECTED_SHA256"], interrupted)
+        files = read_back(store, bundle, env["EXPECTED_SHA256"], interrupted)
         return publish_directory(directory, files)
 
     require(op in ("release-prepare", "release-stage", "release-upload") and env["ARTIFACT_DAYS"] == "30",
@@ -302,14 +322,13 @@ def run(store, env, uncertain, interrupted):
     expected = env["EXPECTED_SHA256"]
     settling = False
     try:
-        store.put_object(Bucket=bucket, Key=bundle.key, Body=data, IfNoneMatch="*",
+        store.put_object(Bucket=scope.BUCKET, Key=bundle.key, Body=data, IfNoneMatch="*",
                          Metadata=bundle.metadata(expected), Tagging="retention=30",
                          ServerSideEncryption="AES256", ChecksumAlgorithm="SHA256")
     except uncertain + interrupted:
         settling = True
         print("未收到上传回执，只读核验本次构建的原对象")
     if op == "release-stage":
-        # The runner records the outcome.
         return
-    read_back(store, bucket, bundle, expected, interrupted, settling=settling)
+    read_back(store, bundle, expected, interrupted, settling=settling)
     evidence(env, bundle, expected)
