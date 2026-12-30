@@ -235,18 +235,18 @@ def receipt(c):
     if ((pr["headRefOid"], pr["baseRefOid"]) != (c.head, c.base)
             or pr["isDraft"] is not False or pr["state"] != "OPEN"):
         raise UnclearBinding("摘要对应的 PR 已变")
-    merge = pr["potentialMergeCommit"]
-    if not merge or not merge.get("oid"):
-        # GitHub 正在重算合并性，暂不放行，也没有证据重置原候选的审查时间。
-        return "pending", None
-    if merge["oid"] != c.merge:
-        raise UnclearBinding("摘要与 PR 详情中的候选不一致")
     # 源分支退回同一提交时，其状态历史看不到中间提交。用 PR 时间线补足时效证据。
     events = pr["timelineItems"]["nodes"]
     forces = pr["lastForce"]["nodes"]
     require(all(type(items) is list and len(items) <= 1 for items in (events, forces)), "PR 时间线不完整")
     # REST 保留原作者。GraphQL 还需确认最后编辑者和正文。
     pending = ("pending", Evidence(0, "", "", events, forces))
+    merge = pr["potentialMergeCommit"]
+    if not merge or not merge.get("oid"):
+        # 合并性重算不允许放行，但不能丢失已确认源提交的返回时间线。
+        return pending
+    if merge["oid"] != c.merge:
+        raise UnclearBinding("摘要与 PR 详情中的候选不一致")
     node = result["data"].get("node")
     if not report or not node or node["isMinimized"] is not False or node["body"] != report["body"]:
         return pending
@@ -537,6 +537,9 @@ def retire(pr, observed=None, *, replacement=None, confirmed=(), moves=0):
         if moves and not replacement:
             retire_replacement(key, current, from_list, last, old, confirmed)
             return
+        # 列表仍为草稿时，详情可能已确认同一源提交的首个待审候选。
+        if not replacement and not from_list:
+            observed = confirmed_candidate(current) or observed
         first = (last is None and observed is not None and observed.number == n
                  and observed.base == base and observed.head == head)
         if first or (old and (not replacement or old.number == n)):
@@ -626,6 +629,7 @@ def retire_previous(pr):
     require(re.fullmatch("[0-9a-f]{40}", source), "无效提交")
     cursors = {"commits": None, "pushes": None}
     checked = set()
+    observed = None
     for _ in range(1000):
         data = call("graphql", {"query": PRIOR, "variables": dict(cursors, number=n)})
         require(not data.get("errors"), "无法查询旧提交")
@@ -649,9 +653,13 @@ def retire_previous(pr):
                 last = latest(key)
                 old = previous_candidate(head, base, last)
                 if old and old.number == n and last["state"] == "success":
-                    current, _ = revocation_view(pr)
+                    current, from_list = revocation_view(pr)
                     require(current["head"]["sha"] == source, "撤销期间源提交已变")
                     revoke(key, current, last, shared_pending(head))
+                    seen = None if from_list else confirmed_candidate(current)
+                    if seen:
+                        require(observed in (None, seen), "清理历史期间候选已变")
+                        observed = seen
             info = page["pageInfo"]
             if info["hasNextPage"]:
                 require(info["endCursor"] and info["endCursor"] != cursor, "旧提交分页异常")
@@ -659,7 +667,7 @@ def retire_previous(pr):
             else:
                 del cursors[field]
         if not cursors:
-            return
+            return observed
     raise ValueError("旧提交过多")
 
 
@@ -703,7 +711,7 @@ def main():
     for pr in pulls:
         n = pr["number"]
         try:
-            retire_previous(pr)
+            prior = retire_previous(pr)
         except Exception as error:
             failed = True
             print(f"PR #{n} 无法确认旧提交 ({type(error).__name__})", file=sys.stderr)
@@ -714,16 +722,18 @@ def main():
             continue
         if not eligible(pr):
             try:
-                retire(pr)
+                retire(pr, prior)
             except Exception as error:
                 failed = True
                 print(f"PR #{n} 无法核对旧绑定 ({type(error).__name__})", file=sys.stderr)
             continue
         listed = listed_candidate(pr)
-        observed = None
+        observed = prior
         try:
             require_unique(sum(p["head"]["sha"] == pr["head"]["sha"] for p in pulls) == 1)
             observed = candidate(n)
+            if prior and prior != observed:
+                raise CandidateChanged("历史清理后候选已变", prior)
             if listed is not None and listed != observed:
                 raise UnconfirmedCandidate(pr)
             outcome = reconcile(n, pr["head"]["sha"], observed=observed)
