@@ -7,6 +7,7 @@ IfNoneMatch protects an individual key, not different runs of the same tag.
 from contextlib import ExitStack
 from dataclasses import dataclass
 from io import BytesIO
+import json
 import os
 from pathlib import Path
 import re
@@ -16,7 +17,18 @@ from time import sleep
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from scripts import artifact_scope as scope
-from scripts.release import digest, filenames, require, verify
+from scripts.release import digest, filenames, require, verify as verify_release
+
+
+def verify(files, tag, revision):
+    # Keep transport validation independent of the current publisher.
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        require(len(fields) == len(pairs), "发行清单包含重复字段")
+        return fields
+
+    json.loads(files["manifest.json"], object_pairs_hook=unique_fields)
+    verify_release(files, tag, revision)
 
 
 @dataclass(frozen=True)
