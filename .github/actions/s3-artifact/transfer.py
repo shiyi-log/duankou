@@ -3,9 +3,10 @@ from contextlib import ExitStack
 import errno
 import fnmatch
 import glob
-import hashlib
+from hashlib import sha256
 import os
 from pathlib import Path
+from os.path import samestat
 import re
 import secrets
 import shutil
@@ -28,9 +29,14 @@ env = os.environ
 TRANSPORT_ERRORS = (TimeoutError, ConnectionError)
 
 
+def check(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
 def hash_stream(source):
     source.seek(0)
-    checksum = hashlib.sha256()
+    checksum = sha256()
     for chunk in iter(lambda: source.read(1024 * 1024), b""):
         checksum.update(chunk)
     source.seek(0)
@@ -50,8 +56,7 @@ def files(paths):
         if not line.strip():
             continue
         path = Path(line.strip()).absolute()
-        if not path.is_relative_to(PROJECT):
-            raise ValueError("Outside checkout")
+        check(path.is_relative_to(PROJECT), "Outside checkout")
         scope.local_path(path)
         if glob.has_magic(str(path.parent)):
             raise ValueError("Only filename globs are supported")
@@ -101,20 +106,18 @@ def add_input(archive, path, relative, expected):
         before = os.fstat(fd)
         if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
             raise ValueError("Expected regular input with a single link")
-        checksum = hashlib.sha256()
+        checksum = sha256()
         tail = b""
         with archive.open(relative, "w", force_zip64=before.st_size >= zipfile.ZIP64_LIMIT) as target:
             for chunk in iter(lambda: source.read(1024 * 1024), b""):
                 window = tail + chunk
-                if ARMOR_MARKER in window:
-                    raise ValueError("Unexpected armored input")
+                check(ARMOR_MARKER not in window, "Unexpected armored input")
                 tail = window[-(len(ARMOR_MARKER) - 1):]
                 checksum.update(chunk)
                 target.write(chunk)
-        if checksum.hexdigest() != expected:
-            raise ValueError("Unapproved content")
+        check(checksum.hexdigest() == expected, "Unapproved content")
         after = os.fstat(fd)
-        if (not os.path.samestat(before, scope.local_path(path).lstat())
+        if (not samestat(before, scope.local_path(path).lstat())
                 or before.st_ctime_ns != after.st_ctime_ns or before.st_size != source.tell()):
             raise ValueError("Changed input during packaging")
 
@@ -142,12 +145,11 @@ def provenance(attempt):
 def verify_upload(response, expected, size):
     body = response["Body"]
     try:
-        if response.get("Metadata") != expected:
-            raise ValueError("Upload metadata mismatch")
+        check(response.get("Metadata") == expected, "Upload metadata mismatch")
         length = response.get("ContentLength")
         if type(length) is not int or length != size or not length:
             raise ValueError("Upload length mismatch")
-        checksum = hashlib.sha256()
+        checksum = sha256()
         received = 0
         while True:
             chunk = body.read(1024 * 1024)
@@ -194,8 +196,7 @@ def send_bundle(s3, bucket, prefix, archive, uncertain, interrupted):
         raise ValueError("Reserved release name")
     key = prefix + env["GITHUB_RUN_ATTEMPT"] + "/" + name + ".zip"
     days = int(env["ARTIFACT_DAYS"])
-    if days not in (1, 3, 7, 14, 30, 90):
-        raise ValueError("Unsupported retention period")
+    check(days in (1, 3, 7, 14, 30, 90), "Unsupported retention period")
     level = int(env["ARTIFACT_LEVEL"])
     method = zipfile.ZIP_DEFLATED if level else zipfile.ZIP_STORED
     approved = {}
@@ -207,8 +208,7 @@ def send_bundle(s3, bucket, prefix, archive, uncertain, interrupted):
     with zipfile.ZipFile(archive, "w", method, compresslevel=level) as z:
         for f, relative in files(env["ARTIFACT_PATH"]):
             expected = approved.pop(f.relative_to(PROJECT).as_posix(), None)
-            if not expected:
-                raise ValueError("Unapproved input")
+            check(expected, "Unapproved input")
             add_input(z, f, relative, expected)
         if approved:
             raise ValueError("Missing approved inputs")
@@ -258,8 +258,7 @@ def select(objects, prefix, attempt, name, pattern, exact):
 def stage_archive(archive, root, private, source, staged, folders, cleanup):
     with zipfile.ZipFile(archive) as z:
         entries = z.infolist()
-        if not entries:
-            raise ValueError("Empty artifact archive")
+        check(entries, "Empty artifact archive")
         for entry in entries:
             parts = member_parts(scope.member_name(entry))
             target = scope.local_path(root.joinpath(*parts))
@@ -271,9 +270,9 @@ def stage_archive(archive, root, private, source, staged, folders, cleanup):
                 raise FileExistsError("Artifact output already exists")
             pending = str(len(staged))
             with z.open(entry) as src, scope.new_file(source, pending) as dst:
-                identity = os.fstat(dst.fileno())
-                cleanup.callback(discard_staging, source, pending, identity, source)
-                checksum = hashlib.sha256()
+                inode = os.fstat(dst.fileno())
+                cleanup.callback(discard_staging, source, pending, inode, source)
+                checksum = sha256()
 
                 def write(chunk):
                     checksum.update(chunk)
@@ -281,7 +280,7 @@ def stage_archive(archive, root, private, source, staged, folders, cleanup):
                         raise OSError("Short staging write")
 
                 shutil.copyfileobj(src, SimpleNamespace(write=write))
-            staged[target] = pending, identity, entry.file_size, checksum.digest()
+            staged[target] = pending, inode, entry.file_size, checksum.digest()
 
 
 def private_dir(handles, root):
@@ -296,19 +295,18 @@ def private_dir(handles, root):
 
 
 def remove_empty(root, name, info):
-    if not os.path.samestat(os.lstat(name, dir_fd=root), info):
-        raise ValueError("Quarantine changed")
+    check(samestat(os.lstat(name, dir_fd=root), info), "Quarantine changed")
     os.rmdir(name, dir_fd=root)
 
 
 def verify(parent, name, item, handles, links=1):
-    _, identity, size, expected = item
+    _, inode, size, expected = item
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
     handles.callback(os.close, fd)
     before = os.fstat(fd)
-    if not os.path.samestat(before, identity) or before.st_size != size or before.st_nlink != links:
+    if not samestat(before, inode) or before.st_size != size or before.st_nlink != links:
         raise ValueError("Changed output file")
-    checksum = hashlib.sha256()
+    checksum = sha256()
     while chunk := os.read(fd, min(size + 1, 1024 * 1024)):
         checksum.update(chunk)
         size -= len(chunk)
@@ -317,38 +315,38 @@ def verify(parent, name, item, handles, links=1):
     return before
 
 
-def undo_output(parent, name, identity, quarantine, directory=False, item=None):
+def undo_output(parent, name, inode, holding, directory=False, item=None):
     held = secrets.token_hex(16)
     try:
-        if not os.path.samestat(os.stat(name, dir_fd=parent, follow_symlinks=False), identity):
+        if not samestat(os.stat(name, dir_fd=parent, follow_symlinks=False), inode):
             return
-        if quarantine is None:
+        if holding is None:
             raise RuntimeError("Rollback unavailable: output still present")
-        scope.rename_exclusive(parent, name, quarantine, held)
+        scope.rename_exclusive(parent, name, holding, held)
     except FileNotFoundError:
         try:
             current = os.lstat(name, dir_fd=parent)
         except FileNotFoundError:
             return
-        if os.path.samestat(current, identity):
+        if samestat(current, inode):
             raise RuntimeError("Rollback failed: output still present")
         return
     removed = False
     try:
-        info = os.lstat(held, dir_fd=quarantine)
-        if os.path.samestat(info, identity):
+        info = os.lstat(held, dir_fd=holding)
+        if samestat(info, inode):
             # An in-place edit keeps the inode. Restore it on any uncertainty.
             if item:
                 with ExitStack() as handles:
-                    verify(quarantine, held, item, handles, info.st_nlink)
-            (os.rmdir if directory else os.unlink)(held, dir_fd=quarantine)
+                    verify(holding, held, item, handles, info.st_nlink)
+            (os.rmdir if directory else os.unlink)(held, dir_fd=holding)
             removed = True
     except OSError as error:
         if not directory or error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
             raise
     finally:
         if not removed:
-            scope.rename_exclusive(quarantine, held, parent, name)
+            scope.rename_exclusive(holding, held, parent, name)
 
 
 def discard_staging(*args):
@@ -359,22 +357,22 @@ def discard_staging(*args):
         raise
 
 
-def commit_download(dest, root, source, staged, cleanup, staging, private, quarantine, guard):
+def commit_download(dest, root, source, staged, cleanup, staging, private, holding, guard):
     folders = {}
 
     def rearm():
         # rmdir may have succeeded before raising. Reuse only a live binding.
-        nonlocal quarantine
-        name, info = private, os.fstat(quarantine)
-        previous, quarantine = quarantine, None
+        nonlocal holding
+        name, info = private, os.fstat(holding)
+        previous, holding = holding, None
         try:
-            same = os.path.samestat(os.lstat(name, dir_fd=root), info)
+            same = samestat(os.lstat(name, dir_fd=root), info)
         except FileNotFoundError:
             same = False
         if same:
-            quarantine = previous
+            holding = previous
         else:
-            name, quarantine, info = private_dir(guard, root)
+            name, holding, info = private_dir(guard, root)
         guard.callback(remove_empty, root, name, info)
 
     def open_parent(path, create=False):
@@ -396,21 +394,20 @@ def commit_download(dest, root, source, staged, cleanup, staging, private, quara
                         try:
                             scope.rename_exclusive(source, tmp, fd, part)
                         except BaseException:
-                            undo_output(source, tmp, info, quarantine, True)
+                            undo_output(source, tmp, info, holding, True)
                             raise
                         folders[folder] = info
                 child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
                 os.close(fd)
                 fd = child
                 info = os.fstat(fd)
-                if not os.path.samestat(folders.setdefault(folder, info), info):
-                    raise ValueError("Changed output directory")
+                check(samestat(folders.setdefault(folder, info), info), "Changed output directory")
             return fd
         except BaseException:
             os.close(fd)
             raise
 
-    def undo(path, identity, directory=False):
+    def undo(path, inode, directory=False):
         try:
             fd = open_parent(path)
         except ValueError:
@@ -420,13 +417,13 @@ def commit_download(dest, root, source, staged, cleanup, staging, private, quara
                 return
             raise
         try:
-            undo_output(fd, path.name, identity, quarantine, directory, staged.get(dest / path))
+            undo_output(fd, path.name, inode, holding, directory, staged.get(dest / path))
         finally:
             os.close(fd)
 
     with ExitStack() as rollback:
         for target, item in staged.items():
-            pending, identity, _, _ = item
+            pending, inode, _, _ = item
             relative = target.relative_to(dest)
             with ExitStack() as handles:
                 fd = open_parent(relative, create=True)
@@ -437,15 +434,15 @@ def commit_download(dest, root, source, staged, cleanup, staging, private, quara
                 def undo_link():
                     # Even if link raised, it may have linked a swapped entry.
                     # Require both names to identify that entry before rollback.
-                    linked = identity
+                    linked = inode
                     try:
                         current = os.lstat(pending, dir_fd=source)
-                        if os.path.samestat(current, os.lstat(target.name, dir_fd=fd)):
+                        if samestat(current, os.lstat(target.name, dir_fd=fd)):
                             linked = current
                     except OSError:
                         pass
-                    undo_output(fd, target.name, linked, quarantine,
-                                item=item if os.path.samestat(linked, identity) else None)
+                    undo_output(fd, target.name, linked, holding,
+                                item=item if samestat(linked, inode) else None)
 
                 try:
                     os.link(pending, target.name, src_dir_fd=source, dst_dir_fd=fd, follow_symlinks=False)
@@ -455,20 +452,17 @@ def commit_download(dest, root, source, staged, cleanup, staging, private, quara
                     undo_link()
                     raise
                 try:
-                    if not os.path.samestat(os.lstat(pending, dir_fd=source), identity):
-                        raise ValueError("Staging changed during link")
+                    check(samestat(os.lstat(pending, dir_fd=source), inode), "Staging changed during link")
                     verify(fd, target.name, item, handles, links=2)
-                    if not os.path.samestat(scope.local_path(target).lstat(), identity):
-                        raise ValueError("Redirected output path")
+                    check(samestat(scope.local_path(target).lstat(), inode), "Redirected output path")
                 except BaseException:
                     undo_link()
                     raise
-                rollback.callback(undo, relative, identity)
+                rollback.callback(undo, relative, inode)
         # Unlinking staged names changes ctime. Verify the final files after
         # cleanup, while rollback is still armed and root is still open.
-        for pending, identity, _, _ in staged.values():
-            if not os.path.samestat(os.lstat(pending, dir_fd=source), identity):
-                raise ValueError("Changed staged file")
+        for pending, inode, _, _ in staged.values():
+            check(samestat(os.lstat(pending, dir_fd=source), inode), "Changed staged file")
         cleanup.close()
         try:
             os.lstat(staging.name, dir_fd=root)
@@ -486,7 +480,7 @@ def commit_download(dest, root, source, staged, cleanup, staging, private, quara
                 verified[target] = verify(parent, target.name, item, handles)
         for target, before in verified.items():
             current = scope.local_path(target).lstat()
-            if not os.path.samestat(before, current) or current.st_ctime_ns != before.st_ctime_ns:
+            if not samestat(before, current) or current.st_ctime_ns != before.st_ctime_ns:
                 raise ValueError("Changed output path")
         rollback.pop_all()
 
@@ -512,8 +506,7 @@ def download(s3, bucket, prefix, tmp):
         staging = None
         for label, key in objects.items():
             info = s3.head_object(Bucket=bucket, Key=key).get("Metadata") or {}
-            if not re.fullmatch(r"[a-f0-9]{64}", info.get("sha256", "")):
-                raise ValueError("Missing or invalid SHA-256 metadata")
+            check(re.fullmatch(r"[a-f0-9]{64}", info.get("sha256", "")), "Missing or invalid SHA-256 metadata")
             attempt = scope.original_attempt(key, prefix, env["GITHUB_RUN_ATTEMPT"])
             expected = dict(provenance(attempt), sha256=info["sha256"], upload=info.get("upload"))
             if info != expected or not re.fullmatch("[0-9a-f]{32}", info.get("upload") or ""):
@@ -522,19 +515,18 @@ def download(s3, bucket, prefix, tmp):
                 raise ValueError("Unexpected artifact checksum")
             with tempfile.TemporaryFile(dir=tmp) as archive:
                 s3.download_fileobj(bucket, key, archive)
-                if hash_stream(archive) != info.get("sha256"):
-                    raise ValueError("Artifact checksum mismatch")
+                check(hash_stream(archive) == info.get("sha256"), "Artifact checksum mismatch")
                 if staging is None:
                     root = scope.directory_fd(handles, dest, create=True)
                     # Reserve rollback space before exposing any output.
-                    private, quarantine, owner = private_dir(handles, root)
+                    private, holding, owner = private_dir(handles, root)
                     guard.callback(remove_empty, root, private, owner)
                     tmp_name, source, info = private_dir(handles, root)
                     staging = dest / tmp_name
-                    cleanup.callback(discard_staging, root, tmp_name, info, quarantine, True)
+                    cleanup.callback(discard_staging, root, tmp_name, info, holding, True)
                 stage_archive(archive, dest if flat else dest / label, (staging, dest / private),
                               source, staged, folders, cleanup)
-        commit_download(dest, root, source, staged, cleanup, staging, private, quarantine, guard)
+        commit_download(dest, root, source, staged, cleanup, staging, private, holding, guard)
     print(f"Downloaded and verified: {len(objects)}")
 
 
@@ -561,8 +553,7 @@ def main():
     from botocore.config import Config
     from botocore.exceptions import (ConnectionClosedError, ConnectTimeoutError, EndpointConnectionError,
                                      IncompleteReadError, ReadTimeoutError, ResponseStreamingError)
-    if not all(env.get(k) for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")):
-        raise ValueError("Missing temporary AWS credentials")
+    check(all(env.get(k) for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")), "Missing temporary AWS credentials")
 
     def client(attempts):
         retries = {"mode": "standard", "total_max_attempts": attempts}
@@ -670,8 +661,7 @@ def run(s3, uncertain=TRANSPORT_ERRORS, interrupted=TRANSPORT_ERRORS):
     if op in RELEASE_IO + ("release-check", "release-prepare"):
         return release_handoff.run(s3, env, uncertain, interrupted)
     bucket = scope.BUCKET
-    if op not in ("upload", "download", "check-new"):
-        raise ValueError("Invalid artifact operation")
+    check(op in ("upload", "download", "check-new"), "Invalid artifact operation")
     if op == "check-new":
         suffix = "/" + scope.check_name(env["ARTIFACT_NAME"]) + ".zip"
         for key in scope.keys(s3, bucket, scope.PREFIX):

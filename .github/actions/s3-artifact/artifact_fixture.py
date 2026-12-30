@@ -57,6 +57,14 @@ class Inventory:
 
 
 class ArtifactTest(unittest.TestCase):
+    equal = unittest.TestCase.assertEqual
+    false = unittest.TestCase.assertFalse
+    true = unittest.TestCase.assertTrue
+    raises = unittest.TestCase.assertRaises
+
+    def absent(self, path):
+        self.false(path.exists())
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -80,11 +88,11 @@ class ArtifactTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def intercept(self, method, effect):
+    def watch(self, method, effect):
         return patch.object(self.store, method, wraps=getattr(self.store, method), side_effect=effect)
 
     def reader(self, effect=None):
-        return self.intercept("get_object", effect)
+        return self.watch("get_object", effect)
 
     def alter_read(self, change):
         get = self.store.get_object
@@ -96,22 +104,22 @@ class ArtifactTest(unittest.TestCase):
 
         return self.reader(changed)
 
-    def assertNoReceipt(self):
-        self.assertFalse(self.outputs.exists())
+    def no_output(self):
+        self.absent(self.outputs)
 
-    def expect_error(self, error, reason=None):
-        return self.assertRaisesRegex(error, reason) if reason else self.assertRaises(error)
+    def expect(self, error, reason=None):
+        return self.assertRaisesRegex(error, reason) if reason else self.raises(error)
 
-    def mock_pages(self, pages):
+    def pages(self, pages):
         return patch.object(self.store, "paginate", return_value=pages)
 
     @contextmanager
-    def rejected_before_request(self, error=ValueError, reason=None, *, store=None):
+    def before_request(self, error=ValueError, reason=None, *, store=None):
         if store is None:
             store = Mock(spec=type(self.store))
-        with patch.object(self, "store", store), self.expect_error(error, reason):
+        with patch.object(self, "store", store), self.expect(error, reason):
             yield store
-        self.assertEqual(store.mock_calls, [])
+        self.equal(store.mock_calls, [])
 
     def check_scope(self, *operations):
         changes = dict(ARTIFACT_BUCKET="legacy-bucket", ARTIFACT_REGION="us-east-1",
@@ -120,6 +128,6 @@ class ArtifactTest(unittest.TestCase):
                        GITHUB_RUN_ID="../456", GITHUB_RUN_ATTEMPT="0", GITHUB_SHA="a" * 39)
         for op, (field, value) in product(operations, changes.items()):
             with self.subTest(op=op, field=field), patch.dict(self.env, {field: value, "ARTIFACT_OP": op}):
-                with self.rejected_before_request(store=Mock()) as store:
+                with self.before_request(store=Mock()) as store:
                     transfer.run(store)
-        self.assertNoReceipt()
+        self.no_output()

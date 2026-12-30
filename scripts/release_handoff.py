@@ -1,14 +1,12 @@
-"""One conditional write, then read-only verification of the exact release bundle.
-
-The caller must serialize releases and check build history before building.
-IfNoneMatch protects an individual key, not different runs of the same tag.
-"""
+"""One conditional write per key. The caller serializes releases and checks build history."""
 
 from contextlib import ExitStack
 from dataclasses import dataclass
+import hashlib
 from io import BytesIO
 import json
 import os
+from os.path import samestat
 from pathlib import Path
 import re
 import secrets
@@ -17,18 +15,45 @@ from time import sleep
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from scripts import artifact_scope as scope
-from scripts.release import digest, filenames, require, verify as verify_release
+from scripts.release import digest, filenames, names, require, verify as verify_release
 
 
 def verify(files, tag, revision):
-    # Keep transport validation independent of the current publisher.
     def unique_fields(pairs):
         fields = dict(pairs)
         require(len(fields) == len(pairs), "发行清单包含重复字段")
         return fields
 
-    json.loads(files["manifest.json"], object_pairs_hook=unique_fields)
+    doc = json.loads(files["manifest.json"], object_pairs_hook=unique_fields)
     verify_release(files, tag, revision)
+    package, _ = names(tag)
+    item = doc["assets"]["python"]
+    checks = doc["checksums"]
+    require(set(doc) == set("schemaVersion project repository version tag revision releaseId publishedAt "
+                                 "draft prerelease channel verificationSource assets checksums".split())
+            and type(doc["schemaVersion"]) is int and doc["schemaVersion"] == 1
+            and doc["releaseId"] == "duankou-" + tag and doc["channel"] == "stable"
+            and doc["verificationSource"] == "heyue-release-storage"
+            and re.fullmatch(r"[0-9]{4}(-[0-9]{2}){2}T[0-9]{2}(:[0-9]{2}){2}Z", doc["publishedAt"])
+            and set(doc["assets"]) == {"python"} and set(item) == {"name", "size", "path", "sha256"}
+            and type(item["size"]) is int and item["path"] == package
+            and set(checks) == {"name", "entries", "sha256"} and checks["name"] == "SHA256SUMS",
+            "发行清单格式不符")
+
+
+def assets_digest(files, tag, revision):
+    checksum = hashlib.sha256(b"duankou-release-assets-v1\0")
+
+    def add(value):
+        checksum.update(len(value).to_bytes(8, "big"))
+        checksum.update(value)
+
+    add(tag.encode("ascii"))
+    add(revision.encode("ascii"))
+    for name in sorted(files):
+        add(name.encode("ascii"))
+        add(files[name])
+    return checksum.hexdigest()
 
 
 @dataclass(frozen=True)
@@ -98,7 +123,7 @@ def check_inventory(store, bucket, bundle, *, present, settling=False, interrupt
     raise RuntimeError("对象缺失")
 
 
-def pack(directory, bundle):
+def pack(directory, bundle, expected):
     require(directory.is_dir() and not directory.is_symlink(), "需要构建输出目录")
     names = sorted(filenames(bundle.tag))
     files = {}
@@ -110,14 +135,15 @@ def pack(directory, bundle):
             require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1, "附件必须是独立普通文件")
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
             with os.fdopen(fd, "rb") as stream:
-                require(os.path.samestat(before, os.fstat(fd)), "附件已替换")
+                require(samestat(before, os.fstat(fd)), "附件已替换")
                 files[name] = stream.read()
                 now = os.lstat(name, dir_fd=root)
-                require(os.path.samestat(before, now) and now.st_ctime_ns == before.st_ctime_ns
+                require(samestat(before, now) and now.st_ctime_ns == before.st_ctime_ns
                         and len(files[name]) == before.st_size, "附件已变")
         require(sorted(os.listdir(root)) == names and
-                os.path.samestat(directory.lstat(), os.fstat(root)), "构建目录已变")
+                samestat(directory.lstat(), os.fstat(root)), "构建目录已变")
     verify(files, bundle.tag, bundle.revision)
+    require(assets_digest(files, bundle.tag, bundle.revision) == expected, "构建摘要不符")
     result = BytesIO()
     with ZipFile(result, "w", compression=ZIP_DEFLATED) as archive:
         # Bind the pinned digest to this PUT even for identical concurrent builds.
@@ -179,7 +205,7 @@ def local_bundle(env, bundle, store, interrupted):
     with ExitStack() as stack:
         root = scope.directory_fd(stack, scope.local_path(env["RUNNER_TEMP"]))
         if env["ARTIFACT_OP"] == "release-prepare":
-            data = pack(scope.local_path(env["ARTIFACT_PATH"]), bundle)
+            data = pack(scope.local_path(env["ARTIFACT_PATH"]), bundle, env.get("BUILD_ASSETS_SHA256"))
             with scope.new_file(root, name) as output:
                 require(output.write(data) == len(data), "预备制品写入不完整")
                 output.flush()
@@ -190,7 +216,7 @@ def local_bundle(env, bundle, store, interrupted):
         require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1, "预备制品类型不符")
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
         with os.fdopen(fd, "rb") as stream:
-            require(os.path.samestat(before, os.fstat(fd)), "预备制品已替换")
+            require(samestat(before, os.fstat(fd)), "预备制品已替换")
             data = stream.read()
         require(digest(data) == env["EXPECTED_SHA256"], "预备制品摘要不符")
         unpack(data, bundle)
@@ -233,19 +259,19 @@ def run(store, env, uncertain, interrupted):
             def check_entries(name):
                 for filename, expected in written.items():
                     current = os.lstat(filename, dir_fd=destination)
-                    require(os.path.samestat(current, expected) and current.st_size == len(files[filename])
+                    require(samestat(current, expected) and current.st_size == len(files[filename])
                             and current.st_ctime_ns == expected.st_ctime_ns
                             and current.st_mtime_ns == expected.st_mtime_ns, "发行附件已变")
                 root = scope.local_path(directory.parent / name)
                 require(set(os.listdir(destination)) == set(files)
-                        and os.path.samestat(root.lstat(), os.fstat(destination)), "发行目录已变")
+                        and samestat(root.lstat(), os.fstat(destination)), "发行目录已变")
 
             def verify_directory(name):
                 check_entries(name)
                 for filename, expected in written.items():
                     fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=destination)
                     with os.fdopen(fd, "rb") as stream:
-                        require(os.path.samestat(os.fstat(fd), expected) and stream.read() == files[filename],
+                        require(samestat(os.fstat(fd), expected) and stream.read() == files[filename],
                                 "发行附件回读失败")
                 check_entries(name)
 
@@ -257,9 +283,9 @@ def run(store, env, uncertain, interrupted):
                 # Quarantine our directory only. Restore a replacement caught during rename.
                 owned = os.fstat(destination)
                 try:
-                    if os.path.samestat(os.lstat(directory.name, dir_fd=parent), owned):
+                    if samestat(os.lstat(directory.name, dir_fd=parent), owned):
                         scope.rename_exclusive(parent, directory.name, parent, staging)
-                        if not os.path.samestat(os.lstat(staging, dir_fd=parent), owned):
+                        if not samestat(os.lstat(staging, dir_fd=parent), owned):
                             scope.rename_exclusive(parent, staging, parent, directory.name)
                 except FileNotFoundError:
                     pass
