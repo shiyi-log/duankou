@@ -728,8 +728,8 @@ def priority(commit, number=None):
     return bool(rows)
 
 
-def reserve():
-    require(remaining > 110 and monotonic() + 100 < deadline, "预留撤销额度")
+def reserve(requests=110):
+    require(remaining > requests and monotonic() + 100 < deadline, "预留撤销额度")
 
 
 def offset(count, span=1):
@@ -901,7 +901,8 @@ def retire_previous(pr):
         if urgent is not None:
             (known if urgent else unknown).append(head)
     # 优先保证已知成功及本轮核验有额度，缩小新批次与回查批次。
-    available = remaining - len(known)
+    cost = (sum("node" in heads[h] for h in unknown) + 99) // 100
+    available = remaining - len(known) - cost
     width = 64 if available >= 160 else 32 if available >= 128 else min(16, max(1, available - 54))
     refresh = min(width, 32, max(1, available - 80))
     while len(unknown) > width:
@@ -913,27 +914,28 @@ def retire_previous(pr):
                 group.extend(rotate(unknown[width:], refresh, span))
             checkpoint, unknown = mark, group
             break
-        # compare 没有状态，复用旧进度前批量回查这些祖先。
-        extra = [h for h in group if "node" in heads[h]]
-        if extra:
-            try:
-                query = "query($ids:[ID!]!){nodes(ids:$ids){... on Commit{oid status{contexts{context state targetUrl}}}}}"
-                reserve()
-                ids = [heads[h]["node"] for h in extra]
-                data = call("graphql", dict(query=query, variables=dict(ids=ids)))
-                rows = data["data"]["nodes"]
-                require(not data.get("errors") and [r["oid"] for r in rows] == extra, "祖先状态缺失")
-                for row in rows:
-                    if row["status"] is not None:
-                        items = row["status"]["contexts"]
-                        require(type(items) is list and all(isinstance(s["context"], str) and s["context"]
-                                and isinstance(s["state"], str) and s["state"] for s in items), "状态缺失")
-                known.extend([r["oid"] for r in rows if priority(r, n)])
-            except Exception:
-                known.extend(extra)
-                incomplete = True
         cached.extend(group)
         unknown = unknown[width:]
+    # compare 没有状态。回查按节点分页，与新批次宽度无关。
+    nodes = [h for h in cached if "node" in heads[h]]
+    for i in range(0, len(nodes), 100):
+        extra = nodes[i:i+100]
+        try:
+            query = "query($ids:[ID!]!){nodes(ids:$ids){... on Commit{oid status{contexts{context state targetUrl}}}}}"
+            reserve(20 + len(known))
+            ids = [heads[h]["node"] for h in extra]
+            data = call("graphql", dict(query=query, variables=dict(ids=ids)))
+            rows = data["data"]["nodes"]
+            require(not data.get("errors") and [r["oid"] for r in rows] == extra, "祖先状态缺失")
+            for row in rows:
+                if row["status"] is not None:
+                    items = row["status"]["contexts"]
+                    require(type(items) is list and all(isinstance(s["context"], str) and s["context"]
+                            and isinstance(s["state"], str) and s["state"] for s in items), "状态缺失")
+            known.extend([r["oid"] for r in rows if priority(r, n)])
+        except Exception:
+            known.extend(extra)
+            incomplete = True
     # 若成功线索过多，逐轮改变检查起点，仍须在全部验证后才能放行。
     first = 32 * offset((len(known) + 31) // 32, span)
     for head in dict.fromkeys(known[first:] + known[:first] + unknown + rotate(cached, refresh, span)):

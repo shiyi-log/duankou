@@ -945,7 +945,9 @@ class VerifyCodexTests(unittest.TestCase):
         self.assertFalse(self.writes)
 
     def test_nested_rotation_and_costly_tips(self):
-        for total, count, rounds, blocked in ((64, 5, 4, True), (32, 500, 448, True), (32, 500, 300, False)):
+        cases = [(64, 5, 4, True), (32, 500, 448, True), (32, 500, 300, False),
+                 (1, 1186, 45, False), (1, 2601, 180, False), (1, 4401, 145, False)]
+        for total, count, rounds, blocked in cases:
             tips = [f"{i:040x}" for i in range(total)]
             status = dict(contexts=[dict(context=review.CONTEXT, state="PENDING")])
             nodes = [dict(id=h, beforeCommit=dict(oid=h, status=status)) for h in tips]
@@ -957,6 +959,7 @@ class VerifyCodexTests(unittest.TestCase):
                 if route == "graphql":
                     v = payload["variables"]
                     if "ids" in v:
+                        self.assertLessEqual(len(v["ids"]), 100)
                         return dict(data=dict(nodes=[dict(oid=h, status=None) for h in v["ids"]]))
                     if "beforeCommit" in payload["query"]:
                         start = int(v.get("pushes") or 0)
@@ -982,7 +985,9 @@ class VerifyCodexTests(unittest.TestCase):
             lost = ids[tips[-1]][-2]
             with self.track_heads({lost: [saved()]}) as posts:
                 dispatch = review.call
-                with mock_calls(api):
+                # 后续四个 PR 各留 16 次请求。
+                budget = 176 if count in (1186, 2601) else 240
+                with mock_calls(api), patch.object(review, "REQUESTS", budget):
                     for run in range(1, rounds+1):
                         with patch.dict(os.environ, GITHUB_RUN_NUMBER=str(run)):
                             if not review.main() and not blocked:
