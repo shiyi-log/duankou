@@ -1543,8 +1543,12 @@ class VerifyCodexTests(unittest.TestCase):
         self.force_push(dict(oid=MOVED.head))
         self.scan(1, timeout_on("verify_tree"))
         self.rows[0]["created_at"] = at("14:10:00")
+        self.ignored(when=at("14:05:00"), findings=True)
         self.fresh()
         self.outcome("unchanged")
+        with self.routes({COMMENTS: []}):
+            self.assertPendingStatus()
+        self.outcome()
 
     def test_post_timeout_with_unavailable_details(self):
         self.scan(1, read_script({DETAIL: chain([DEFAULT] * 2, repeat(TimeoutError)),

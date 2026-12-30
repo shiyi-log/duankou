@@ -345,22 +345,21 @@ def after_cutoff(timestamp, threshold):
         return False
 
 
-def needs_return_marker(c, evidence, marker, records):
-    # 强推后普通快进返回，按首次确认候选时间重审。
-    if evidence is None or not evidence.forces:
-        return False
+def return_cutoff(c, evidence, marker, records):
+    # 强推后普通快进返回，以首次确认候选时间为界。摘要暂缺不重置。
+    if not evidence or not evidence.forces:
+        return marker, False
     event = evidence.forces[0]
-    if (event["afterCommit"] or {}).get("oid") == c.head:
-        return False
-    if marker and after_cutoff(marker.get("created_at"), event["createdAt"]):
-        return False
-    # 首轮核验中断也保留同一候选的待审时间。
+    if ((event["afterCommit"] or {}).get("oid") == c.head
+            or marker and after_cutoff(marker.get("created_at"), event["createdAt"])):
+        return marker, False
+    first = None
     for row in records:
-        if not matches(c, row):
+        if not matches(c, row) or needs_new_review(c, row):
             break
         if written(row, c.status("pending")) and after_cutoff(row.get("created_at"), event["createdAt"]):
-            return not fresh_code_review(c, evidence, row["created_at"])
-    return True
+            first = row
+    return first, first is None
 
 
 def unique_head(c, prior=None, *, check_merge=True):
@@ -541,11 +540,10 @@ def decide(c, records):
     marker, changed = cutoff(c, records)
     result = receipt(c)
     state, evidence = result
-    returned = needs_return_marker(c, evidence, marker, records)
+    bound, returned = return_cutoff(c, evidence, marker, records)
     if blocked:
         state = "failure"
-    elif changed or returned or (marker and state in ("success", "failure")
-                                 and not fresh_code_review(c, evidence, marker.get("created_at"))):
+    elif changed or returned or (bound and not fresh_code_review(c, evidence, bound.get("created_at"))):
         state = "pending"
     # 轮询或撤销不重置重审时间。
     renew = changed or returned or (marker is not None and marker is prior)
