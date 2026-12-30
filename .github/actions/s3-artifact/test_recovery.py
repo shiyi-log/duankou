@@ -470,7 +470,9 @@ class Recovery(Workflow):
             if self.dest.exists() and name in assets():
                 if race == "read" or (race == "swap" and name == max(assets())):
                     replace()
-                if race in ("read", "move", None):
+                if race == "gone":
+                    self.dest.rename(self.folder / "gone-private")
+                if race in ("read", "move", "gone", None):
                     raise OSError("read")
                 if name == max(assets()) and race != "swap":
                     path = self.dest / min(assets())
@@ -482,14 +484,17 @@ class Recovery(Workflow):
             return real_open(name, flags, *args, **kw)
 
         def rename(src, a, dst, b):
+            if b == self.dest.name and not staged:
+                staged.append(self.folder / a)
             if a == self.dest.name and race == "move":
                 replace()
             move(src, a, dst, b)
 
-        for race in ("read", "move", "swap", "extra", "edit", None):
+        for race in ("read", "move", "swap", "extra", "gone", "edit", None):
+            staged = []
             self.dest = self.folder / str(race)
             self.env["ARTIFACT_PATH"] = str(self.dest)
-            error = OSError if race in ("read", "move", None) else RuntimeError
+            error = OSError if race in ("read", "move", "gone", None) else RuntimeError
             with patch.object(os, "open", fail), patch.object(transfer.scope, "rename_exclusive", rename), \
                     self.assertRaisesRegex(error, "read" if error is OSError else "已变"):
                 self.execute("download")
@@ -498,6 +503,10 @@ class Recovery(Workflow):
                 (self.folder / "old").rename(self.folder / ("old-" + race))
             else:
                 self.assertFalse(self.dest.exists())
+                private = self.folder / "gone-private" if race == "gone" else staged[0]
+                self.assertTrue(private.is_dir())
+                if race == "extra":
+                    self.assertTrue((private / "extra").exists())
                 self.execute("download")
                 self.assertEqual({p.name: p.read_bytes() for p in self.dest.iterdir()}, assets())
         self.assertOnePut()

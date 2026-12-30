@@ -29,10 +29,14 @@ TRANSPORT_ERRORS = (TimeoutError, ConnectionError)
 
 
 def digest(path):
-    checksum = hashlib.sha256()
     with path.open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            checksum.update(chunk)
+        return hash_stream(source)
+
+
+def hash_stream(source):
+    checksum = hashlib.sha256()
+    for chunk in iter(lambda: source.read(1024 * 1024), b""):
+        checksum.update(chunk)
     return checksum.hexdigest()
 
 
@@ -182,13 +186,18 @@ def confirm_upload(s3, bucket, key, expected, size, lost, interrupted):
 
 def upload(s3, bucket, prefix, tmp, uncertain=TRANSPORT_ERRORS, interrupted=TRANSPORT_ERRORS):
     verify_destination(bucket, prefix)
+    # No archive pathname can be reopened or replaced between hash and send.
+    with tempfile.TemporaryFile(dir=tmp) as archive:
+        send_bundle(s3, bucket, prefix, archive, uncertain, interrupted)
+
+
+def send_bundle(s3, bucket, prefix, archive, uncertain, interrupted):
     name = scope.check_name(env["ARTIFACT_NAME"])
     key = prefix + env["GITHUB_RUN_ATTEMPT"] + "/" + name + ".zip"
     days = int(env["ARTIFACT_DAYS"])
     if days not in (1, 3, 7, 14, 30, 90):
         raise ValueError("Unsupported retention period")
     level = int(env["ARTIFACT_LEVEL"])
-    archive = tmp / "artifact.zip"
     method = zipfile.ZIP_DEFLATED if level else zipfile.ZIP_STORED
     approved = {}
     for line in env.get("APPROVED_INPUTS", "").splitlines():
@@ -198,11 +207,10 @@ def upload(s3, bucket, prefix, tmp, uncertain=TRANSPORT_ERRORS, interrupted=TRAN
         approved[path] = sha
     with zipfile.ZipFile(archive, "w", method, compresslevel=level) as z:
         for f, relative in files(env["ARTIFACT_PATH"]):
-            if not f.samefile(archive):
-                expected = approved.pop(f.relative_to(PROJECT).as_posix(), None)
-                if not expected:
-                    raise ValueError("Unapproved input")
-                add_input(z, f, relative, expected)
+            expected = approved.pop(f.relative_to(PROJECT).as_posix(), None)
+            if not expected:
+                raise ValueError("Unapproved input")
+            add_input(z, f, relative, expected)
         if approved:
             raise ValueError("Missing approved inputs")
         if not z.namelist():
@@ -212,17 +220,19 @@ def upload(s3, bucket, prefix, tmp, uncertain=TRANSPORT_ERRORS, interrupted=TRAN
             if policy != "ignore":
                 print("::warning::No matching artifact files")
             return
-    sha = digest(archive)
-    size = archive.stat().st_size
+    size = archive.tell()
+    archive.seek(0)
+    sha = hash_stream(archive)
+    archive.seek(0)
     # A previous upload of identical bytes at the same key must not count.
     metadata = dict(provenance(env["GITHUB_RUN_ATTEMPT"]), sha256=sha, upload=secrets.token_hex(16))
     lost = None
     try:
-        s3.upload_file(str(archive), bucket, key, ExtraArgs={
+        s3.upload_fileobj(archive, bucket, key, ExtraArgs={
             "Metadata": metadata.copy(), "Tagging": f"retention={days}",
             "ServerSideEncryption": "AES256", "ChecksumAlgorithm": "SHA256",
         })
-    except uncertain + interrupted as error:
+    except uncertain as error:
         lost = error
     confirm_upload(s3, bucket, key, metadata, size, lost, interrupted)
     with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
@@ -248,7 +258,7 @@ def select(objects, prefix, attempt, name, pattern, exact):
     return {label: pair[1] for label, pair in sorted(chosen.items())}
 
 
-def stage_archive(archive, root, staging, source, staged, cleanup):
+def stage_archive(archive, root, staging, source, staged, folders, cleanup):
     with zipfile.ZipFile(archive) as z:
         entries = z.infolist()
         if not entries:
@@ -258,8 +268,10 @@ def stage_archive(archive, root, staging, source, staged, cleanup):
                 raise ValueError("Unexpected archive entry type")
             parts = member_parts(entry.filename)
             target = scope.local_path(root.joinpath(*parts))
-            if target in staged or target.is_relative_to(staging):
-                raise ValueError("Linked or duplicate output path")
+            if (target in staged or target in folders or target.is_relative_to(staging)
+                    or any(parent in staged for parent in target.parents)):
+                raise ValueError("Conflicting output paths")
+            folders.update(target.parents)
             if target.exists():
                 raise FileExistsError("Artifact output already exists")
             pending = str(len(staged))
@@ -311,9 +323,6 @@ def discard_staging(parent, name, identity, directory=False):
 
 
 def commit_download(dest, root, source, staged, cleanup, staging):
-    # Preflight every ZIP before writing.
-    if any(parent in staged for target in staged for parent in target.parents):
-        raise ValueError("File and directory output conflict")
     folders = {}
 
     def open_parent(path, create=False):
@@ -364,17 +373,30 @@ def commit_download(dest, root, source, staged, cleanup, staging):
         finally:
             os.close(fd)
 
+    def verify(parent, name, item, handles, links=1):
+        _, identity, size, expected = item
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        handles.callback(os.close, fd)
+        before = os.fstat(fd)
+        if not os.path.samestat(before, identity) or before.st_size != size or before.st_nlink != links:
+            raise ValueError("Changed output file")
+        checksum = hashlib.sha256()
+        while chunk := os.read(fd, min(size + 1, 1024 * 1024)):
+            checksum.update(chunk)
+            size -= len(chunk)
+        if size or checksum.digest() != expected or os.fstat(fd).st_ctime_ns != before.st_ctime_ns:
+            raise ValueError("Changed output contents")
+        return before
+
     with ExitStack() as rollback:
-        for target, (pending, identity, _, _) in staged.items():
+        for target, item in staged.items():
+            pending, identity, _, _ = item
             relative = target.relative_to(dest)
             with ExitStack() as handles:
                 fd = open_parent(relative, create=True)
                 handles.callback(os.close, fd)
                 # Pin the expected inode through link and immediate rollback.
-                guard = os.open(pending, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=source)
-                handles.callback(os.close, guard)
-                if not os.path.samestat(os.fstat(guard), identity):
-                    raise ValueError("Changed staged file")
+                verify(source, pending, item, handles)
                 os.link(pending, target.name, src_dir_fd=source, dst_dir_fd=fd, follow_symlinks=False)
                 linked = identity
                 try:
@@ -385,6 +407,7 @@ def commit_download(dest, root, source, staged, cleanup, staging):
                         if os.path.samestat(current, os.lstat(target.name, dir_fd=fd)):
                             linked = current
                         raise ValueError("Staging changed during link")
+                    verify(fd, target.name, item, handles, links=2)
                     if not os.path.samestat(scope.local_path(target).lstat(), identity):
                         raise ValueError("Redirected output path")
                 except BaseException:
@@ -404,25 +427,11 @@ def commit_download(dest, root, source, staged, cleanup, staging):
         else:
             raise ValueError("Staging directory not removed")
         verified = {}
-        for target, (_, identity, size, expected) in staged.items():
-            parent = open_parent(target.relative_to(dest))
-            try:
-                fd = os.open(target.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-            finally:
-                os.close(parent)
-            try:
-                before = os.fstat(fd)
-                if not os.path.samestat(before, identity) or before.st_size != size or before.st_nlink != 1:
-                    raise ValueError("Changed output file")
-                checksum = hashlib.sha256()
-                while chunk := os.read(fd, min(size + 1, 1024 * 1024)):
-                    checksum.update(chunk)
-                    size -= len(chunk)
-                if size or checksum.digest() != expected:
-                    raise ValueError("Changed output contents")
-                verified[target] = before
-            finally:
-                os.close(fd)
+        for target, item in staged.items():
+            with ExitStack() as handles:
+                parent = open_parent(target.relative_to(dest))
+                handles.callback(os.close, parent)
+                verified[target] = verify(parent, target.name, item, handles)
         for target, before in verified.items():
             current = scope.local_path(target).lstat()
             if not os.path.samestat(before, current) or current.st_ctime_ns != before.st_ctime_ns:
@@ -446,7 +455,7 @@ def download(s3, bucket, prefix, tmp):
     if pinned and (len(objects) != 1 or not re.fullmatch(r"[0-9a-f]{64}", pinned)):
         raise ValueError("Expected one artifact and a full checksum")
     flat = bool(name or exact or env["ARTIFACT_MERGE"].lower() == "true")
-    staged = {}
+    staged, folders = {}, set()
     with ExitStack() as handles, ExitStack() as cleanup:
         staging = None
         for label, key in objects.items():
@@ -469,7 +478,7 @@ def download(s3, bucket, prefix, tmp):
                 os.mkdir(staging.name, 0o700, dir_fd=root)
                 source = scope.directory_fd(handles, Path(staging.name), root)
                 cleanup.callback(discard_staging, root, staging.name, os.fstat(source), directory=True)
-            stage_archive(archive, dest if flat else dest / label, staging, source, staged, cleanup)
+            stage_archive(archive, dest if flat else dest / label, staging, source, staged, folders, cleanup)
         commit_download(dest, root, source, staged, cleanup, staging)
     for key in objects.values():
         print("Verified " + key)
@@ -513,8 +522,10 @@ def main():
         wrapped = S3UploadFailedError
     from botocore.exceptions import ConnectTimeoutError, EndpointConnectionError
     uncertain += (ConnectTimeoutError, EndpointConnectionError)
-    # StreamingBody also reports early EOF.
-    run(storage(client, wrapped), uncertain, uncertain + (ResponseStreamingError, IncompleteReadError))
+    # A truncated PUT response can follow a committed write. Bound recovery to
+    # these SDK errors independently of any read-only exceptions.
+    stream = ResponseStreamingError, IncompleteReadError
+    run(storage(client, wrapped), uncertain + stream, uncertain + stream)
 
 
 def service_code(error):
@@ -545,19 +556,20 @@ def storage(client, wrapped=()):
                     raise ConnectionError("Retry read") from error
                 raise
 
-        def upload_file(*args, **kwargs):
+        errors = (store.exceptions.ClientError,) + ((wrapped,) if wrapped else ())
+
+        def upload_fileobj(*args, **kwargs):
             try:
-                return store.upload_file(*args, **kwargs)
-            except wrapped as failure:
-                # boto3 wraps service errors. Never infer recovery from message text.
-                error = failure.__cause__ or failure.__context__
+                return store.upload_fileobj(*args, **kwargs)
+            except errors as failure:
+                error = (failure.__cause__ or failure.__context__) if isinstance(failure, wrapped) else failure
                 if (isinstance(error, store.exceptions.ClientError)
                         and error.operation_name in ("PutObject", "CompleteMultipartUpload")
                         and transient(error)):
                     raise ConnectionError("Uncertain upload") from failure
                 raise
 
-        return SimpleNamespace(upload_file=upload_file, get_object=get_object)
+        return SimpleNamespace(upload_fileobj=upload_fileobj, get_object=get_object)
     reader = client(5)
     if env["ARTIFACT_OP"] in ("release-upload", "release-stage", "release-recover", "release-download"):
         from contextlib import contextmanager

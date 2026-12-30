@@ -28,17 +28,16 @@ class Preparation(unittest.TestCase):
                 self.assertFalse(hasattr(store, "put_object"))
             transfer.run(store)
 
-    def stage(self, state="accepted"):
-        self.step("stage")
-        self.assertEqual(self.case.outputs.read_text(), "write-state=" + state + "\n")
-        self.case.outputs.unlink()
-        self.env["WRITE_STATE"] = state
+    def stage(self):
+        self.step("stage", GITHUB_OUTPUT=str(self.archive.parent))
+        self.assertFalse(self.case.outputs.exists())
+        self.env["WRITE_STATE"] = "success"
         self.assertEqual(self.store.reads, [])
         self.case.assertOnePut()
 
     def test_exhausted_readback_and_lost_output_retry_without_build_runner(self):
         self.store.put_error = ClientError(503, "SlowDown")
-        self.stage("uncertain")
+        self.stage()
         self.archive.unlink()
         del self.env["RUNNER_TEMP"]
         with patch.object(self.store, "get_object", side_effect=TimeoutError) as get:
@@ -53,18 +52,30 @@ class Preparation(unittest.TestCase):
         self.assertEqual(self.store.reads, [KEY, KEY])
         self.case.assertOnePut()
 
+    def test_preflight_retry_does_not_consume_write(self):
+        with patch.object(self.store, "paginate", side_effect=TimeoutError) as pages:
+            with self.assertRaises(TimeoutError):
+                self.step("stage")
+            self.assertEqual(pages.call_count, 3)
+        with patch.dict(self.store.objects, {OTHER_RUN: None}), self.assertRaisesRegex(RuntimeError, "冲突"):
+            self.step("stage")
+        self.assertFalse(self.store.puts or self.store.reads)
+        self.stage()
+        self.step("recover")
+        self.case.assertOnePut()
+
     def test_proof_required_before_storage(self):
         for op in ("stage", "upload", "recover"):
             bad = dict(EXPECTED_SHA256=["", "1" * 63], ARTIFACT_ID=["", OTHER_RUN, OTHER_ATTEMPT],
                        GITHUB_SHA=[OTHER_SHA], RELEASE_TAG=["v2.0.0"])
             if op == "recover":
-                bad.update(WRITE_STATE=["", "failed"])
+                bad.update(WRITE_STATE=["", "failure", "skipped", "accepted", "uncertain"])
             else:
                 bad.update(GITHUB_RUN_ATTEMPT=["2"], ARTIFACT_DAYS=["7"])
             for field, values in bad.items():
                 for value in values:
                     with self.subTest(op=op, field=field), self.assertRaises((RuntimeError, ValueError)):
-                        self.step(op, **{"WRITE_STATE": "accepted", field: value})
+                        self.step(op, **{"WRITE_STATE": "success", field: value})
         self.assertFalse(self.store.listed or self.store.puts or self.case.outputs.exists())
 
     def test_prepared_zip_is_exclusive_and_immutable(self):
@@ -108,7 +119,8 @@ class Preparation(unittest.TestCase):
         self.stage()
         for op in ("recover", "download"):
             for method, api in (("get_object", "GetObject"), ("paginate", "ListObjectsV2")):
-                for failures, code, expected in ((1, 503, None), (3, 503, ConnectionError), (1, 403, ClientError)):
+                limit = 4 if op == "recover" and method == "paginate" else 3
+                for failures, code, expected in ((1, 503, None), (limit, 503, ConnectionError), (1, 403, ClientError)):
                     dest = self.case.folder / f"{op}-{method}-{failures}-{code}"
                     name = "SlowDown" if code == 503 else "AccessDenied"
                     original = getattr(self.store, method)

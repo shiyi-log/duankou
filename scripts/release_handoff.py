@@ -171,7 +171,7 @@ def evidence(env, bundle, expected):
         print("artifact-sha256=" + expected, file=output)
 
 
-def local_bundle(env, bundle):
+def local_bundle(env, bundle, store, interrupted):
     """Pin the preparation output before any write. A failed writer cannot send it twice."""
     name = f"duankou-{bundle.run}-{bundle.attempt}.zip"
     require(Path(env["RUNNER_TEMP"]).is_absolute(), "缺少受信临时目录")
@@ -193,6 +193,7 @@ def local_bundle(env, bundle):
             data = stream.read()
         require(digest(data) == env["EXPECTED_SHA256"], "预备制品摘要不符")
         unpack(data, bundle)
+        check_inventory(store, env["ARTIFACT_BUCKET"], bundle, present=False, interrupted=interrupted)
         scope.new_file(root, name + ".used").close()
         return data
 
@@ -202,13 +203,12 @@ def run(store, env, uncertain, interrupted):
     bucket = env["ARTIFACT_BUCKET"]
     op = env["ARTIFACT_OP"]
     if op == "release-check":
-        check_inventory(store, bucket, bundle, present=False)
+        check_inventory(store, bucket, bundle, present=False, interrupted=interrupted)
         return
     if op == "release-recover":
-        state = env.get("WRITE_STATE")
-        require(state in ("accepted", "uncertain"), "缺少原构建写入状态")
+        require(env.get("WRITE_STATE") == "success", "缺少原构建写入状态")
         expected = env["EXPECTED_SHA256"]
-        read_back(store, bucket, bundle, expected, interrupted, settling=state == "uncertain")
+        read_back(store, bucket, bundle, expected, interrupted, settling=True)
         return evidence(env, bundle, expected)
     if op == "release-download":
         directory = scope.local_path(env["ARTIFACT_PATH"])
@@ -255,21 +255,22 @@ def run(store, env, uncertain, interrupted):
             except BaseException:
                 # Quarantine our directory only. Restore a replacement caught during rename.
                 owned = os.fstat(destination)
-                if os.path.samestat(os.lstat(directory.name, dir_fd=parent), owned):
-                    held = ".duankou-" + secrets.token_hex(16)
-                    scope.rename_exclusive(parent, directory.name, parent, held)
-                    if not os.path.samestat(os.lstat(held, dir_fd=parent), owned):
-                        scope.rename_exclusive(parent, held, parent, directory.name)
+                try:
+                    if os.path.samestat(os.lstat(directory.name, dir_fd=parent), owned):
+                        scope.rename_exclusive(parent, directory.name, parent, staging)
+                        if not os.path.samestat(os.lstat(staging, dir_fd=parent), owned):
+                            scope.rename_exclusive(parent, staging, parent, directory.name)
+                except FileNotFoundError:
+                    pass
                 raise
         return
 
     require(op in ("release-prepare", "release-stage", "release-upload") and env["ARTIFACT_DAYS"] == "30",
             "正式制品操作或保留期不符")
-    data = local_bundle(env, bundle)
+    data = local_bundle(env, bundle, store, interrupted)
     if op == "release-prepare":
         return
     expected = env["EXPECTED_SHA256"]
-    check_inventory(store, bucket, bundle, present=False)
     settling = False
     try:
         store.put_object(Bucket=bucket, Key=bundle.key, Body=data, IfNoneMatch="*",
@@ -279,8 +280,7 @@ def run(store, env, uncertain, interrupted):
         settling = True
         print("未收到上传回执，只读核验本次构建的原对象")
     if op == "release-stage":
-        with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-            print("write-state=" + ("uncertain" if settling else "accepted"), file=output)
+        # The runner records stage outcome. No post-PUT output file is needed.
         return
     read_back(store, bucket, bundle, expected, interrupted, settling=settling)
     evidence(env, bundle, expected)
