@@ -574,7 +574,7 @@ def reconcile(n, expected_head, *, observed=None):
     pages = max(0, start - remaining - 1)
     # 外层预留异常撤销，内层保护回写后的回滚。
     with hold_back(5 * pages, 0):
-        guard = 18 + 3 * pages + len(POLL) * depth, 55 + (len(POLL) + 3) * elapsed
+        guard = 18 + 3 * pages + len(POLL) * depth, 55 + (4 * len(POLL) + 3) * elapsed
         return decide(c, records, guard)
 
 

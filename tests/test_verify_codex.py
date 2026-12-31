@@ -1647,12 +1647,13 @@ class VerifyCodexTests(TestCase):
             self.stop(race, replies({LOG: reads}))
         self.states(OK, FAIL if block else WAIT)
 
-    @cases(prior=(OK, WAIT, None), slow=BOOL)
+    @cases(prior=(OK, WAIT, None), slow=(0, 1.5, 2))
     def test_late_deep(self, prior, slow):
         self.reset_base()
         self.seed(prior, writer=OWNER, id=22)
         lead = prior != OK
-        noise = [dict(context=str(i)) for i in range((500 if slow else 200) if lead else 1200)]
+        count = {0: 200, 1.5: 400, 2: 500}[slow] if lead else 1200
+        noise = [dict(context=str(i)) for i in range(count)]
         old = noise + self.rows if lead else self.rows + noise
         lag = repeat(True, 8)
         now = reads = 0
@@ -1667,13 +1668,14 @@ class VerifyCodexTests(TestCase):
             def api(route, req):
                 nonlocal reads
                 if slow:
-                    tick(30 if req and req.get("state") == OK else 2)
+                    delay = 3 if slow == 1.5 and self.sent else slow
+                    tick(30 if req and req.get("state") == OK else delay)
                 if LOG not in route:
                     return post(route, req)
                 if self.sent and route.endswith(LOG):
                     reads += 1
                     if slow and reads <= 2:
-                        tick(28)
+                        tick(30 - delay)
                         raise TimeoutError
                     if not slow and lead and reads == 1:
                         gate.remaining = 0
