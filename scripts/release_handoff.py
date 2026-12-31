@@ -1,4 +1,6 @@
-"""Single-write release handoff."""
+"""release.yml serializes builds. Only release_history issues .ready after checking prior runs.
+IfNoneMatch protects the original key only.
+"""
 
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
@@ -82,6 +84,9 @@ def identity(env):
             and env["ARTIFACT_NAME"] == f"duankou-{tag}-{revision}", "发行来源、版本或提交不符")
     if op in ("release-recover", "release-download"):
         attempt = scope.original_attempt(env.get("ARTIFACT_ID", ""), prefix, attempt)
+    else:
+        require(env.get("GITHUB_WORKFLOW_REF") == scope.SOURCE + "/.github/workflows/release.yml@refs/heads/main"
+                and env.get("GITHUB_WORKFLOW_SHA") == revision and env.get("GITHUB_JOB") == "build", "非串行构建")
     require(attempt == "1", "重试冲突")
     bundle = Bundle(env["GITHUB_REPOSITORY_ID"], run, attempt, tag, revision)
     if op not in ("release-check", "release-prepare"):
@@ -212,13 +217,13 @@ def local_bundle(env, bundle, store, interrupted):
     require(Path(env["RUNNER_TEMP"]).is_absolute(), "临时目录错误")
     with ExitStack() as stack:
         root = scope.directory_fd(stack, scope.local_path(env["RUNNER_TEMP"]))
-        # One permit from release_history.
         check = env["ARTIFACT_OP"] == "release-check"
-        proof = name + (".ready" if check else ".checked")
+        claim = f"duankou-{bundle.tag}.checked"
+        proof = name + ".ready" if check else claim
         require(read_file(root, proof) == bundle.key.encode(), "构建历史不符")
         if check:
             check_inventory(store, bundle, interrupted)
-            return scope.rename_exclusive(root, proof, root, name + ".checked")
+            return scope.rename_exclusive(root, proof, root, claim)
         if env["ARTIFACT_OP"] == "release-prepare":
             data = pack(scope.local_path(env["ARTIFACT_PATH"]), bundle, env.get("BUILD_ASSETS_SHA256"))
             with scope.new_file(root, name) as output:
@@ -231,7 +236,7 @@ def local_bundle(env, bundle, store, interrupted):
         require(digest(data) == env["EXPECTED_SHA256"], "预备制品摘要不符")
         unpack(data, bundle)
         check_inventory(store, bundle, interrupted)
-        scope.new_file(root, name + ".used").close()
+        scope.new_file(root, claim + ".used").close()
         return data
 
 

@@ -25,7 +25,7 @@ class Preparation(ReleaseTest):
         self.op("stage", GITHUB_OUTPUT=str(self.archive.parent))
         self.silent()
         self.env["WRITE_STATE"] = "success"
-        self.wrote(reads=0)
+        self.wrote(0)
 
     def test_new_runner(self):
         self.s3.put_error = ClientError(503, "SlowDown")
@@ -37,7 +37,7 @@ class Preparation(ReleaseTest):
         for attempt in ("2", "3"):
             self.op("recover", GITHUB_RUN_ATTEMPT=attempt)
             self.consume(self.env["EXPECTED_SHA256"])
-        self.wrote(reads=2)
+        self.wrote(2)
 
     def test_preflight_retry(self):
         self.timeout("paginate", "stage")
@@ -46,9 +46,6 @@ class Preparation(ReleaseTest):
         self.stage()
         self.op("recover")
         self.wrote()
-
-    def no_write(self):
-        self.false(self.s3.listed or self.s3.puts or self.out.exists())
 
     def test_missing_proof(self):
         cases = dict(EXPECTED_SHA256=["", "1" * 63], ARTIFACT_ID=["", OTHER_RUN, OTHER_ATTEMPT],
@@ -59,6 +56,12 @@ class Preparation(ReleaseTest):
             for field, value in variants(cases | extra):
                 with self.case((op, field)):
                     self.reject(op, error=(RuntimeError, ValueError), **{"WRITE_STATE": "success", field: value})
+        self.no_write()
+
+    def test_context(self):
+        fields = "GITHUB_JOB GITHUB_WORKFLOW_REF GITHUB_WORKFLOW_SHA".split()
+        for field, op in product(fields, ("check", "prepare", "stage", "upload")):
+            self.reject(op, "串行", **{field: "other"})
         self.no_write()
 
     def test_pinned_zip(self):
@@ -106,7 +109,7 @@ class Preparation(ReleaseTest):
         self.stage()
         self.conflict("recover")
         self.reject("recover", "元数据", EXPECTED_SHA256="0" * 64)
-        self.s3.objects.clear()
+        self.objects.clear()
         self.reject("recover", "缺失")
         self.reject("stage", error=FileExistsError)
         self.silent()
@@ -117,8 +120,8 @@ class Preparation(ReleaseTest):
         self.stage()
         data = self.objects.pop(KEY)
         self.reject("recover", "缺失")
-        self.reject("check", error=FileNotFoundError)
-        self.reject("check", error=FileNotFoundError, GITHUB_RUN_ID="456")
+        for run in ("123", "456"):
+            self.reject("check", error=FileNotFoundError, GITHUB_RUN_ID=run)
         self.reject("stage", error=FileExistsError)
         self.silent()
         self.objects[KEY] = data
@@ -138,15 +141,14 @@ class Preparation(ReleaseTest):
         self.stage()
         for op, (method, api) in product(("recover", "download"), self.read_apis.items()):
             limit = 4 if op == "recover" and method == "paginate" else 3
-            for failures, code, expected in ((1, 503, None), (limit, 503, ConnectionError), (1, 403, ClientError)):
-                dest = self.root / f"{op}-{method}-{failures}-{code}"
+            for n, code, error in ((1, 503, None), (limit, 503, ConnectionError), (1, 403, ClientError)):
+                dest = self.root / f"{op}-{method}-{n}-{code}"
                 name = "SlowDown" if code == 503 else "AccessDenied"
-                errors = (ClientError(code, name, api) for _ in range(failures))
-                fault = self.watch(method, chain(errors, repeat(DEFAULT)))
-                with self.case((op, method, code, failures)), fault as calls:
-                    if expected:
-                        self.reject(op, error=expected, ARTIFACT_PATH=str(dest))
-                        self.calls(calls, failures)
+                fault = self.watch(method, chain(repeat(ClientError(code, name, api), n), repeat(DEFAULT)))
+                with self.case((op, method, code, n)), fault as calls:
+                    if error:
+                        self.reject(op, error=error, ARTIFACT_PATH=str(dest))
+                        self.calls(calls, n)
                         self.false(dest.exists() or self.out.exists())
                     else:
                         self.op(op, ARTIFACT_PATH=str(dest))

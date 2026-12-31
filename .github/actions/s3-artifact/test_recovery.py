@@ -15,6 +15,8 @@ from transfer import scope, release_handoff as handoff
 from artifact_fixture import BAD_SUFFIXES, BUCKET, PREFIX, SHA, Inventory, ArtifactTest, listing, missing_scope
 
 PUT, GET = "upload", "download"
+RETRY = dict(GITHUB_RUN_ATTEMPT="2")
+DOC = "manifest.json"
 
 
 TAG = "v1.3.1"
@@ -42,7 +44,7 @@ def assets(payload=b"package"):
             checksums=dict(name="SHA256SUMS", entries={package: digest}, sha256=sha(sums)))
     return {package: payload, archive: b"source", "SHA256SUMS": sums,
             archive + ".sha256": f"{sha(b'source')}  {archive}\n".encode(),
-            "manifest.json": json.dumps(manifest).encode()}
+            DOC: json.dumps(manifest).encode()}
 
 
 class ClientError(Exception):
@@ -121,154 +123,175 @@ def variants(fields):
 class ReleaseTest(ArtifactTest):
     read_apis = {"get_object": "GetObject", "paginate": "ListObjectsV2"}
 
-    def setUp(self):
+    def setUp(t):
         super().setUp()
-        self.version = self.root / "fixture-version"
-        self.version.write_text(TAG[1:])
-        self.install(scope, VERSION_FILE=self.version)
-        self.install(handoff, sleep=self.sleep)
+        t.version = t.root / "fixture-version"
+        t.version.write_text(TAG[1:])
+        t.install(scope, VERSION_FILE=t.version)
+        t.install(handoff, sleep=t.sleep)
         for name, data in assets().items():
-            (self.src / name).write_bytes(data)
-        self.s3 = Store()
-        self.env.update(GITHUB_EVENT_NAME="workflow_dispatch", RELEASE_TAG=TAG, REVISION=SHA,
+            (t.src / name).write_bytes(data)
+        t.s3 = Store()
+        t.env.update(GITHUB_EVENT_NAME="workflow_dispatch", RELEASE_TAG=TAG, REVISION=SHA,
+                GITHUB_WORKFLOW_REF="shiyi-work/duankou/.github/workflows/release.yml@refs/heads/main",
+                GITHUB_WORKFLOW_SHA=SHA, GITHUB_JOB="build",
                 BUILD_ASSETS_SHA256=handoff.assets_digest(assets(), TAG, SHA),
                 ARTIFACT_NAME=NAME, ARTIFACT_DAYS="30")
 
-        self.permit("ready")
+        t.permit()
 
-    def permit(self, state):
-        path = self.root / self.env["RUNNER_TEMP"] / ("duankou-123-1.zip." + state)
-        path.write_text(KEY)
-        return path
+    def permit(t, state="ready"):
+        name = "123-1.zip.ready" if state == "ready" else TAG + ".checked"
+        file = t.root / t.env["RUNNER_TEMP"] / ("duankou-" + name)
+        file.write_text(KEY)
+        return file
 
     @property
-    def objects(self):
-        return self.s3.objects
+    def objects(t):
+        return t.s3.objects
 
-    def prepare(self):
-        self.env["RUNNER_TEMP"] = tempfile.mkdtemp(dir=self.root)
-        self.permit("checked")
-        result = self.root / "preparation"
-        result.unlink(missing_ok=True)
-        self.op("prepare", GITHUB_OUTPUT=str(result))
-        self.pin(result)
+    def prepare(t):
+        t.env["RUNNER_TEMP"] = tempfile.mkdtemp(dir=t.root)
+        t.permit("checked")
+        result = t.root / t.env["RUNNER_TEMP"] / "prep"
+        t.op("prepare", GITHUB_OUTPUT=str(result))
+        t.pin(result)
 
-    def pin(self, result):
-        pinned = dict(line.split("=", 1) for line in result.read_text().splitlines())
-        self.env.update(ARTIFACT_ID=pinned["artifact-id"], EXPECTED_SHA256=pinned["artifact-sha256"])
-        return pinned
+    def pin(t, result):
+        pins = dict(line.split("=", 1) for line in result.read_text().splitlines())
+        t.env.update(ARTIFACT_ID=pins["artifact-id"], EXPECTED_SHA256=pins["artifact-sha256"])
+        return pins
 
-    def op(self, op, **values):
-        with patch.dict(self.env, ARTIFACT_OP="release-" + op, **values):
+    def op(t, op, **values):
+        with patch.dict(t.env, ARTIFACT_OP="release-" + op, **values):
             if op == "prepare":
                 return transfer.main()
-            if self.single_job or op == "check":
+            if t.single_job or op == "check":
                 if op != PUT:
-                    return transfer.run(self.s3)
-                self.prepare()
-            store = transfer.storage(lambda _: self.s3)
+                    return transfer.run(t.s3)
+                t.prepare()
+            store = transfer.storage(lambda _: t.s3)
             if op in ("recover", GET):
-                self.false(hasattr(store, "put_object"))
+                t.false(hasattr(store, "put_object"))
             transfer.run(store)
 
-    def upload(self):
-        self.op(PUT)
-        self.eq(self.pin(self.out), {"artifact-id": KEY, "artifact-sha256": self.s3.digest})
-        self.env["ARTIFACT_PATH"] = str(self.dest)
-        return self.objects[KEY]
+    def upload(t):
+        t.op(PUT)
+        t.eq(t.pin(t.out), {"artifact-id": KEY, "artifact-sha256": t.s3.digest})
+        t.env["ARTIFACT_PATH"] = str(t.dest)
+        return t.objects[KEY]
 
-    def reject(self, op, reason=None, *, error=RuntimeError, **values):
-        with self.expect(error, reason):
-            self.op(op, **values)
+    def reject(t, op, reason=None, *, error=RuntimeError, **values):
+        with t.expect(error, reason):
+            t.op(op, **values)
 
-    def check_assets(self, directory=None):
-        self.eq({p.name: p.read_bytes() for p in (directory or self.dest).iterdir()}, assets())
+    def check_assets(t, directory=None):
+        t.eq({p.name: p.read_bytes() for p in (directory or t.dest).iterdir()}, assets())
 
-    def conflict(self, *ops, key=OTHER_RUN):
-        with patch.dict(self.objects, {key: None}):
+    def conflict(t, *ops, key=OTHER_RUN):
+        with patch.dict(t.objects, {key: None}):
             for op in ops:
-                self.reject(op, "冲突")
+                t.reject(op, "冲突")
 
-    def wrote(self, reads=None):
-        self.eq(len(self.s3.puts), 1)
+    def no_write(t):
+        t.false(t.s3.listed or t.s3.puts or t.out.exists())
+
+    def wrote(t, reads=None):
+        t.eq(len(t.s3.puts), 1)
         if reads is not None:
-            self.eq(self.s3.reads, [KEY] * reads)
+            t.eq(t.s3.reads, [KEY] * reads)
 
-    def consume(self, digest):
-        self.eq(self.out.read_text(), f"artifact-id={KEY}\nartifact-sha256={digest}\n")
-        self.out.unlink()
+    def consume(t, digest):
+        t.eq(t.out.read_text(), f"artifact-id={KEY}\nartifact-sha256={digest}\n")
+        t.out.unlink()
 
 
 class Recovery(ReleaseTest):
     single_job = True
 
-    def test_lost_receipt(self):
+    def test_lost_receipt(t):
         for run in (121, 122):
-            self.objects[f"{PREFIX}{run}/1/other.zip"] = None
-        self.op("check")
-        self.s3.put_error = TimeoutError()
-        self.upload()
-        self.src.rename(self.root / "gone")
-        self.op(GET, GITHUB_RUN_ATTEMPT="2")
-        self.check_assets()
-        self.false(any(self.root.glob(".duankou-*")))
-        self.wrote(2)
-        self.reject("check", "冲突", GITHUB_RUN_ATTEMPT="2")
+            t.objects[f"{PREFIX}{run}/1/other.zip"] = None
+        t.op("check")
+        t.s3.put_error = TimeoutError()
+        t.upload()
+        t.src.rename(t.root / "gone")
+        t.op(GET, **RETRY)
+        t.check_assets()
+        t.false(any(t.root.glob(".duankou-*")))
+        t.wrote(2)
+        t.reject("check", "冲突", **RETRY)
 
-    def test_rejected_put(self):
+    def test_serial(t):
+        workflow = (transfer.PROJECT / ".github/workflows/release.yml").read_text()
+        t.assertRegex(workflow, r"\nconcurrency:\n(?:  #.*\n)*  group: duankou-release\n  cancel-in-progress: false\n")
+        (t.root / "duankou-456-1.zip.ready").write_text(OTHER_RUN)
+
+        def race(**kw):
+            if calls.call_count == 1:
+                t.op("check", GITHUB_RUN_ID="123")
+            return DEFAULT
+
+        with t.watch("paginate", race) as calls:
+            t.reject("check", error=FileExistsError, GITHUB_RUN_ID="456")
+        t.calls(calls, 2)
+        t.reject("prepare", "历史", GITHUB_RUN_ID="456")
+        t.false(t.s3.puts)
+
+    def test_rejected_put(t):
         errors = [TimeoutError(), ConnectionError(), ClientError(412, "PreconditionFailed"),
-                  FileExistsError(), PermissionError(), ClientError(403, "AccessDenied")]
-        for i, error in enumerate(errors):
-            with self.case(error), self.watch("put_object", error) as put:
-                self.reject(PUT, error=RuntimeError if i < 3 else type(error))
-                self.calls(put, 1)
-                self.false(self.out.exists() or self.s3.reads)
+                FileExistsError(), PermissionError(), ClientError(403, "AccessDenied")]
+        for i, err in enumerate(errors):
+            with t.case(err), t.watch("put_object", err) as put:
+                t.reject(PUT, error=RuntimeError if i < 3 else type(err))
+                t.calls(put, 1)
+                t.false(t.out.exists() or t.s3.reads)
 
-    def competing_put(self, replacement, error):
+    def competing_put(t, replacement, error):
         def disconnect(**request):
             data = replacement(request["Body"])
-            self.s3.replace(data, request["Metadata"])
+            t.s3.replace(data, request["Metadata"])
             raise error
 
-        with self.watch("put_object", disconnect) as put:
-            self.reject(PUT, "元数据")
-        self.calls(put, 1)
-        self.silent()
+        with t.watch("put_object", disconnect) as put:
+            t.reject(PUT, "元数据")
+        t.calls(put, 1)
+        t.silent()
 
-    def test_metadata_is_not_proof(self):
-        self.competing_put(lambda _: b"other bytes", ConnectionResetError)
+    def test_metadata_is_not_proof(t):
+        t.competing_put(lambda _: b"other bytes", ConnectionResetError)
 
-    def test_identical_concurrent_put(self):
+    def test_identical_concurrent_put(t):
         def competing(original):
-            data = handoff.pack(self.src, handoff.identity(self.env), self.env["BUILD_ASSETS_SHA256"])
-            for blob, mark in ((original, b"1"), (data, b"2")):
-                with ZipFile(io.BytesIO(blob)) as archive:
-                    self.eq(archive.comment, mark * 32)
-                    self.eq({k: archive.read(k) for k in archive.namelist()}, assets())
-            return data
+            other = handoff.pack(t.src, handoff.identity(t.env), t.env["BUILD_ASSETS_SHA256"])
+            for blob, mark in ((original, b"1"), (other, b"2")):
+                with ZipFile(io.BytesIO(blob)) as z:
+                    t.eq(z.comment, mark * 32)
+                    t.eq({k: z.read(k) for k in z.namelist()}, assets())
+            return other
 
         with patch("secrets.token_hex", side_effect=("1" * 32, "2" * 32)):
-            self.competing_put(competing, TimeoutError)
-        self.eq(self.s3.reads, [KEY])
+            t.competing_put(competing, TimeoutError)
+        t.eq(t.s3.reads, [KEY])
 
-    def test_no_build_on_retry(self):
+    def test_no_build_on_retry(t):
         for op in ("check", PUT):
-            with self.case(op):
-                self.reject(op, GITHUB_RUN_ATTEMPT="2")
-        self.false(self.s3.puts or self.s3.listed or self.out.exists())
+            with t.case(op):
+                t.reject(op, **RETRY)
+        t.no_write()
 
-    def test_delayed_visibility(self):
-        self.s3.put_error = ClientError(500, "InternalError")
+    def test_delayed_visibility(t):
+        t.s3.put_error = ClientError(500, "InternalError")
 
         def delayed(**kw):
-            return [listing()] if self.s3.puts and calls.call_count <= 3 else DEFAULT
+            return [listing()] if t.s3.puts and calls.call_count <= 3 else DEFAULT
 
-        with self.watch("paginate", delayed) as calls:
-            self.upload()
-        self.eq([c.args[0] for c in self.sleep.call_args_list], [1, 2])
-        self.wrote(1)
+        with t.watch("paginate", delayed) as calls:
+            t.upload()
+        t.eq([c.args[0] for c in t.sleep.call_args_list], [1, 2])
+        t.wrote(1)
 
-    def test_incomplete_list(self):
+    def test_incomplete_list(t):
         def lost(**request):
             store.puts.append(request)
             if case == "conflict":
@@ -278,15 +301,15 @@ class Recovery(ReleaseTest):
             raise TimeoutError
 
         for case in ("missing", "conflict", "partial"):
-            store = self.s3 = Store()
-            self.sleep.reset_mock()
-            with self.case(case), self.watch("put_object", lost):
-                self.reject(PUT)
-                self.calls(self.sleep, 3 if case == "missing" else 0)
-                self.wrote()
-                self.false(store.reads or self.out.exists())
+            store = t.s3 = Store()
+            t.sleep.reset_mock()
+            with t.case(case), t.watch("put_object", lost):
+                t.reject(PUT)
+                t.calls(t.sleep, 3 if case == "missing" else 0)
+                t.wrote()
+                t.false(store.reads or t.out.exists())
 
-    def check_stream(self, error, upload):
+    def check_stream(t, error, upload):
         def interrupted(response):
             body = response["Body"]
             streams.append(body)
@@ -294,60 +317,60 @@ class Recovery(ReleaseTest):
                 body.read(2)
                 body.read = Mock(side_effect=error)
 
-        store = self.s3
+        store = t.s3
         for failures in (3, 1):
             store.objects.clear()
             store.puts.clear()
             store.reads.clear()
             streams = []
-            self.sleep.reset_mock()
-            with self.case(failures), self.alter(interrupted):
+            t.sleep.reset_mock()
+            with t.case(failures), t.alter(interrupted):
                 if failures == 3:
-                    with self.raises(error):
+                    with t.raises(error):
                         upload()
-                    self.silent()
+                    t.silent()
                 else:
                     upload()
-                    self.assertIn("artifact-sha256=" + store.digest, self.out.read_text())
-                self.wrote(min(3, failures + 1))
-                self.calls(self.sleep, min(2, failures))
-                self.true(all(body.closed for body in streams))
+                    t.assertIn("artifact-sha256=" + store.digest, t.out.read_text())
+                t.wrote(min(3, failures + 1))
+                t.calls(t.sleep, min(2, failures))
+                t.true(all(body.closed for body in streams))
 
-    def test_reopen_body(self):
-        self.check_stream(ConnectionResetError, self.upload)
+    def test_reopen_body(t):
+        t.check_stream(ConnectionResetError, t.upload)
 
-    def test_sdk_read_retry(self):
+    def test_sdk_read_retry(t):
         def upload():
-            self.prepare()
+            t.prepare()
             transfer.main()
 
-        self.s3.meta = Mock()
-        with offline_sdk(self.env, self.s3, "release-upload") as config:
-            self.check_stream(IncompleteReadError, upload)
-        self.eq([c.kwargs["retries"]["total_max_attempts"] for c in config.call_args_list], [5, 1, 5, 1])
-        hooks = self.s3.meta.events.register_first
-        self.calls(hooks, 4)
+        t.s3.meta = Mock()
+        with offline_sdk(t.env, t.s3, "release-upload") as config:
+            t.check_stream(IncompleteReadError, upload)
+        t.eq([c.kwargs["retries"]["total_max_attempts"] for c in config.call_args_list], [5, 1, 5, 1])
+        hooks = t.s3.meta.events.register_first
+        t.calls(hooks, 4)
         hooks.assert_called_with("needs-retry.s3", transfer.reject_redirect)
 
-    def test_no_sdk_redirect(self):
+    def test_no_sdk_redirect(t):
         def check(status, code="", region="ap-southeast-1"):
             http = Mock(status_code=status, headers={"x-amz-bucket-region": region})
             transfer.reject_redirect((http, dict(Error=dict(Code=code))))
 
         for args in [(301,), (307,), (400, "PermanentRedirect"), (400, "AuthorizationHeaderMalformed"),
                 (503, "", "us-east-1")]:
-            with self.raises(ValueError):
+            with t.raises(ValueError):
                 check(*args)
         check(503)
 
-    def test_stop_on_mismatch(self):
-        with self.alter(lambda r: r["Metadata"].update(revision=OTHER_SHA)):
-            self.reject(PUT, "元数据")
-        self.wrote(1)
-        self.calls(self.sleep, 0)
-        self.silent()
+    def test_stop_on_mismatch(t):
+        with t.alter(lambda r: r["Metadata"].update(revision=OTHER_SHA)):
+            t.reject(PUT, "元数据")
+        t.wrote(1)
+        t.calls(t.sleep, 0)
+        t.silent()
 
-    def test_get_retry(self):
+    def test_get_retry(t):
         def get(**kw):
             for i in range(5):
                 tries.append(i)
@@ -355,113 +378,110 @@ class Recovery(ReleaseTest):
                     return writer.get_object(**kw)
             raise OSError("503 SlowDown")
 
-        self.env["ARTIFACT_OP"] = "release-upload"
+        t.env["ARTIFACT_OP"] = "release-upload"
         for failures in (1, 5):
-            self.prepare()
-            writer = self.s3 = Store()
+            t.prepare()
+            writer = t.s3 = Store()
             tries = []
             reader = Mock(get_object=get, get_paginator=writer.get_paginator, exceptions=Store.exceptions)
             store = transfer.storage({1: writer, 5: reader}.__getitem__)
             if failures == 1:
                 transfer.run(store)
-                self.consume(writer.digest)
+                t.consume(writer.digest)
             else:
-                with self.expect(OSError, "503"):
+                with t.expect(OSError, "503"):
                     transfer.run(store)
-                self.silent()
-            self.eq(len(tries), min(5, failures + 1))
-            self.wrote()
+                t.silent()
+            t.eq(len(tries), min(5, failures + 1))
+            t.wrote()
 
-    def failed_get(self, error, count, expected):
-        self.s3 = Store(TimeoutError())
-        self.sleep.reset_mock()
-        with self.reader(error) as get:
-            self.reject(PUT, error=expected)
-        self.calls(get, count)
-        self.calls(self.sleep, count - 1)
-        self.silent()
+    def failed_get(t, error, count, expected):
+        t.s3 = Store(TimeoutError())
+        t.sleep.reset_mock()
+        with t.reader(error) as get:
+            t.reject(PUT, error=expected)
+        t.calls(get, count)
+        t.calls(t.sleep, count - 1)
+        t.silent()
         for op in ("check", PUT):
-            self.reject(op, "冲突", GITHUB_RUN_ATTEMPT="2")
-        self.wrote()
+            t.reject(op, "冲突", **RETRY)
+        t.wrote()
 
-    def test_failed_readback(self):
-        self.failed_get(TimeoutError, 3, TimeoutError)
-        self.failed_get(ClientError(503, "SlowDown", "GetObject"), 3, ConnectionError)
+    def test_failed_readback(t):
+        t.failed_get(TimeoutError, 3, TimeoutError)
+        t.failed_get(ClientError(503, "SlowDown", "GetObject"), 3, ConnectionError)
 
-    def test_unknown_get(self):
-        self.failed_get(ClientError(503, "SlowDown", "PutObject"), 1, ClientError)
-        self.failed_get(ClientError(403, "AccessDenied", "GetObject"), 1, ClientError)
+    def test_unknown_get(t):
+        t.failed_get(ClientError(503, "SlowDown", "PutObject"), 1, ClientError)
+        t.failed_get(ClientError(403, "AccessDenied", "GetObject"), 1, ClientError)
 
-    def test_readback_retry(self):
+    def test_readback_retry(t):
         for method, fail_at in variants({"get_object": [1], "paginate": [2, 3]}):
-            api = self.read_apis[method]
+            api = t.read_apis[method]
             get = method == "get_object"
             errors = [ConnectionResetError(), ClientError(503, "SlowDown", api)]
             if get:
                 errors.append(ClientError(404, "NoSuchKey", api))
             for error in errors:
-                self.s3 = Store(TimeoutError())
+                t.s3 = Store(TimeoutError())
                 results = [DEFAULT] * 4
                 results[fail_at - 1] = error
-                case = self.case(at=fail_at, error=error)
-                with case, patch.dict(self.env), self.watch(method, results) as calls:
-                    self.upload()
-                    self.wrote(1)
-                    self.calls(calls, 2 if get else 4)
+                case = t.case(at=fail_at, error=error)
+                with case, patch.dict(t.env), t.watch(method, results) as calls:
+                    t.upload()
+                    t.wrote(1)
+                    t.calls(calls, 2 if get else 4)
                     if get:
-                        self.eq([c.kwargs for c in calls.call_args_list], [dict(Bucket=BUCKET, Key=KEY)] * 2)
-                    self.out.unlink()
+                        t.eq([c.kwargs for c in calls.call_args_list], [dict(Bucket=BUCKET, Key=KEY)] * 2)
+                    t.out.unlink()
 
-    def test_truncated_put_reply(self):
-        class Interrupted(Exception):
-            pass
+    def test_truncated_put_reply(t):
+        t.s3.put_error = IncompleteReadError()
+        t.env["ARTIFACT_OP"] = "release-upload"
+        t.prepare()
+        transfer.run(t.s3, interrupted=(IncompleteReadError,))
+        t.wrote(1)
+        t.assertIn(t.s3.digest, t.out.read_text())
 
-        self.s3.put_error = Interrupted()
-        self.env["ARTIFACT_OP"] = "release-upload"
-        self.prepare()
-        transfer.run(self.s3, interrupted=(Interrupted,))
-        self.wrote(1)
-        self.assertIn(self.s3.digest, self.out.read_text())
-
-    def test_final_list(self):
+    def test_final_list(t):
         def partial():
             yield listing(PREFIX, KEY, more="next")
             raise ConnectionResetError
 
-        with self.watch("paginate", lambda **kw: partial() if self.s3.reads else DEFAULT) as pages:
-            self.reject(PUT, error=ConnectionResetError)
-        self.calls(pages, 5)
-        self.calls(self.sleep, 2)
-        self.silent()
-        self.wrote(1)
+        with t.watch("paginate", lambda **kw: partial() if t.s3.reads else DEFAULT) as pages:
+            t.reject(PUT, error=ConnectionResetError)
+        t.calls(pages, 5)
+        t.calls(t.sleep, 2)
+        t.silent()
+        t.wrote(1)
 
-    def test_check_scope(self):
-        self.env.update(ARTIFACT_ID=KEY, EXPECTED_SHA256="f" * 64)
-        self.check_scope("release-check", "release-upload", "release-download")
+    def test_check_scope(t):
+        t.env.update(ARTIFACT_ID=KEY, EXPECTED_SHA256="f" * 64)
+        t.check_scope("release-check", "release-upload", "release-download")
 
-    def test_version(self):
-        self.upload()
-        self.version.write_text("1.3.2")
-        for op, path in (("check", self.src), (PUT, self.src), (GET, self.dest)):
-            with self.case(op), self.offline(RuntimeError, "版本"):
-                self.op(op, ARTIFACT_PATH=str(path))
+    def test_version(t):
+        t.upload()
+        t.version.write_text("1.3.2")
+        for op, path in (("check", t.src), (PUT, t.src), (GET, t.dest)):
+            with t.case(op), t.offline(RuntimeError, "版本"):
+                t.op(op, ARTIFACT_PATH=str(path))
 
-    def test_outputs(self):
-        self.upload()
-        link = self.root / "alias"
-        link.symlink_to(self.root, target_is_directory=True)
+    def test_outputs(t):
+        t.upload()
+        link = t.root / "alias"
+        link.symlink_to(t.root, target_is_directory=True)
         stale = dict(GITHUB_EVENT_NAME=["push"], RELEASE_TAG=["v1.3.2"], REVISION=[OTHER_SHA], GITHUB_SHA=[OTHER_SHA],
                 ARTIFACT_NAME=["other"], EXPECTED_SHA256=["f" * 63, ""], ARTIFACT_ID=[KEY.replace(SHA, OTHER_SHA)])
         keys = ["", *OUTSIDE, "other/" + KEY, OTHER_ATTEMPT, OTHER_RUN, KEY.replace("/1503368162/", "/43/")]
-        invalid = dict(GITHUB_RUN_ID=["456"], ARTIFACT_ID=keys, ARTIFACT_PATH=[str(link), str(link / self.dest.name)])
+        invalid = dict(GITHUB_RUN_ID=["456"], ARTIFACT_ID=keys, ARTIFACT_PATH=[str(link), str(link / t.dest.name)])
         for error, cases in ((RuntimeError, stale), (ValueError, invalid)):
             for k, value in variants(cases):
-                with self.case((k, value)), self.offline(error):
-                    self.op(GET, **{k: value})
-        self.absent(self.dest)
+                with t.case((k, value)), t.offline(error):
+                    t.op(GET, **{k: value})
+        t.absent(t.dest)
 
-    def test_replaced_download_directory(self):
-        self.upload()
+    def test_replaced_download_directory(t):
+        t.upload()
         create = scope.new_file
 
         def fail(fd, name):
@@ -471,19 +491,19 @@ class Recovery(ReleaseTest):
                 raise OSError
             stream = create(fd, name)
             if race == "swap":
-                self.dest.mkdir()
+                t.dest.mkdir()
             else:
                 stream.write = lambda data: os.write(stream.fileno(), data[:2])
             return stream
 
         for race, error in (("open", OSError), ("short", RuntimeError), ("swap", FileExistsError)):
             with patch.object(scope, "new_file", fail):
-                self.reject(GET, error=error)
-            self.false(list(self.dest.iterdir()) if race == "swap" else self.dest.exists())
-            self.false(any(self.root.glob(".duankou-*")))
+                t.reject(GET, error=error)
+            t.false(list(t.dest.iterdir()) if race == "swap" else t.dest.exists())
+            t.false(any(t.root.glob(".duankou-*")))
 
-    def test_handoff_rollback(self):
-        self.upload()
+    def test_handoff_rollback(t):
+        t.upload()
         move, names = scope.rename_exclusive, assets()
         reads = ("read", "move", "gone", None)
         first, last = min(names), max(names)
@@ -533,74 +553,74 @@ class Recovery(ReleaseTest):
                 (RuntimeError, "已变"): ("swap", "extra", "edit", "stage", "file"),
                 (KeyboardInterrupt, "moved"): ("lost", "gc")}
         for (error, reason), race in variants(errors):
-            root = self.root / str(race)
+            root = t.root / str(race)
             root.mkdir()
-            dest = self.dest = root / "out"
+            dest = t.dest = root / "out"
             old, vault = root / "old", root / ".duankou-fixed"
-            self.env["ARTIFACT_PATH"] = str(dest)
+            t.env["ARTIFACT_PATH"] = str(dest)
             with patch("os.open", wraps=os.open, side_effect=fail), patch.object(scope, "rename_exclusive", rename), \
                     patch("secrets.token_hex", return_value="fixed"):
-                self.reject(GET, reason, error=error)
+                t.reject(GET, reason, error=error)
             if race in ("read", "move", "swap"):
-                self.eq((dest / "keep").read_bytes(), b"new")
+                t.eq((dest / "keep").read_bytes(), b"new")
                 continue
-            self.absent(dest)
+            t.absent(dest)
             if race == "stage":
-                self.true((vault / "keep").is_file())
-                self.check_assets(old / "bundle")
+                t.true((vault / "keep").is_file())
+                t.check_assets(old / "bundle")
                 continue
-            self.false(list(root.glob(".gc-*")))
+            t.false(list(root.glob(".gc-*")))
             if race == "file":
-                self.true((vault / "bundle" / first).is_dir())
+                t.true((vault / "bundle" / first).is_dir())
                 continue
             if race == "gone":
-                self.check_assets(old)
+                t.check_assets(old)
             elif race == "extra":
-                self.true((vault / "bundle/extra").exists())
+                t.true((vault / "bundle/extra").exists())
             elif race == "edit":
-                self.eq((vault / "bundle" / first).read_bytes(), edit)
+                t.eq((vault / "bundle" / first).read_bytes(), edit)
             else:
-                self.false(list(root.iterdir()), race)
-            self.op(GET)
-            self.check_assets()
-        self.wrote()
+                t.false(list(root.iterdir()), race)
+            t.op(GET)
+            t.check_assets()
+        t.wrote()
 
-    def test_exact_metadata(self):
-        data, meta = self.upload()
-        self.eq(set(meta), {"repository", "run", "attempt", "tag", "revision", "sha256"})
+    def test_exact_metadata(t):
+        data, meta = t.upload()
+        t.eq(set(meta), {"repository", "run", "attempt", "tag", "revision", "sha256"})
         for k, missing in product(meta, (True, False)):
             changed = meta | {k: "mismatch"}
             if missing:
                 del changed[k]
-            self.objects[KEY] = data, changed
-            with self.case((k, missing)):
-                self.reject(GET, "元数据")
-            self.absent(self.dest)
+            t.objects[KEY] = data, changed
+            with t.case((k, missing)):
+                t.reject(GET, "元数据")
+            t.absent(t.dest)
 
-    def test_unrelated(self):
+    def test_unrelated(t):
         unrelated = (KEY.replace(NAME, "other"), KEY.replace(SHA, "source"),
                 OTHER_RUN.replace(SHA, SHA + "-logs"), OTHER_RUN.replace(TAG, TAG + "0"))
-        self.objects.update(dict.fromkeys(unrelated))
-        self.op("check")
-        self.upload()
-        self.op(GET)
-        self.wrote(2)
+        t.objects.update(dict.fromkeys(unrelated))
+        t.op("check")
+        t.upload()
+        t.op(GET)
+        t.wrote(2)
 
-    def test_reject_conflicts(self):
+    def test_reject_conflicts(t):
         for conflict in (KEY, OTHER_ATTEMPT, OTHER_RUN, OTHER_RUN.replace(SHA, OTHER_SHA),
                 KEY.replace(TAG, "v1.3.2"), KEY.replace(SHA, OTHER_SHA)):
-            with self.case(key=conflict):
-                self.conflict("check", PUT, key=conflict)
-        self.false(self.s3.puts)
-        self.silent()
+            with t.case(key=conflict):
+                t.conflict("check", PUT, key=conflict)
+        t.false(t.s3.puts)
+        t.silent()
 
-    def test_readback_race(self):
-        with self.alter(lambda _: self.objects.update({OTHER_RUN: None})):
-            self.reject(PUT, "冲突")
-        self.silent()
-        self.wrote()
+    def test_readback_race(t):
+        with t.alter(lambda _: t.objects.update({OTHER_RUN: None})):
+            t.reject(PUT, "冲突")
+        t.silent()
+        t.wrote()
 
-    def test_partial_inventory(self):
+    def test_partial_inventory(t):
         page, end = listing(more="same"), listing()
         bad = dict(KeyCount=[1, False], StartAfter=[KEY], NextContinuationToken=["x"],
                 Prefix=["other/"], Name=["other"], CommonPrefixes=[[{}]])
@@ -611,130 +631,130 @@ class Recovery(ReleaseTest):
         keys = ["0/1/other.zip"] + ["456/" + suffix for suffix in BAD_SUFFIXES]
         cases.extend(two_pages(PREFIX + "122/1/other.zip", PREFIX + key) for key in keys)
         for pages, op in product(cases, ("check", PUT)):
-            self.s3 = Store()
-            with self.case((op, pages)), self.pages(pages):
-                self.reject(op)
-                self.false(self.s3.puts)
+            t.s3 = Store()
+            with t.case((op, pages)), t.pages(pages):
+                t.reject(op)
+                t.false(t.s3.puts)
 
-    def test_prefix_change(self):
-        self.upload()
+    def test_prefix_change(t):
+        t.upload()
         for key in OUTSIDE:
-            with self.case(key), self.pages(two_pages(KEY, key)):
-                self.reject(GET, "范围", GITHUB_RUN_ATTEMPT="2")
-        self.wrote(1)
-        self.absent(self.dest)
+            with t.case(key), t.pages(two_pages(KEY, key)):
+                t.reject(GET, "范围", **RETRY)
+        t.wrote(1)
+        t.absent(t.dest)
 
-    def test_digest_and_path(self):
-        data, meta = self.upload()
-        self.objects[KEY] = data + b"changed", meta
-        self.reject(GET, "摘要")
-        self.objects[KEY] = data, meta
-        self.reject(GET, "元数据", EXPECTED_SHA256="0" * 64)
-        self.absent(self.dest)
-        self.dest.mkdir()
-        path = self.dest / "manifest.json"
+    def test_digest_and_path(t):
+        data, meta = t.upload()
+        t.objects[KEY] = data + b"changed", meta
+        t.reject(GET, "摘要")
+        t.objects[KEY] = data, meta
+        t.reject(GET, "元数据", EXPECTED_SHA256="0" * 64)
+        t.absent(t.dest)
+        t.dest.mkdir()
+        path = t.dest / DOC
         path.write_bytes(b"keep")
-        self.reject(GET, error=FileExistsError)
-        self.eq(path.read_bytes(), b"keep")
-        self.wrote()
+        t.reject(GET, error=FileExistsError)
+        t.eq(path.read_bytes(), b"keep")
+        t.wrote()
 
-    def test_inner_files(self):
-        _, meta = self.upload()
+    def test_inner_files(t):
+        _, meta = t.upload()
         files = assets()
         for name in (*files, "unexpected"):
             bundle = io.BytesIO()
-            bad = b"{}" if name != "manifest.json" else files[name].replace(SHA.encode(), OTHER_SHA.encode())
+            bad = b"{}" if name != DOC else files[name].replace(SHA.encode(), OTHER_SHA.encode())
             with ZipFile(bundle, "w") as archive:
                 for label, data in (files | {name: bad}).items():
                     archive.writestr(label, data)
             raw = bundle.getvalue()
-            self.s3.replace(raw, meta)
-            with self.case(name):
-                self.reject(GET, EXPECTED_SHA256=sha(raw))
-            self.absent(self.dest)
+            t.s3.replace(raw, meta)
+            with t.case(name):
+                t.reject(GET, EXPECTED_SHA256=sha(raw))
+            t.absent(t.dest)
 
-    def no_put(self, reason=None):
-        self.reject(PUT, reason)
-        self.false(self.s3.puts)
+    def no_put(t, reason=None):
+        t.reject(PUT, reason)
+        t.false(t.s3.puts)
 
-    def test_build_proof(self):
+    def test_build_proof(t):
         for proof in ("", "a" * 63, OTHER_SHA, "f" * 64):
-            with patch.dict(self.env, BUILD_ASSETS_SHA256=proof), self.case(proof):
-                self.no_put("构建摘要")
+            with patch.dict(t.env, BUILD_ASSETS_SHA256=proof), t.case(proof):
+                t.no_put("构建摘要")
         name = "duankou-v1.3.1-source.zip"
-        (self.src / name).write_bytes(b"other")
-        (self.src / (name + ".sha256")).write_text(f"{sha(b'other')}  {name}\n")
-        self.no_put("构建摘要")
+        (t.src / name).write_bytes(b"other")
+        (t.src / (name + ".sha256")).write_text(f"{sha(b'other')}  {name}\n")
+        t.no_put("构建摘要")
         for name, content in assets(b"replacement").items():
-            (self.src / name).write_bytes(content)
-        self.no_put("构建摘要")
-        self.false(self.s3.listed or self.out.exists())
+            (t.src / name).write_bytes(content)
+        t.no_put("构建摘要")
+        t.no_write()
 
-    def test_manifest_fields(self):
-        path = self.src / "manifest.json"
+    def test_manifest_fields(t):
+        path = t.src / DOC
         path.write_text(json.dumps(dict(json.loads(path.read_bytes()), extra="fixture")))
-        self.no_put("清单")
+        t.no_put("清单")
 
-    def test_duplicate_fields(self):
-        path = self.src / "manifest.json"
+    def test_duplicate_fields(t):
+        path = t.src / DOC
         path.write_text('{"revision":"' + OTHER_SHA + '",' + path.read_text()[1:])
-        self.no_put("重复字段")
+        t.no_put("重复字段")
 
-    def test_put_conflict(self):
+    def test_put_conflict(t):
         def competing_write(**kw):
-            self.objects[KEY] = (b"keep", {})
+            t.objects[KEY] = (b"keep", {})
             return DEFAULT
 
-        with self.watch("put_object", competing_write):
-            self.reject(PUT, error=FileExistsError)
-        self.eq(self.objects[KEY], (b"keep", {}))
-        self.wrote()
-        self.silent()
-        self.false(self.s3.reads)
+        with t.watch("put_object", competing_write):
+            t.reject(PUT, error=FileExistsError)
+        t.eq(t.objects[KEY], (b"keep", {}))
+        t.wrote()
+        t.silent()
+        t.false(t.s3.reads)
 
-    def test_bundle_limits(self):
+    def test_bundle_limits(t):
         with patch.object(scope, "MAX_BYTES", 8):
-            self.no_put()
-        data, _ = self.upload()
+            t.no_put()
+        data, _ = t.upload()
         with patch.object(scope, "MAX_BYTES", len(data) - 1):
-            self.reject(GET, error=ValueError)
-        with patch.object(scope, "MAX_BYTES", 8), self.raises(ValueError):
+            t.reject(GET, error=ValueError)
+        with patch.object(scope, "MAX_BYTES", 8), t.raises(ValueError):
             handoff.unpack(data, SimpleNamespace(tag=TAG))
-        self.op(GET)
-        self.check_assets()
-        self.wrote()
+        t.op(GET)
+        t.check_assets()
+        t.wrote()
 
-    def test_bad_read(self):
-        self.upload()
-        with self.alter(lambda r: r.update(ContentLength=r["ContentLength"] + 1)):
-            self.reject(GET)
-        self.objects.clear()
-        self.reject(GET, "缺失")
-        self.absent(self.dest)
-        self.wrote()
+    def test_bad_read(t):
+        t.upload()
+        with t.alter(lambda r: r.update(ContentLength=r["ContentLength"] + 1)):
+            t.reject(GET)
+        t.objects.clear()
+        t.reject(GET, "缺失")
+        t.absent(t.dest)
+        t.wrote()
 
-    def test_timeout(self):
-        self.s3.put_error = ClientError(400, "RequestTimeout")
-        self.upload()
-        self.wrote()
+    def test_timeout(t):
+        t.s3.put_error = ClientError(400, "RequestTimeout")
+        t.upload()
+        t.wrote()
 
-    def test_links(self):
-        os.link(self.src / "SHA256SUMS", self.root / "other")
-        self.reject(PUT)
-        self.false(self.s3.puts or self.out.exists())
+    def test_links(t):
+        os.link(t.src / "SHA256SUMS", t.root / "other")
+        t.no_put()
+        t.silent()
 
-    def test_extra_files(self):
-        (self.src / "unknown").write_text("fixture")
+    def test_extra_files(t):
+        (t.src / "unknown").write_text("fixture")
 
         def directory_only(name, flags, **kw):
-            if name != "duankou-123-1.zip.checked":
-                self.true(flags & os.O_DIRECTORY)
+            if name != f"duankou-{TAG}.checked":
+                t.true(flags & os.O_DIRECTORY)
             return DEFAULT
 
         with patch("os.open", wraps=os.open, side_effect=directory_only), \
-                patch.object(type(self.src), "read_bytes", side_effect=AssertionError("unapproved read")):
-            self.no_put()
+                patch.object(type(t.src), "read_bytes", side_effect=AssertionError("unapproved read")):
+            t.no_put()
 
-    def test_missing(self):
-        (self.src / "SHA256SUMS").unlink()
-        self.no_put()
+    def test_missing(t):
+        (t.src / "SHA256SUMS").unlink()
+        t.no_put()
