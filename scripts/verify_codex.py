@@ -38,40 +38,38 @@ fragment previous on Commit {
  oid status{contexts{context state targetUrl}}
 }"""
 PR_FIELDS = """
-  repository(owner:"shiyi-work", name:"duankou") {
-    pullRequest(number:$number) {
-      headRefOid baseRefOid isDraft state potentialMergeCommit { oid }
-      lastForce: timelineItems(last:1, itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]) {
-        nodes { ... on HeadRefForcePushedEvent { createdAt afterCommit { oid } } }
-      }
-      timelineItems(last:1, itemTypes:[
-        HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_DELETED_EVENT, HEAD_REF_RESTORED_EVENT,
-        BASE_REF_FORCE_PUSHED_EVENT, BASE_REF_CHANGED_EVENT, REOPENED_EVENT,
-        CONVERT_TO_DRAFT_EVENT, READY_FOR_REVIEW_EVENT
-      ]) {
-        nodes {
-          ... on HeadRefForcePushedEvent { createdAt }
-          ... on HeadRefDeletedEvent { createdAt }
-          ... on HeadRefRestoredEvent { createdAt }
-          ... on BaseRefForcePushedEvent { createdAt }
-          ... on BaseRefChangedEvent { createdAt }
-          ... on ReopenedEvent { createdAt }
-          ... on ConvertToDraftEvent { createdAt }
-          ... on ReadyForReviewEvent { createdAt }
-        }
-      }
+ repository(owner:"shiyi-work", name:"duankou"){
+  pullRequest(number:$number){
+   headRefOid baseRefOid isDraft state potentialMergeCommit{oid}
+   lastForce: timelineItems(last:1, itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]){
+    nodes { ... on HeadRefForcePushedEvent { createdAt afterCommit{oid} } }
+   }
+   timelineItems(last:1, itemTypes:[
+    HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_DELETED_EVENT, HEAD_REF_RESTORED_EVENT,
+    BASE_REF_FORCE_PUSHED_EVENT, BASE_REF_CHANGED_EVENT, REOPENED_EVENT,
+    CONVERT_TO_DRAFT_EVENT, READY_FOR_REVIEW_EVENT
+   ]){
+    nodes{
+     ... on HeadRefForcePushedEvent{createdAt}
+     ... on HeadRefDeletedEvent{createdAt}
+     ... on HeadRefRestoredEvent{createdAt}
+     ... on BaseRefForcePushedEvent{createdAt}
+     ... on BaseRefChangedEvent{createdAt}
+     ... on ReopenedEvent{createdAt}
+     ... on ConvertToDraftEvent{createdAt}
+     ... on ReadyForReviewEvent{createdAt}
     }
-  }
-}"""
+   }
+  }}}"""
 TIMELINE_QUERY = "query($number:Int!) {" + PR_FIELDS
-QUERY = """query($id:ID!, $number:Int!) {
-  node(id:$id) {
-    ... on IssueComment {
-      body isMinimized lastEditedAt
-      author { ... on Bot { databaseId } }
-      editor { ... on Bot { databaseId } }
-    }
+QUERY = """query($id:ID!, $number:Int!){
+ node(id:$id){
+  ... on IssueComment{
+   body isMinimized lastEditedAt
+   author { ... on Bot{databaseId} }
+   editor { ... on Bot{databaseId} }
   }
+ }
 """ + PR_FIELDS
 
 
@@ -531,7 +529,7 @@ def write_status(c, desired, last, expected=None, *, cost=(0, 0), guard=(0, 0), 
     if desired["state"] == OK:
         # 回写与复核不能占用撤销额度。
         requests, seconds = cost
-        require(remaining >= 16 + guard[0] + 2 * requests and monotonic() + 60 + 2 * seconds < deadline,
+        require(remaining >= 16 + guard[0] + 2 * requests and monotonic() + guard[1] + 5 + 4 * seconds < deadline,
                 "无复核及撤销余量")
     saved = None
     try:
@@ -570,12 +568,14 @@ def reconcile(n, expected_head, *, observed=None):
     c = observed if observed is not None else candidate(n)
     require(c.number == n and c.head == expected_head, "PR 列表与候选不一致")
     verify_base(c)
-    start = remaining
+    start, when = remaining, monotonic()
     records, depth = full_history(c)
+    elapsed = monotonic() - when
     pages = max(0, start - remaining - 1)
     # 外层预留异常撤销，内层保护回写后的回滚。
     with hold_back(5 * pages, 0):
-        return decide(c, records, (18 + 3 * pages + len(POLL) * depth, 55))
+        guard = 18 + 3 * pages + len(POLL) * depth, 55 + (len(POLL) + 3) * elapsed
+        return decide(c, records, guard)
 
 
 def decide(c, records, guard):
